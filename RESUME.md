@@ -1,70 +1,72 @@
-# OPENFLOW Rust — Resume Guide
+# OPENFLOW — Resume Guide
 
-Continue from here later. Everything is scaffolded; toolchain setup was paused mid-download.
+## Repository
+
+**GitHub:** https://github.com/Icanter/openflow (private)
+Local clone: `D:\Opencode\openflow`
+
+The repo is the source of truth. Every push to `main` triggers a Windows build
+(GitHub Actions) producing MSI + NSIS installers.
 
 ## Current State
 
-### ✅ Done
-- OPENFLOW APK extracted to `D:\Opencode\openflow-extracted` (87 MB)
-- Revealed: Jetpack Compose UI, TFLite ML models (depth/MiDaS, roto/MagicTouch), no GLSL in assets
-- Full Rust workspace scaffolded at `D:\Opencode\openflow-rust`:
-  - `crates/openflow-core` (types, timeline, keyframe animation, project I/O)
-  - `crates/openflow-gpu` (wgpu renderer + 3 WGSL shaders: color/blur/chromatic)
-  - `crates/openflow-ml` (depth + roto inference stubs)
-  - `crates/openflow-media` (FFmpeg decode/encode stubs)
-  - `src-tauri` (Tauri 2.0 backend with commands)
-  - `src/` (React + Vite frontend skeleton, AE-like layout)
-  - `scripts/convert_models.py` (TFLite → ONNX converter)
-  - `models/` (target dir for converted ONNX models)
+### ✅ Working
+- Rust workspace: `openflow-core`, `openflow-gpu`, `openflow-ml`, `openflow-media`, `src-tauri`
+- Tauri 2.0 app builds and produces installers (MSI ~3.6 MB, NSIS ~2.4 MB)
+- After Effects–style UI: project panel, viewer canvas, transport bar, timeline,
+  effect controls, effects & presets panel
+- **Timeline wired to the Rust backend** via Tauri commands:
+  - Project: `new_project` (seeds 3 starter layers), `get_project`, `save_project`, `load_project`
+  - Layers: `add_layer`, `update_layer`, `delete_layer`
+  - Animation: `add_keyframe`, `remove_keyframe`, `evaluate_layer`
+  - Effects: `apply_effect`, `toggle_effect`, `remove_effect`
+  - Playback: `seek`, `toggle_play`, `set_playing`, `get_timeline`
+- UI behavior:
+  - Add Layer menu (Video / Image / Text / Shape / Null / Audio)
+  - Layer select, hide/show, lock, delete
+  - Keyframe diamonds in the properties panel (add at playhead)
+  - Keyframe markers in the timeline (double-click to remove)
+  - Playhead scrubbing on the ruler, frame stepping, Space to play/pause
+  - Effect presets apply/toggle/remove real project effects
+  - Save writes `openflow-project.ofproj` in the working directory
 
-### ⏳ Paused (was mid-download)
-- **Rust stable toolchain** — winget installed rustup, but the stable toolchain download was interrupted (Exit code 1, "downloading 6 components"). Needs re-run.
-- **Python 3.12** — winget upgrade was interrupted likewise.
+### ⏳ Not yet real
+- Viewer canvas shows an animated stand-in composite (not actual layer rendering)
+- `openflow-gpu` wgpu renderer is still a scaffold
+- `openflow-media` FFmpeg decode/encode is stubbed
+- `openflow-ml` ONNX inference is stubbed
+- Media import dialog is not implemented
 
-## Resume Steps (in order)
+## Build & Run
 
-### 1. Finish Rust toolchain
 ```cmd
-C:\Users\ASUS\.cargo\bin\rustup.exe toolchain install stable
-C:\Users\ASUS\.cargo\bin\rustup.exe default stable
-C:\Users\ASUS\.cargo\bin\rustc.exe --version
-```
-Note: PATH may not include `C:\Users\ASUS\.cargo\bin` in existing shells — open a NEW cmd, or use full paths as above.
-
-### 2. Finish Python 3.12 (for model conversion)
-```cmd
-winget install Python.Python.3.12
-python --version
-```
-Or install manually from https://www.python.org/downloads/
-
-### 3. Convert OPENFLOW ML models (TFLite → ONNX)
-```cmd
-cd D:\Opencode\openflow-rust
-pip install tensorflow onnx tf2onnx
-python scripts/convert_models.py
-```
-
-### 4. Install frontend deps
-```cmd
-cd D:\Opencode\openflow-rust
+cd D:\Opencode\openflow
 npm install
+npm run tauri dev      # development
+npm run tauri build    # release installers (target/release/bundle/...)
 ```
 
-### 5. Build / run
-```cmd
-npm run tauri dev     # development
-npm run tauri build   # release installer
-```
+Rust stable toolchain is required (`rustup default stable`).
 
-## Architecture Decision (confirmed)
-- **Replaced Electron with Tauri 2.0** (Rust backend + Web frontend) → ~10-20 MB binary vs ~150 MB
-- GPU effects via **wgpu/WGSL compute shaders** (where GLSL shaders would be)
-- ML effects via **ONNX models** converted from OPENFLOW's own TFLite files (depth/MiDaS + roto/MagicTouch)
-- GUI: AE-style multi-panel layout (Project / Layers / Viewer / Properties / Timeline)
-- UI to be visually inspired by OPENFLOW/After Effects but original assets (no copied artwork)
+## Next Steps (suggested order)
 
-## Note on IP
-- Do NOT copy OPENFLOW's exact layout XMLs, drawables, icons, fonts, or shader source verbatim.
-- Behavior/feature-level inspiration and original implementation is fine.
-- The extracted APK is at `D:\Opencode\openflow-extracted` for reference.
+1. **GPU preview rendering** — wire `openflow-gpu` (wgpu surface) into the viewer;
+   render seeded layers (background/text/shape) instead of the canvas simulation
+2. **Media import** — add Tauri dialog plugin + `openflow-media` ffmpeg decode to
+   load real video/image footage into layers
+3. **Keyframe editing UX** — clickable playhead drag, editable values, easing selection
+4. **ML effects** — convert TFLite models from the APK to ONNX (`scripts/convert_models.py`),
+   run depth/roto inference and feed results into wgpu effect pipeline
+5. **Export/render queue** — compose frames on the GPU and encode via ffmpeg
+
+## Architecture Decisions
+
+- **Tauri 2.0** instead of Electron (smaller binary, lower RAM)
+- GPU effects via **wgpu/WGSL** compute shaders
+- ML effects via **ONNX** models converted from the APK's TFLite files
+- UI inspired by After Effects/KeyFlow but with original assets
+
+## IP Note
+
+Do NOT copy KeyFlow's exact layout XMLs, drawables, icons, fonts, or shader source
+verbatim. Feature-level inspiration with original implementation is fine.
