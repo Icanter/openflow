@@ -1,5 +1,5 @@
 use anyhow::Result;
-use openflow_core::{ActiveEffect, BlendMode, Keyframe, Layer, Project};
+use openflow_core::{ActiveEffect, Keyframe, Layer, Project};
 use std::collections::HashMap;
 
 /// Render a single frame at `time_seconds` and return base64-encoded PNG.
