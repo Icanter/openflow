@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useRef, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Project, Layer } from "../crates/openflow-core/src/types";
 
@@ -150,6 +150,60 @@ function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const animRef = useRef<number>();
 
+  // ── Animation loop for preview canvas ──
+  const drawCanvas = useCallback(() => {
+    const c = canvasRef.current;
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    const w = c.width, h = c.height;
+    ctx.fillStyle = "#0a0a0a";
+    ctx.fillRect(0, 0, w, h);
+    // Draw a simple simulated timeline/waveform
+    const t = performance.now() / 1000;
+    ctx.strokeStyle = "#00d4aa";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    for (let x = 0; x < w; x++) {
+      const y = h / 2 + Math.sin(x * 0.02 + t * 3) * 20 * Math.sin(x * 0.005)
+        + Math.sin(x * 0.05 + t * 5) * 8;
+      x === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    // Horizontal center line
+    ctx.strokeStyle = "#333";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(0, h / 2);
+    ctx.lineTo(w, h / 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    // Time indicator
+    const tcX = ((currentTime / 10) * w) % w;
+    ctx.strokeStyle = "#ff4444";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(tcX, 0);
+    ctx.lineTo(tcX, h);
+    ctx.stroke();
+  }, [currentTime]);
+
+  // Animation frame loop
+  useEffect(() => {
+    const animate = () => {
+      drawCanvas();
+      if (playState === "playing") {
+        setCurrentTime(ct => (ct + 1) % (fps * 10));
+      }
+      animRef.current = requestAnimationFrame(animate);
+    };
+    animate();
+    return () => {
+      if (animRef.current) cancelAnimationFrame(animRef.current);
+    };
+  }, [drawCanvas, playState, fps]);
+
   // ── Create project ──
   const createProject = useCallback(async () => {
     try {
@@ -176,50 +230,6 @@ function App() {
     setCurrentTime(0);
     setPlayState("stopped");
   }, []);
-
-  // ── Animation loop for preview canvas ──
-  useRef(
-    // Simulated waveform visualization on the canvas
-    const animate = () => {
-      const c = canvasRef.current;
-      if (!c) return;
-      const ctx = c.getContext("2d");
-      if (!ctx) return;
-      const w = c.width, h = c.height;
-      ctx.fillStyle = "#0a0a0a";
-      ctx.fillRect(0, 0, w, h);
-      // Draw a simple simulated timeline/waveform
-      const t = performance.now() / 1000;
-      ctx.strokeStyle = "#00d4aa";
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      for (let x = 0; x < w; x++) {
-        const y = h / 2 + Math.sin(x * 0.02 + t * 3) * 20 * Math.sin(x * 0.005)
-          + Math.sin(x * 0.05 + t * 5) * 8;
-        x === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-      }
-      ctx.stroke();
-      // Horizontal center line
-      ctx.strokeStyle = "#333";
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(0, h / 2);
-      ctx.lineTo(w, h / 2);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      // Time indicator
-      const tcX = ((currentTime / 10) * w) % w;
-      ctx.strokeStyle = "#ff4444";
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(tcX, 0);
-      ctx.lineTo(tcX, h);
-      ctx.stroke();
-      if (playState === "playing") setCurrentTime(ct => (ct + 1) % (fps * 10));
-      animRef.current = requestAnimationFrame(animate);
-    }
-  );
 
   // ── Project tree items ──
   const [compItems] = useState([
