@@ -1,10 +1,10 @@
 [package]
-name = "keyflow-gpu"
+name = "openflow-gpu"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-keyflow-core = { path = "../keyflow-core" }
+openflow-core = { path = "../openflow-core" }
 wgpu.workspace = true
 bytemuck.workspace = true
 anyhow.workspace = true
