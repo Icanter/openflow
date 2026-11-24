@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/keyflow-core",
+    "crates/keyflow-gpu",
+    "crates/keyflow-ml",
+    "crates/keyflow-media",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["KeyFlow"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+wgpu = "22"
+bytemuck = { version = "1", features = ["derive"] }
+image = "0.25"
+uuid = { version = "1", features = ["v4", "serde"] }
+glam = "0.29"
