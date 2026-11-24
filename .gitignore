@@ -1,0 +1,31 @@
+# Rust
+target/
+Cargo.lock
+
+# Node
+node_modules/
+dist/
+.vite/
+
+# Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.env
+
+# Models (large files, convert locally)
+models/*.onnx
+
+# Extracted APK assets (reference only, not part of source)
+keyflow-extracted/
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
