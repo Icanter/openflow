@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/keyflow-core",
-    "crates/keyflow-gpu",
-    "crates/keyflow-ml",
-    "crates/keyflow-media",
+    "crates/openflow-core",
+    "crates/openflow-gpu",
+    "crates/openflow-ml",
+    "crates/openflow-media",
     "src-tauri",
 ]
 
@@ -12,7 +12,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-authors = ["KeyFlow"]
+authors = ["OPENFLOW"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
