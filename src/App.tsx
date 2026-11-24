@@ -19,7 +19,7 @@ function App() {
   return (
     <div className={`app ${theme}`}>
       <header className="titlebar">
-        <span className="logo">KeyFlow</span>
+        <span className="logo">OPENFLOW</span>
         <div className="titlebar-controls">
           <button onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>
             {theme === "dark" ? "☀️" : "🌙"}
@@ -29,7 +29,7 @@ function App() {
       <main className="workspace">
         {!project ? (
           <div className="welcome">
-            <h1>KeyFlow</h1>
+            <h1>OPENFLOW</h1>
             <p>Layer-based video editor</p>
             <button onClick={createProject}>New Project</button>
           </div>
