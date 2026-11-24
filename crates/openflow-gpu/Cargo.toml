@@ -1,0 +1,11 @@
+[package]
+name = "openflow-gpu"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+openflow-core = { path = "../openflow-core" }
+wgpu.workspace = true
+bytemuck.workspace = true
+anyhow.workspace = true
+serde.workspace = true
