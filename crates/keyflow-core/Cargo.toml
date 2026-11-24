@@ -1,5 +1,5 @@
 [package]
-name = "keyflow-core"
+name = "openflow-core"
 version.workspace = true
 edition.workspace = true
 
