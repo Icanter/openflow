@@ -1,36 +1,69 @@
 import { useState, useCallback, useRef, useEffect } from "react";
+import type { ReactNode, MouseEvent as ReactMouseEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-// ─── Types ────────────────────────────────────────────────────────────────────
-interface Project {
-  id: string;
-  name: string;
-  width: number;
-  height: number;
-  fps: number;
-  duration: number;
+// ─── Backend Types (mirror openflow-core serde output) ───────────────────────
+interface Point { x: number; y: number }
+interface Keyframe<T> { time: number; value: T; easing: string }
+interface LayerAnimation {
+  position: Keyframe<Point>[];
+  scale: Keyframe<Point>[];
+  rotation: Keyframe<number>[];
+  opacity: Keyframe<number>[];
 }
-
 interface Layer {
   id: string;
   name: string;
-  type: string;
-  inPoint: number;
-  outPoint: number;
+  layerType: "Video" | "Image" | "Text" | "Shape" | "Audio" | "Null";
+  enabled: boolean;
+  locked: boolean;
+  visible: boolean;
+  startTime: number;
+  duration: number;
+  animation: LayerAnimation;
   blendMode: string;
-  opacity: number;
+  x: number; y: number; z: number;
+  width: number; height: number;
+  rotationZ: number;
+  mediaPath?: string | null;
+  textContent?: string | null;
+  fontSize?: number | null;
+  color?: string | null;
+  shapeType?: string | null;
+  fill?: string | null;
 }
-
-interface CompSettings {
+interface Composition {
   width: number;
   height: number;
   fps: number;
   duration: number;
+  backgroundColor: string;
+  name: string;
+}
+interface ActiveEffect {
+  effectId: string;
+  params: Record<string, unknown>;
+  enabled: boolean;
+}
+interface Project {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+  composition: Composition;
+  layers: Layer[];
+  effects: ActiveEffect[];
+}
+interface EvaluatedTransform {
+  x: number; y: number;
+  scaleX: number; scaleY: number;
+  rotation: number; opacity: number;
 }
 
-type Tool = "selection" | "hand" | "zoom" | "rotate" | "pen" | "text" | "brush";
+type Tool = "selection" | "hand" | "zoom";
+type AnimProperty = "position" | "scale" | "rotation" | "opacity";
 
-// ─── Icons (inline SVG paths) ────────────────────────────────────────────────
+// ─── Icons ───────────────────────────────────────────────────────────────────
 const IconSelection = () => (
   <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
     <path d="M3 1l10 6-4 1 3 5-5-3-3 4z" />
@@ -44,53 +77,29 @@ const IconHand = () => (
 const IconZoom = () => (
   <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
     <path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85zm-5.242.656a5 5 0 1 1 0-10 5 5 0 0 1 0 10z" />
-    <path d="M6.5 1a1 1 0 0 0-1 1v2.5H3a1 1 0 1 0 0 2h2.5V8a1 1 0 1 0 2 0V5.5H9a1 1 0 1 0 0-2H6.5V2a1 1 0 0 0-1-1z" />
   </svg>
 );
 const IconPlay = () => (
-  <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
-    <path d="M4 2l10 6-10 6z" />
-  </svg>
+  <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor"><path d="M4 2l10 6-10 6z" /></svg>
 );
 const IconPause = () => (
   <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
-    <rect x="3" y="2" width="4" height="12" />
-    <rect x="9" y="2" width="4" height="12" />
+    <rect x="3" y="2" width="4" height="12" /><rect x="9" y="2" width="4" height="12" />
   </svg>
 );
-const IconStepBack = () => (
-  <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
-    <path d="M3 2l7 6-7 6zM12 2v12" stroke="currentColor" strokeWidth="1.5" fill="none" />
-  </svg>
-);
-const IconStepFwd = () => (
-  <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
-    <path d="M13 2L6 8l7 6zM4 2v12" stroke="currentColor" strokeWidth="1.5" fill="none" />
+const IconStart = () => (
+  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+    <path d="M3 2l7 6-7 6" /><path d="M12 2v12" />
   </svg>
 );
 const IconFrame = () => (
-  <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
-    <rect x="2" y="2" width="12" height="12" rx="1" stroke="currentColor" strokeWidth="1.5" fill="none" />
-  </svg>
-);
-const IconLayer = () => (
-  <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
-    <path d="M2 4l6-3 6 3-6 3-6-3zm0 4l6 3 6-3-6 3-6-3zm0 4l6 3 6-3-6 3-6-3z" opacity="0.8" />
-  </svg>
-);
-const IconFolder = () => (
-  <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
-    <path d="M1 3.5A1.5 1.5 0 0 1 2.5 2h3.086a1.5 1.5 0 0 1 1.06.44l1.59 1.59A1.5 1.5 0 0 0 9.086 5H13.5A1.5 1.5 0 0 1 15 6.5v7A1.5 1.5 0 0 1 13.5 15h-11A1.5 1.5 0 0 1 1 13.5v-10C1 2.672 1.672 2 2.5 2z" />
+  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+    <rect x="2" y="2" width="12" height="12" rx="1" />
   </svg>
 );
 const IconSearch = () => (
   <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
     <path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85zm-5.242.656a5 5 0 1 1 0-10 5 5 0 0 1 0 10z" />
-  </svg>
-);
-const IconKeyframe = () => (
-  <svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor">
-    <path d="M4 1l5 4-5 4-5-4z" />
   </svg>
 );
 const IconEye = () => (
@@ -105,20 +114,13 @@ const IconLock = () => (
   </svg>
 );
 const IconSolo = () => (
-  <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor">
-    <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.5" fill="none" />
-    <text x="8" y="11" textAnchor="middle" fontSize="7" fontWeight="bold" fill="currentColor">S</text>
+  <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.2">
+    <circle cx="8" cy="8" r="6" />
   </svg>
 );
-const IconMute = () => (
-  <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor">
-    <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.5" fill="none" />
-    <line x1="5" y1="5" x2="11" y2="11" stroke="currentColor" strokeWidth="1.5" />
-  </svg>
-);
-const IconRec = () => (
-  <svg width="10" height="10" viewBox="0 0 16 16" fill="#e74c3c">
-    <circle cx="8" cy="8" r="5" />
+const IconAudio = () => (
+  <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+    <path d="M8 2v8" /><path d="M4 6v4" /><path d="M12 4v8" />
   </svg>
 );
 const IconEffect = () => (
@@ -128,15 +130,7 @@ const IconEffect = () => (
   </svg>
 );
 
-// ─── Sample Data ──────────────────────────────────────────────────────────────
-const SAMPLE_LAYERS: Layer[] = [
-  { id: "l1", name: "Background Render", type: "comp", inPoint: 0, outPoint: 300, blendMode: "normal", opacity: 100 },
-  { id: "l2", name: "Title Card", type: "null", inPoint: 0, outPoint: 120, blendMode: "normal", opacity: 100 },
-  { id: "l3", name: "Camera Shake", type: "adjustment", inPoint: 50, outPoint: 200, blendMode: "normal", opacity: 80 },
-  { id: "l4", name: "Particule Glow", type: "pixel", inPoint: 100, outPoint: 300, blendMode: "screen", opacity: 90 },
-  { id: "l5", name: "Depth Map", type: "effect", inPoint: 0, outPoint: 300, blendMode: "normal", opacity: 100 },
-];
-
+// ─── Constants ───────────────────────────────────────────────────────────────
 const EFFECT_PRESETS = [
   "Gaussian Blur", "Chromatic Aberration", "Color Balance", "Levels",
   "Curves", "Noise", "Sharpen", "Distort",
@@ -144,131 +138,395 @@ const EFFECT_PRESETS = [
   "Pixelate", "Tilt Shift", "Fish Eye", "Warp",
 ];
 
-// ─── Helpers ───────────────────────────────────────────────────────────────────
+const LAYER_TYPES: { value: string; label: string }[] = [
+  { value: "video", label: "Video" },
+  { value: "image", label: "Image" },
+  { value: "text", label: "Text" },
+  { value: "shape", label: "Shape" },
+  { value: "null", label: "Null" },
+  { value: "audio", label: "Audio" },
+];
+
+const CLIP_COLORS: Record<string, { bg: string; border: string; text: string }> = {
+  Video: { bg: "#243447", border: "#3a5a7a", text: "#8ab4c8" },
+  Image: { bg: "#3a2444", border: "#6a3a7a", text: "#c89ad8" },
+  Text: { bg: "#35244a", border: "#5a3a7a", text: "#b49ad8" },
+  Shape: { bg: "#244a3a", border: "#3a7a5a", text: "#8ad8b4" },
+  Audio: { bg: "#4a3a24", border: "#7a5a3a", text: "#d8b48a" },
+  Null: { bg: "#333333", border: "#555555", text: "#999999" },
+};
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
 function frameToTimecode(frames: number, fps: number): string {
-  const totalSeconds = frames / fps;
+  const safeFps = fps || 30;
+  const totalSeconds = frames / safeFps;
   const hrs = Math.floor(totalSeconds / 3600);
   const mins = Math.floor((totalSeconds % 3600) / 60);
   const secs = Math.floor(totalSeconds % 60);
-  const fr = frames % fps;
-  if (hrs > 0) return `${hrs}:${String(mins).padStart(2,"0")}:${String(secs).padStart(2,"0")}:${String(fr).padStart(2,"0")}`;
-  return `${mins}:${String(secs).padStart(2,"0")}:${String(fr).padStart(2,"0")}`;
+  const fr = Math.floor(frames % safeFps);
+  const mm = String(mins).padStart(2, "0");
+  const ss = String(secs).padStart(2, "0");
+  const ff = String(fr).padStart(2, "0");
+  return hrs > 0 ? `${hrs}:${mm}:${ss}:${ff}` : `${mins}:${ss}:${ff}`;
 }
 
-// ─── Main App ─────────────────────────────────────────────────────────────────
+function round(n: number, digits = 1): string {
+  const f = Math.pow(10, digits);
+  return String(Math.round(n * f) / f);
+}
+
+function keyframeTimes(layer: Layer): number[] {
+  const all = [
+    ...layer.animation.position.map(k => k.time),
+    ...layer.animation.scale.map(k => k.time),
+    ...layer.animation.rotation.map(k => k.time),
+    ...layer.animation.opacity.map(k => k.time),
+  ];
+  return [...new Set(all)].sort((a, b) => a - b);
+}
+
+// ─── App ─────────────────────────────────────────────────────────────────────
 function App() {
-  const [project, setProject] = useState<any>(null);
+  const [project, setProject] = useState<Project | null>(null);
+  const [layers, setLayers] = useState<Layer[]>([]);
   const [activeTool, setActiveTool] = useState<Tool>("selection");
-  const [playState, setPlayState] = useState<"stopped" | "playing" | "paused">("stopped");
-  const [currentTime, setCurrentTime] = useState(0);
-  const [fps] = useState(30);
-  const [selectedLayer, setSelectedLayer] = useState<string | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [currentFrame, setCurrentFrame] = useState(0);
+  const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
+  const [transform, setTransform] = useState<EvaluatedTransform | null>(null);
   const [projectFilter, setProjectFilter] = useState("");
-  const [treeOpen, setTreeOpen] = useState<Record<string, boolean>>({ comp: true, folder1: true });
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [status, setStatus] = useState("");
+  const [busy, setBusy] = useState(false);
+
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const animRef = useRef<number>();
+  const frameRef = useRef(0);
+  const playingRef = useRef(false);
 
-  // ── Animation loop for preview canvas ──
-  const drawCanvas = useCallback(() => {
-    const c = canvasRef.current;
-    if (!c) return;
-    const ctx = c.getContext("2d");
-    if (!ctx) return;
-    const w = c.width, h = c.height;
-    ctx.fillStyle = "#0a0a0a";
-    ctx.fillRect(0, 0, w, h);
-    // Draw a simple simulated timeline/waveform
-    const t = performance.now() / 1000;
-    ctx.strokeStyle = "#00d4aa";
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    for (let x = 0; x < w; x++) {
-      const y = h / 2 + Math.sin(x * 0.02 + t * 3) * 20 * Math.sin(x * 0.005)
-        + Math.sin(x * 0.05 + t * 5) * 8;
-      x === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-    }
-    ctx.stroke();
-    // Horizontal center line
-    ctx.strokeStyle = "#333";
-    ctx.lineWidth = 1;
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    ctx.moveTo(0, h / 2);
-    ctx.lineTo(w, h / 2);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    // Time indicator
-    const tcX = ((currentTime / 10) * w) % w;
-    ctx.strokeStyle = "#ff4444";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(tcX, 0);
-    ctx.lineTo(tcX, h);
-    ctx.stroke();
-  }, [currentTime]);
+  const fps = project?.composition.fps ?? 30;
+  const duration = project?.composition.duration ?? 10;
+  const durationFrames = Math.max(1, Math.round(duration * fps));
+  const selectedLayer = layers.find(l => l.id === selectedLayerId) ?? null;
 
-  // Animation frame loop
-  useEffect(() => {
-    const animate = () => {
-      drawCanvas();
-      if (playState === "playing") {
-        setCurrentTime(ct => (ct + 1) % (fps * 10));
-      }
-      animRef.current = requestAnimationFrame(animate);
-    };
-    animate();
-    return () => {
-      if (animRef.current) cancelAnimationFrame(animRef.current);
-    };
-  }, [drawCanvas, playState, fps]);
+  frameRef.current = currentFrame;
+  playingRef.current = playing;
 
-  // ── Create project ──
+  const flashStatus = useCallback((message: string) => {
+    setStatus(message);
+    window.setTimeout(() => setStatus(""), 2200);
+  }, []);
+
+  // ── Data sync ──────────────────────────────────────────────────────────────
+  const applyProject = useCallback((p: Project) => {
+    setProject(p);
+    setLayers(p.layers);
+  }, []);
+
+  const refresh = useCallback(async () => {
+    const p = await invoke<Project | null>("get_project");
+    if (p) applyProject(p);
+    return p;
+  }, [applyProject]);
+
   const createProject = useCallback(async () => {
+    setBusy(true);
     try {
       const p = await invoke<Project>("new_project", { name: "Untitled" });
-      setProject(p);
+      applyProject(p);
+      setCurrentFrame(0);
+      setPlaying(false);
+      setSelectedLayerId(p.layers.length > 1 ? p.layers[1].id : p.layers[0]?.id ?? null);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not create project");
+    } finally {
+      setBusy(false);
+    }
+  }, [applyProject, flashStatus]);
+
+  const saveProject = useCallback(async () => {
+    if (!project) return;
+    try {
+      const path = await invoke<string>("save_project", { path: "openflow-project.ofproj" });
+      flashStatus(`Saved to ${path}`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Save failed");
+    }
+  }, [project, flashStatus]);
+
+  // ── Playback ───────────────────────────────────────────────────────────────
+  const togglePlay = useCallback(async () => {
+    if (!project) return;
+    const next = !playingRef.current;
+    try {
+      setPlaying(next);
+      await invoke("set_playing", { playing: next });
+      if (!next) {
+        await invoke("seek", { time: frameRef.current / fps });
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  }, [project, fps]);
+
+  const pauseBackend = useCallback(() => {
+    if (playingRef.current) {
+      setPlaying(false);
+      invoke("set_playing", { playing: false }).catch(console.error);
+    }
+  }, []);
+
+  const seekToFrame = useCallback((frame: number) => {
+    const clamped = Math.max(0, Math.min(durationFrames, Math.round(frame)));
+    pauseBackend();
+    setCurrentFrame(clamped);
+    invoke("seek", { time: clamped / fps }).catch(console.error);
+  }, [durationFrames, fps, pauseBackend]);
+
+  const stepFrame = useCallback((dir: -1 | 1) => {
+    pauseBackend();
+    seekToFrame(frameRef.current + dir);
+  }, [seekToFrame, pauseBackend]);
+
+  // Playback clock
+  useEffect(() => {
+    if (!playing) return;
+    let raf = 0;
+    let last = performance.now();
+    let acc = 0;
+    const tick = (now: number) => {
+      const dt = (now - last) / 1000;
+      last = now;
+      acc += dt * fps;
+      if (acc >= 1) {
+        const advance = Math.floor(acc);
+        acc -= advance;
+        setCurrentFrame(f => {
+          const next = f + advance;
+          return next >= durationFrames ? next % durationFrames : next;
+        });
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [playing, fps, durationFrames]);
+
+  // Space bar toggles playback, arrows step frames
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.code === "Space") { e.preventDefault(); void togglePlay(); }
+      if (e.code === "ArrowRight") { e.preventDefault(); stepFrame(1); }
+      if (e.code === "ArrowLeft") { e.preventDefault(); stepFrame(-1); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [togglePlay, stepFrame]);
+
+  // Evaluate selected layer transform from the Rust animation engine
+  useEffect(() => {
+    if (!selectedLayerId || playing) return;
+    let cancelled = false;
+    invoke<EvaluatedTransform>("evaluate_layer", {
+      layerId: selectedLayerId,
+      time: currentFrame / fps,
+    })
+      .then(t => { if (!cancelled) setTransform(t); })
+      .catch(console.error);
+    return () => { cancelled = true; };
+  }, [selectedLayerId, currentFrame, fps, layers, playing]);
+
+  // Viewer canvas: simulated composite preview driven by real timeline state
+  useEffect(() => {
+    let raf = 0;
+    const draw = () => {
+      const canvas = canvasRef.current;
+      const ctx = canvas?.getContext("2d");
+      if (canvas && ctx) {
+        const w = canvas.width;
+        const h = canvas.height;
+        const gradient = ctx.createLinearGradient(0, 0, 0, h);
+        gradient.addColorStop(0, "#121a22");
+        gradient.addColorStop(1, "#0a0f14");
+        ctx.fillStyle = gradient;
+        ctx.fillRect(0, 0, w, h);
+
+        const t = performance.now() / 1000;
+        ctx.strokeStyle = "rgba(0, 212, 170, 0.18)";
+        ctx.lineWidth = 1;
+        for (let x = 0; x <= w; x += 60) {
+          ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+        }
+        for (let y = 0; y <= h; y += 60) {
+          ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+        }
+
+        // Waveform pulse
+        ctx.strokeStyle = "rgba(0, 212, 170, 0.85)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        for (let x = 0; x < w; x++) {
+          const y = h / 2
+            + Math.sin(x * 0.014 + t * 2.2) * 26 * Math.sin(x * 0.0035)
+            + Math.sin(x * 0.045 + t * 4.0) * 7;
+          if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+
+        // Composition label
+        const projectName = project?.name ?? "";
+        if (projectName) {
+          ctx.fillStyle = "rgba(0, 212, 170, 0.75)";
+          ctx.font = "600 22px 'Segoe UI', sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText(projectName.toUpperCase(), w / 2, 62);
+          ctx.fillStyle = "rgba(160, 180, 190, 0.55)";
+          ctx.font = "12px 'Segoe UI', sans-serif";
+          ctx.fillText(`${project?.composition.width}×${project?.composition.height} · ${fps} fps`, w / 2, 84);
+          ctx.textAlign = "left";
+        }
+
+        // Playhead overlay
+        const px = (frameRef.current / durationFrames) * w;
+        ctx.strokeStyle = "rgba(255, 68, 68, 0.85)";
+        ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
+      }
+      raf = requestAnimationFrame(draw);
+    };
+    draw();
+    return () => cancelAnimationFrame(raf);
+  }, [project, fps, durationFrames]);
+
+  // ── Layer operations ───────────────────────────────────────────────────────
+  const addLayer = useCallback(async (layerType: string) => {
+    if (!project) return;
+    setAddMenuOpen(false);
+    try {
+      const layer = await invoke<Layer>("add_layer", {
+        spec: {
+          layerType,
+          name: `${layerType.charAt(0).toUpperCase()}${layerType.slice(1)} ${layers.length + 1}`,
+          startTime: currentFrame / fps,
+        },
+      });
+      await refresh();
+      setSelectedLayerId(layer.id);
+      flashStatus(`Added ${layer.name}`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not add layer");
+    }
+  }, [project, layers.length, currentFrame, fps, refresh, flashStatus]);
+
+  const deleteSelectedLayer = useCallback(async () => {
+    if (!selectedLayerId) return;
+    try {
+      await invoke("delete_layer", { layerId: selectedLayerId });
+      setSelectedLayerId(null);
+      setTransform(null);
+      await refresh();
+      flashStatus("Layer deleted");
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not delete layer");
+    }
+  }, [selectedLayerId, refresh, flashStatus]);
+
+  const toggleLayerFlag = useCallback(async (layer: Layer, key: "visible" | "locked" | "enabled") => {
+    try {
+      await invoke("update_layer", { layer: { ...layer, [key]: !layer[key] } });
+      await refresh();
+    } catch (e) {
+      console.error(e);
+    }
+  }, [refresh]);
+
+  const addKeyframe = useCallback(async (property: AnimProperty) => {
+    if (!selectedLayerId || !transform) return;
+    const time = currentFrame / fps;
+    const args: Record<string, unknown> = {
+      layerId: selectedLayerId,
+      property,
+      time,
+      x: property === "position" ? transform.x
+        : property === "scale" ? transform.scaleX
+        : property === "rotation" ? transform.rotation
+        : transform.opacity,
+      easing: "Linear",
+    };
+    if (property === "position") args.y = transform.y;
+    if (property === "scale") args.y = transform.scaleY;
+    try {
+      await invoke("add_keyframe", args);
+      await refresh();
+      flashStatus(`Keyframe @ ${frameToTimecode(currentFrame, fps)}`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not add keyframe");
+    }
+  }, [selectedLayerId, transform, currentFrame, fps, refresh, flashStatus]);
+
+  const removeKeyframesAt = useCallback(async (layer: Layer, time: number) => {
+    try {
+      await Promise.all(
+        (["position", "scale", "rotation", "opacity"] as AnimProperty[]).map(property =>
+          invoke("remove_keyframe", { layerId: layer.id, property, time })
+        )
+      );
+      await refresh();
+    } catch (e) {
+      console.error(e);
+    }
+  }, [refresh]);
+
+  // ── Effect operations ──────────────────────────────────────────────────────
+  const applyEffect = useCallback(async (effectName: string) => {
+    try {
+      const effects = await invoke<ActiveEffect[]>("apply_effect", { effectName });
+      setProject(p => (p ? { ...p, effects } : p));
+      flashStatus(`Applied ${effectName}`);
+    } catch (e) {
+      console.error(e);
+    }
+  }, [flashStatus]);
+
+  const toggleEffect = useCallback(async (effectId: string) => {
+    try {
+      const effects = await invoke<ActiveEffect[]>("toggle_effect", { effectId });
+      setProject(p => (p ? { ...p, effects } : p));
     } catch (e) {
       console.error(e);
     }
   }, []);
 
-  // ── Save project ──
-  const saveProject = useCallback(async () => {
-    if (project) await invoke("save_project", { path: "project.ofproj" }).catch(console.error);
-  }, [project]);
-
-  // ── Transport controls ──
-  const togglePlay = useCallback(() => {
-    setPlayState(s => s === "playing" ? "paused" : "playing");
-  }, []);
-  const stepFrame = useCallback((dir: -1 | 1) => {
-    setCurrentTime(t => Math.max(0, t + dir));
-  }, []);
-  const goToFrame = useCallback(() => {
-    setCurrentTime(0);
-    setPlayState("stopped");
+  const removeEffect = useCallback(async (effectId: string) => {
+    try {
+      const effects = await invoke<ActiveEffect[]>("remove_effect", { effectId });
+      setProject(p => (p ? { ...p, effects } : p));
+    } catch (e) {
+      console.error(e);
+    }
   }, []);
 
-  // ── Project tree items ──
-  const [compItems] = useState([
-    { id: "comp", label: "Comp 1", icon: "🎞️", children: ["asset1", "asset2", "asset3"] },
-    { id: "folder1", label: "Footage", icon: "📁", children: [] },
-    { id: "folder2", label: "Precomps", icon: "📂", children: ["pre1", "pre2"] },
-  ]);
-  const [footageItems] = useState([
-    { id: "asset1", label: "bg_gradient.mp4", type: "video" },
-    { id: "asset2", label: "title_card.png", type: "image" },
-    { id: "asset3", label: "audio_track.wav", type: "audio" },
-    { id: "pre1", label: "glow_effect.kpef", type: "preset" },
-    { id: "pre2", label: "depth_map.onnx", type: "model" },
-  ]);
+  // ── Timeline ruler ─────────────────────────────────────────────────────────
+  const onRulerClick = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    seekToFrame(ratio * durationFrames);
+  }, [durationFrames, seekToFrame]);
 
-  const filteredFootage = footageItems.filter(a =>
-    a.label.toLowerCase().includes(projectFilter.toLowerCase())
+  const rulerStep = duration <= 10 ? 1 : duration <= 30 ? 2 : 5;
+  const rulerMarks: number[] = [];
+  for (let s = 0; s <= duration; s += rulerStep) rulerMarks.push(s);
+
+  const filteredLayers = layers.filter(l =>
+    l.name.toLowerCase().includes(projectFilter.toLowerCase())
   );
 
-  // ── Toolbar button helper ──
-  const toolBtn = (tool: Tool, label: string, icon: React.ReactNode) => (
+  const toolBtn = (tool: Tool, label: string, icon: ReactNode) => (
     <button
       key={tool}
       className={`tool-btn ${activeTool === tool ? "active" : ""}`}
@@ -279,6 +537,7 @@ function App() {
     </button>
   );
 
+  // ── Splash ─────────────────────────────────────────────────────────────────
   if (!project) {
     return (
       <div className="app dark">
@@ -287,13 +546,13 @@ function App() {
             <span className="splash-icon">◆</span>
             <span className="splash-title">OPENFLOW</span>
           </div>
-          <p className="splash-sub">Professional Motion Compositing & VFX Editor</p>
+          <p className="splash-sub">Professional Motion Compositing &amp; VFX Editor</p>
           <div className="splash-actions">
-            <button className="btn-primary" onClick={createProject}>
-              ✦ New Project
+            <button className="btn-primary" onClick={createProject} disabled={busy}>
+              {busy ? "Creating…" : "✦ New Project"}
             </button>
-            <button className="btn-secondary">Open Existing…</button>
-            <button className="btn-ghost">Templates</button>
+            <button className="btn-secondary" disabled title="Import dialog coming next">Open Existing…</button>
+            <button className="btn-ghost" disabled>Templates</button>
           </div>
           <div className="splash-meta">
             <span>v0.1.0</span>
@@ -305,152 +564,136 @@ function App() {
     );
   }
 
+  const comp = project.composition;
+  const selectedColors = selectedLayer ? CLIP_COLORS[selectedLayer.layerType] : null;
+
+  // ── Editor ─────────────────────────────────────────────────────────────────
   return (
     <div className="app dark">
-      {/* ── Title Bar (non-drag area for window controls) ── */}
       <header className="titlebar">
         <div className="titlebar-left">
           <span className="logo">OPENFLOW</span>
-          <span className="proj-name">— Untitled</span>
+          <span className="proj-name">— {project.name}</span>
         </div>
         <div className="titlebar-center">
-          <span className="title-status">{playState === "playing" ? "▶ PLAYING" : playState === "paused" ? "❚❚ PAUSED" : "■ STOPPED"} &nbsp;·&nbsp; {frameToTimecode(currentTime, fps)} / {frameToTimecode(fps * 10, fps)}</span>
+          {status
+            ? <span className="title-status status-flash">{status}</span>
+            : <span className="title-status">
+                {playing ? "▶ PLAYING" : "■ STOPPED"} · {frameToTimecode(currentFrame, fps)} / {frameToTimecode(durationFrames, fps)}
+              </span>}
         </div>
         <div className="titlebar-controls">
-          <button className="tb-btn" title="Save (Ctrl+S)" onClick={saveProject}>💾</button>
-          <button className="tb-btn" title="Undo">↩</button>
-          <button className="tb-btn" title="Redo">↪</button>
+          <button className="tb-btn" title="Save (writes openflow-project.ofproj)" onClick={saveProject}>💾</button>
         </div>
       </header>
 
-      {/* ── Menu Bar ── */}
       <nav className="menubar">
         {["File", "Edit", "Composition", "Layer", "Animation", "Effects", "View", "Help"].map(m => (
-          <button key={m} className="menu-item">{m}</button>
+          <button key={m} className="menu-item" disabled={m !== "File"}>{m}</button>
         ))}
       </nav>
 
-      {/* ── Main Workspace ── */}
       <div className="workspace">
-
-        {/* ═══ LEFT PANEL: Project ═══ */}
+        {/* ═══ LEFT: Project ═══ */}
         <aside className="panel panel-project">
           <div className="panel-header">
             <span>Project</span>
             <div className="panel-actions">
-              <button className="panel-btn" title="Import">+</button>
-              <button className="panel-btn" title="New Folder">📁</button>
+              <button className="panel-btn" title="Import media (coming soon)" disabled>+</button>
             </div>
           </div>
           <div className="search-bar">
             <IconSearch />
             <input
-              placeholder="Filter…"
+              placeholder="Filter layers…"
               value={projectFilter}
               onChange={e => setProjectFilter(e.target.value)}
             />
           </div>
+
           <div className="project-tree">
-            {compItems.map(item => (
-              <div key={item.id} className="tree-folder">
+            <div className="tree-folder">
+              <div className="folder-row static">
+                <span className="chevron">▾</span>
+                <span className="folder-icon">🎞️</span>
+                <span>{comp.name}</span>
+                <span className="tree-count">{layers.length}</span>
+              </div>
+              {filteredLayers.slice().reverse().map(layer => (
                 <button
-                  className="folder-row"
-                  onClick={() => setTreeOpen(p => ({ ...p, [item.id]: !p[item.id] }))}
+                  key={layer.id}
+                  className={`tree-item tree-layer ${selectedLayerId === layer.id ? "selected" : ""}`}
+                  onClick={() => setSelectedLayerId(layer.id)}
                 >
-                  <span className="chevron">{treeOpen[item.id] ? "▾" : "▸"}</span>
-                  <span className="folder-icon">{item.icon}</span>
-                  <span>{item.label}</span>
+                  <span
+                    className="layer-type-dot"
+                    style={{ background: CLIP_COLORS[layer.layerType]?.border ?? "#555" }}
+                  />
+                  <span className="tree-layer-name">{layer.name}</span>
+                  <span className="file-ext">{layer.layerType.toUpperCase()}</span>
                 </button>
-                {treeOpen[item.id] && item.children.map(cid => {
-                  const child = footageItems.find(a => a.id === cid);
-                  if (!child) return null;
-                  return (
-                    <div key={cid} className="tree-item">
-                      <span className="file-ext">{child.type === "video" ? "MP4" : child.type === "image" ? "PNG" : child.type === "audio" ? "WAV" : "KPE"}</span>
-                      <span>{child.label}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            ))}
+              ))}
+            </div>
           </div>
+
           <div className="panel-divider" />
-          <div className="panel-header"><span>Footage</span></div>
-          <div className="footage-list">
-            {filteredFootage.map(a => (
-              <div key={a.id} className="footage-item">
-                <span className="ftype-icon">
-                  {a.type === "video" ? "🎬" : a.type === "image" ? "🖼" : a.type === "audio" ? "🔊" : "⚙"}
-                </span>
-                <span className="ft-label">{a.label}</span>
-              </div>
-            ))}
+          <div className="panel-header"><span>Composition</span></div>
+          <div className="comp-info">
+            <div className="comp-row"><span>Resolution</span><span>{comp.width} × {comp.height}</span></div>
+            <div className="comp-row"><span>Frame Rate</span><span>{fps} fps</span></div>
+            <div className="comp-row"><span>Duration</span><span>{round(duration, 2)} s</span></div>
+            <div className="comp-row"><span>Layers</span><span>{layers.length}</span></div>
+            <div className="comp-row"><span>Effects</span><span>{project.effects.length}</span></div>
           </div>
         </aside>
 
         {/* ═══ CENTER TOP: Viewer ═══ */}
         <section className="viewer-area">
-          {/* Viewer toolbar */}
           <div className="viewer-toolbar">
             <div className="tools-group">
               {toolBtn("selection", "Selection (V)", <IconSelection />)}
-              {toolBtn("hand", "Hand (H)", <IconHand />)}
+              {toolBtn("hand", "Pan (H)", <IconHand />)}
               {toolBtn("zoom", "Zoom (Z)", <IconZoom />)}
             </div>
             <div className="tools-group tools-group-right">
-              <select className="view-select" defaultValue="fullscreen">
+              <span className="viewer-meta">{comp.name}</span>
+              <select className="view-select" defaultValue="Fit">
                 <option>Fit</option>
-                <option>Half</option>
-                <option>Full</option>
-                <option>Actual Size</option>
+                <option>50%</option>
+                <option>100%</option>
               </select>
             </div>
           </div>
 
-          {/* Canvas */}
           <div className="canvas-area">
-            <canvas
-              ref={canvasRef}
-              width={800}
-              height={450}
-              className="preview-canvas"
-            />
-            {/* Overlay HUD */}
+            <canvas ref={canvasRef} width={960} height={540} className="preview-canvas" />
             <div className="hud-overlay">
               <span className="hud-label">RGB</span>
-              <span className="hud-res">1920×1080</span>
+              <span className="hud-res">{comp.width}×{comp.height}</span>
               <span className="hud-fps">{fps} fps</span>
             </div>
           </div>
 
-          {/* Playback controls */}
           <div className="transport-bar">
             <div className="tc-display">
-              <span className="tc-main">{frameToTimecode(currentTime, fps)}</span>
-              <span className="tc-info">{frameToTimecode(currentTime, fps)} / {frameToTimecode(fps * 10, fps)}</span>
+              <span className="tc-main">{frameToTimecode(currentFrame, fps)}</span>
+              <span className="tc-info">frame {currentFrame} / {durationFrames}</span>
             </div>
             <div className="transport-buttons">
-              <button className="trans-btn" title="Go to start" onClick={goToFrame}><IconStepBack /></button>
-              <button className="trans-btn" title="Previous frame" onClick={() => stepFrame(-1)}><IconFrame /></button>
+              <button className="trans-btn" title="Go to start" onClick={() => seekToFrame(0)}><IconStart /></button>
+              <button className="trans-btn" title="Previous frame (←)" onClick={() => stepFrame(-1)}><IconFrame /></button>
               <button
                 className="trans-btn trans-play"
-                title={playState === "playing" ? "Pause" : "Play"}
+                title={playing ? "Pause (Space)" : "Play (Space)"}
                 onClick={togglePlay}
               >
-                {playState === "playing" ? <IconPause /> : <IconPlay />}
+                {playing ? <IconPause /> : <IconPlay />}
               </button>
-              <button className="trans-btn" title="Next frame" onClick={() => stepFrame(1)}><IconFrame /></button>
-              <button className="trans-btn" title="Loop"><IconRec /></button>
+              <button className="trans-btn" title="Next frame (→)" onClick={() => stepFrame(1)}><IconFrame /></button>
+              <button className="trans-btn" title="Go to end" onClick={() => seekToFrame(durationFrames)}><IconStart /></button>
             </div>
             <div className="transport-extra">
-              <select className="tiny-select">
-                <option>Normal</option>
-                <option>0.25x</option>
-                <option>0.5x</option>
-                <option>1x</option>
-                <option>2x</option>
-              </select>
-              <span className="zoom-mini">100%</span>
+              <span className="zoom-mini">{round((currentFrame / durationFrames) * 100, 0)}%</span>
             </div>
           </div>
         </section>
@@ -459,90 +702,197 @@ function App() {
         <section className="timeline-area">
           <div className="timeline-toolbar">
             <button className="tl-tool active">Layers</button>
-            <button className="tl-tool">Graph Editor</button>
-            <button className="tl-tool">Audio</button>
+            <button className="tl-tool" disabled>Graph Editor</button>
             <div className="tl-spacer" />
-            <button className="tl-tool">+ Add Layer</button>
-            <button className="tl-tool">⚙</button>
-          </div>
-          <div className="timeline-body">
-            {/* Ruler */}
-            <div className="timeline-ruler">
-              {Array.from({ length: 11 }, (_, i) => (
-                <span key={i} className="ruler-mark">{frameToTimecode(i * fps * 2, fps).split(":").pop()}</span>
-              ))}
-              <div className="playhead" style={{ left: `${(currentTime / (fps * 10)) * 100}%` }} />
-            </div>
-            {/* Layer tracks */}
-            <div className="layer-tracks">
-              {[...SAMPLE_LAYERS].reverse().map(layer => (
-                <div
-                  key={layer.id}
-                  className={`layer-track ${selectedLayer === layer.id ? "selected" : ""}`}
-                  onClick={() => setSelectedLayer(layer.id)}
-                >
-                  <div className="track-header">
-                    <span className="track-icon"><IconEye /></span>
-                    <span className="track-mute"><IconMute /></span>
-                    <span className="track-solo"><IconSolo /></span>
-                    <span className="track-lock"><IconLock /></span>
-                    <span className="track-label">{layer.name}</span>
-                    <span className="track-type-tag">{layer.type}</span>
-                  </div>
-                  <div className="track-body">
-                    {/* Keyframes */}
-                    <div className="keyframe-line">
-                      {layer.id === "l3" && <span className="kf-marker" style={{ left: "20%" }}>◆</span>}
-                      {layer.id === "l3" && <span className="kf-marker" style={{ left: "60%" }}>◆</span>}
-                      {layer.id === "l4" && <span className="kf-marker" style={{ left: "35%" }}>◆</span>}
-                    </div>
-                    {/* Clip bar */}
-                    <div
-                      className={`clip-bar ${layer.blendMode !== "normal" ? "blend-special" : ""}`}
-                      style={{
-                        left: `${(layer.inPoint / (fps * 10)) * 100}%`,
-                        width: `${((layer.outPoint - layer.inPoint) / (fps * 10)) * 100}%`,
-                      }}
-                    >
-                      <span className="clip-label">{layer.name.slice(0, 16)}</span>
-                    </div>
-                  </div>
+            <div className="add-layer-wrap">
+              <button
+                className="tl-tool primary"
+                onClick={() => setAddMenuOpen(o => !o)}
+              >
+                + Add Layer
+              </button>
+              {addMenuOpen && (
+                <div className="add-layer-menu">
+                  {LAYER_TYPES.map(t => (
+                    <button key={t.value} className="add-layer-item" onClick={() => addLayer(t.value)}>
+                      <span className={`layer-type-dot type-${t.value}`} />
+                      {t.label}
+                    </button>
+                  ))}
                 </div>
+              )}
+            </div>
+            <button
+              className="tl-tool danger"
+              title="Delete selected layer"
+              disabled={!selectedLayerId}
+              onClick={deleteSelectedLayer}
+            >
+              Delete
+            </button>
+          </div>
+
+          <div className="timeline-body">
+            <div className="timeline-ruler" onClick={onRulerClick}>
+              {rulerMarks.map(s => (
+                <span key={s} className="ruler-mark" style={{ left: `${(s / duration) * 100}%` }}>
+                  {s}s
+                </span>
               ))}
+              <div
+                className="playhead"
+                style={{ left: `${(currentFrame / durationFrames) * 100}%` }}
+              />
+            </div>
+
+            <div className="layer-tracks">
+              {layers.length === 0 && (
+                <div className="empty-timeline">
+                  No layers yet — use <strong>+ Add Layer</strong> to start building the composition.
+                </div>
+              )}
+              {layers.slice().reverse().map(layer => {
+                const colors = CLIP_COLORS[layer.layerType] ?? CLIP_COLORS.Null;
+                const clipLeft = (layer.startTime / duration) * 100;
+                const clipWidth = Math.min(100 - clipLeft, (layer.duration / duration) * 100);
+                const kfs = keyframeTimes(layer);
+                return (
+                  <div
+                    key={layer.id}
+                    className={`layer-track ${selectedLayerId === layer.id ? "selected" : ""} ${!layer.visible ? "hidden-layer" : ""}`}
+                    onClick={() => setSelectedLayerId(layer.id)}
+                  >
+                    <div className="track-header">
+                      <button
+                        className={`track-icon-btn ${layer.visible ? "on" : "off"}`}
+                        title={layer.visible ? "Hide layer" : "Show layer"}
+                        onClick={e => { e.stopPropagation(); toggleLayerFlag(layer, "visible"); }}
+                      >
+                        <IconEye />
+                      </button>
+                      <button
+                        className={`track-icon-btn ${layer.locked ? "on" : "off"}`}
+                        title={layer.locked ? "Unlock layer" : "Lock layer"}
+                        onClick={e => { e.stopPropagation(); toggleLayerFlag(layer, "locked"); }}
+                      >
+                        <IconLock />
+                      </button>
+                      <span className="track-icon-btn dim"><IconSolo /></span>
+                      <span className="track-icon-btn dim"><IconAudio /></span>
+                      <span className="track-label">{layer.name}</span>
+                      <span className="track-type-tag">{layer.layerType}</span>
+                    </div>
+                    <div className="track-body">
+                      <div className="clip-bar" style={{ left: `${clipLeft}%`, width: `${clipWidth}%`, background: colors.bg, borderColor: colors.border }}>
+                        <span className="clip-label" style={{ color: colors.text }}>
+                          {layer.blendMode !== "Normal" ? `${layer.blendMode} · ` : ""}{layer.name}
+                        </span>
+                      </div>
+                      {kfs.map(t => (
+                        <span
+                          key={t}
+                          className="kf-marker"
+                          style={{ left: `${(t / duration) * 100}%` }}
+                          title={`Keyframe @ ${round(t, 2)}s — double-click to remove`}
+                          onDoubleClick={e => { e.stopPropagation(); void removeKeyframesAt(layer, t); }}
+                        >
+                          ◆
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         </section>
 
-        {/* ═══ RIGHT PANEL: Properties + Effects ═══ */}
+        {/* ═══ RIGHT: Properties + Effects ═══ */}
         <aside className="panel-right">
-          {/* Effect Controls */}
           <div className="prop-panel">
             <div className="panel-header">
               <span>Effect Controls</span>
               <div className="panel-actions">
-                <button className="panel-btn">⚙</button>
+                {selectedLayer && (
+                  <span className="selected-chip" style={{ borderColor: selectedColors?.border }}>
+                    {selectedLayer.name}
+                  </span>
+                )}
               </div>
             </div>
             {selectedLayer ? (
               <div className="props-content">
                 <div className="prop-section">
                   <div className="prop-section-title">Transform</div>
-                  <PropertyRow label="Position" value="960, 540, 0" />
-                  <PropertyRow label="Anchor Point" value="960, 540" />
-                  <PropertyRow label="Scale" value="100%, 100%" />
-                  <PropertyRow label="Rotation" value="0°" hasKeyframe />
-                  <PropertyRow label="Opacity" value="100%" hasKeyframe />
+                  <PropertyRow
+                    label="Position"
+                    value={transform ? `${round(transform.x)}, ${round(transform.y)}` : "—"}
+                    onKeyframe={() => addKeyframe("position")}
+                    hasKeyframes={selectedLayer.animation.position.length > 0}
+                  />
+                  <PropertyRow
+                    label="Scale"
+                    value={transform ? `${round(transform.scaleX)}%, ${round(transform.scaleY)}%` : "—"}
+                    onKeyframe={() => addKeyframe("scale")}
+                    hasKeyframes={selectedLayer.animation.scale.length > 0}
+                  />
+                  <PropertyRow
+                    label="Rotation"
+                    value={transform ? `${round(transform.rotation)}°` : "—"}
+                    onKeyframe={() => addKeyframe("rotation")}
+                    hasKeyframes={selectedLayer.animation.rotation.length > 0}
+                  />
+                  <PropertyRow
+                    label="Opacity"
+                    value={transform ? `${round(transform.opacity)}%` : "—"}
+                    onKeyframe={() => addKeyframe("opacity")}
+                    hasKeyframes={selectedLayer.animation.opacity.length > 0}
+                  />
                 </div>
+
                 <div className="prop-section">
-                  <div className="prop-section-title">Motion</div>
-                  <PropertyRow label="Blend Mode" value={SAMPLE_LAYERS.find(l=>l.id===selectedLayer)?.blendMode ?? "normal"} />
-                  <PropertyRow label="Track Mattes" value="None" />
+                  <div className="prop-section-title">Layer</div>
+                  <div className="prop-row">
+                    <span className="prop-label">Type</span>
+                    <span className="prop-value">{selectedLayer.layerType}</span>
+                  </div>
+                  <div className="prop-row">
+                    <span className="prop-label">Blend Mode</span>
+                    <span className="prop-value">{selectedLayer.blendMode}</span>
+                  </div>
+                  <div className="prop-row">
+                    <span className="prop-label">In Point</span>
+                    <span className="prop-value">{round(selectedLayer.startTime, 2)}s</span>
+                  </div>
+                  <div className="prop-row">
+                    <span className="prop-label">Duration</span>
+                    <span className="prop-value">{round(selectedLayer.duration, 2)}s</span>
+                  </div>
+                  <div className="prop-row">
+                    <span className="prop-label">Keyframes</span>
+                    <span className="prop-value">{keyframeTimes(selectedLayer).length}</span>
+                  </div>
                 </div>
+
                 <div className="prop-section">
                   <div className="prop-section-title">Applied Effects</div>
-                  <AppliedEffect name="Gaussian Blur" enabled />
-                  <AppliedEffect name="Chromatic Aberration" enabled={false} />
-                  <button className="add-effect-btn">+ Add Effect</button>
+                  {project.effects.length === 0 ? (
+                    <div className="small-empty">No effects — pick a preset below.</div>
+                  ) : (
+                    project.effects.map(effect => (
+                      <div key={effect.effectId} className={`applied-effect ${effect.enabled ? "" : "disabled"}`}>
+                        <button
+                          className="ae-toggle"
+                          title={effect.enabled ? "Disable" : "Enable"}
+                          onClick={() => toggleEffect(effect.effectId)}
+                        >
+                          {effect.enabled ? "●" : "○"}
+                        </button>
+                        <span className="ae-name">{effect.effectId.replace(/_/g, " ")}</span>
+                        <button className="ae-remove" title="Remove" onClick={() => removeEffect(effect.effectId)}>×</button>
+                      </div>
+                    ))
+                  )}
                 </div>
               </div>
             ) : (
@@ -552,21 +902,13 @@ function App() {
             )}
           </div>
 
-          {/* Effects & Presets */}
           <div className="effects-panel">
             <div className="panel-header">
               <span>Effects &amp; Presets</span>
-              <div className="panel-actions">
-                <button className="panel-btn">+</button>
-              </div>
-            </div>
-            <div className="search-bar small">
-              <IconSearch />
-              <input placeholder="Browse effects…" />
             </div>
             <div className="effects-grid">
               {EFFECT_PRESETS.map(effect => (
-                <button key={effect} className="effect-chip">
+                <button key={effect} className="effect-chip" onClick={() => applyEffect(effect)}>
                   <IconEffect />
                   <span>{effect}</span>
                 </button>
@@ -579,23 +921,31 @@ function App() {
   );
 }
 
-// ─── Sub-components ────────────────────────────────────────────────────────────
-function PropertyRow({ label, value, hasKeyframe }: { label: string; value: string; hasKeyframe?: boolean }) {
+// ─── Sub-components ──────────────────────────────────────────────────────────
+function PropertyRow({
+  label,
+  value,
+  onKeyframe,
+  hasKeyframes,
+}: {
+  label: string;
+  value: string;
+  onKeyframe?: () => void;
+  hasKeyframes?: boolean;
+}) {
   return (
     <div className="prop-row">
       <span className="prop-label">{label}</span>
       <span className="prop-value">{value}</span>
-      {hasKeyframe && <span className="kf-dot" title="Has keyframe" />}
-    </div>
-  );
-}
-
-function AppliedEffect({ name, enabled = true }: { name: string; enabled?: boolean }) {
-  return (
-    <div className={`applied-effect ${enabled ? "" : "disabled"}`}>
-      <span className="ae-toggle">{enabled ? "●" : "○"}</span>
-      <span className="ae-name">{name}</span>
-      <button className="ae-remove">×</button>
+      {onKeyframe && (
+        <button
+          className={`kf-btn ${hasKeyframes ? "has-kf" : ""}`}
+          title={`Add keyframe for ${label} at playhead`}
+          onClick={onKeyframe}
+        >
+          ◆
+        </button>
+      )}
     </div>
   );
 }

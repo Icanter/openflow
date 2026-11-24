@@ -10,6 +10,27 @@ pub struct Point {
     pub y: f64,
 }
 
+impl std::ops::Add for Point {
+    type Output = Point;
+    fn add(self, other: Point) -> Point {
+        Point { x: self.x + other.x, y: self.y + other.y }
+    }
+}
+
+impl std::ops::Sub for Point {
+    type Output = Point;
+    fn sub(self, other: Point) -> Point {
+        Point { x: self.x - other.x, y: self.y - other.y }
+    }
+}
+
+impl std::ops::Mul<f64> for Point {
+    type Output = Point;
+    fn mul(self, scalar: f64) -> Point {
+        Point { x: self.x * scalar, y: self.y * scalar }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum EasingType {
     Linear,
@@ -22,13 +43,15 @@ pub enum EasingType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Keyframe<T> {
     pub time: f64,
     pub value: T,
     pub easing: EasingType,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct LayerAnimation {
     pub position: Vec<Keyframe<Point>>,
     pub scale: Vec<Keyframe<Point>>,
@@ -42,6 +65,7 @@ pub enum LayerType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Layer {
     pub id: LayerId,
     pub name: String,
@@ -64,6 +88,40 @@ pub struct Layer {
     pub fill: Option<String>,
 }
 
+impl Layer {
+    pub fn new(name: &str, layer_type: LayerType) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.to_string(),
+            layer_type,
+            enabled: true,
+            locked: false,
+            visible: true,
+            start_time: 0.0,
+            duration: 5.0,
+            animation: LayerAnimation::default(),
+            blend_mode: BlendMode::Normal,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            rotation_z: 0.0,
+            media_path: None,
+            text_content: None,
+            font_size: None,
+            color: None,
+            shape_type: None,
+            fill: None,
+        }
+    }
+
+    /// Frames covered by this layer at the given fps.
+    pub fn frame_span(&self, fps: f64) -> (f64, f64) {
+        (self.start_time * fps, (self.start_time + self.duration) * fps)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BlendMode {
     Normal, Multiply, Screen, Overlay,
@@ -73,6 +131,7 @@ pub enum BlendMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Composition {
     pub width: u32,
     pub height: u32,
@@ -83,6 +142,7 @@ pub struct Composition {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ActiveEffect {
     pub effect_id: EffectId,
     pub params: std::collections::HashMap<String, serde_json::Value>,
@@ -90,6 +150,7 @@ pub struct ActiveEffect {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Project {
     pub id: LayerId,
     pub name: String,
@@ -117,5 +178,29 @@ impl Project {
             layers: Vec::new(),
             effects: Vec::new(),
         }
+    }
+
+    pub fn layer(&self, id: LayerId) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.id == id)
+    }
+
+    pub fn layer_mut(&mut self, id: LayerId) -> Option<&mut Layer> {
+        self.layers.iter_mut().find(|l| l.id == id)
+    }
+
+    pub fn add_layer(&mut self, layer: Layer) -> Layer {
+        self.layers.push(layer.clone());
+        layer
+    }
+
+    pub fn remove_layer(&mut self, id: LayerId) -> bool {
+        let before = self.layers.len();
+        self.layers.retain(|l| l.id != id);
+        self.layers.len() != before
+    }
+
+    pub fn touch(&mut self) {
+        self.updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     }
 }

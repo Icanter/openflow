@@ -501,7 +501,124 @@ body {
   background: #00d4aa22; border-color: #00d4aa44; color: #00d4aa;
 }
 
-/* ── Scrollbar styling ── */
+/* ═══════════════════════════════════════════════════════════════════════════
+   WIRED UI ADDITIONS
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* Disabled states */
+button:disabled { opacity: 0.4; cursor: not-allowed; }
+button:disabled:hover { background: transparent; color: inherit; border-color: transparent; }
+
+.status-flash { color: #00d4aa !important; }
+
+/* Project tree */
+.folder-row.static { cursor: default; }
+.tree-count {
+  margin-left: auto; font-size: 9px; color: #555;
+  background: #2a2a2a; border-radius: 8px; padding: 0 6px;
+}
+button.tree-item {
+  width: 100%; background: transparent; border: none;
+  display: flex; align-items: center; gap: 6px;
+  padding: 4px 10px 4px 24px;
+  font-size: 11px; color: #999; cursor: pointer; text-align: left;
+}
+button.tree-item:hover { background: #252525; color: #ccc; }
+button.tree-item.selected { background: #16352b; color: #d8fff5; }
+.tree-layer-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.layer-type-dot {
+  width: 7px; height: 7px; border-radius: 2px; flex-shrink: 0;
+}
+.layer-type-dot.type-video { background: #3a5a7a; }
+.layer-type-dot.type-image { background: #6a3a7a; }
+.layer-type-dot.type-text { background: #7a5a9a; }
+.layer-type-dot.type-shape { background: #3a7a5a; }
+.layer-type-dot.type-audio { background: #7a5a3a; }
+.layer-type-dot.type-null { background: #555; }
+
+/* Composition info */
+.comp-info { padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; }
+.comp-row {
+  display: flex; justify-content: space-between;
+  font-size: 11px; color: #666;
+}
+.comp-row span:last-child { color: #aaa; font-variant-numeric: tabular-nums; }
+
+/* Viewer meta */
+.viewer-meta { font-size: 11px; color: #666; margin-right: 8px; }
+
+/* Add-layer dropdown */
+.add-layer-wrap { position: relative; }
+.add-layer-menu {
+  position: absolute; bottom: calc(100% + 4px); right: 0;
+  background: #262626; border: 1px solid #3a3a3a; border-radius: 6px;
+  box-shadow: 0 6px 24px rgba(0,0,0,0.5);
+  padding: 4px; z-index: 100; min-width: 140px;
+  display: flex; flex-direction: column; gap: 2px;
+}
+.add-layer-item {
+  display: flex; align-items: center; gap: 8px;
+  background: transparent; border: none; color: #bbb;
+  font-size: 11px; text-align: left; padding: 6px 10px;
+  border-radius: 4px; cursor: pointer;
+}
+.add-layer-item:hover { background: #333; color: #fff; }
+
+.tl-tool.danger { color: #a55; }
+.tl-tool.danger:hover:not(:disabled) { background: #3a2020; color: #ff7777; }
+
+/* Empty timeline */
+.empty-timeline {
+  padding: 28px 16px; text-align: center;
+  color: #555; font-size: 12px;
+}
+.empty-timeline strong { color: #777; }
+
+/* Track buttons */
+.track-icon-btn {
+  background: transparent; border: none; cursor: pointer;
+  color: #555; padding: 2px 3px; border-radius: 3px;
+  display: flex; align-items: center; font-size: 10px;
+}
+.track-icon-btn:hover { background: #333; color: #aaa; }
+.track-icon-btn.on { color: #7a9; }
+.track-icon-btn.off { color: #444; }
+.track-icon-btn.dim { color: #3a3a3a; cursor: default; }
+.track-icon-btn.dim:hover { background: transparent; color: #3a3a3a; }
+.hidden-layer .clip-bar { opacity: 0.35; }
+.hidden-layer .track-label { color: #555; }
+
+/* Keyframe markers in tracks */
+.kf-marker {
+  position: absolute; top: 2px;
+  font-size: 9px; line-height: 1;
+  color: #00d4aa; cursor: pointer;
+  transform: translateX(-50%);
+  z-index: 5; opacity: 0.9;
+}
+.kf-marker:hover { color: #66ffdd; transform: translateX(-50%) scale(1.3); }
+
+/* Keyframe diamond button in properties */
+.kf-btn {
+  background: transparent; border: none; cursor: pointer;
+  color: #445; font-size: 10px; padding: 0 2px; line-height: 1;
+}
+.kf-btn:hover { color: #00d4aa; }
+.kf-btn.has-kf { color: #00d4aa; }
+
+/* Selected layer chip */
+.selected-chip {
+  font-size: 9px; color: #bbb;
+  border: 1px solid #444; border-radius: 3px;
+  padding: 1px 6px; max-width: 130px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.small-empty { font-size: 10px; color: #555; padding: 4px 6px; }
+
+/* Timeline ruler: label alignment */
+.timeline-ruler { cursor: pointer; }
+
+/* Scrollbar styling */
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: #1a1a1a; }
 ::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 3px; }

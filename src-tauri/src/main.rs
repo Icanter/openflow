@@ -1,40 +1,462 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use openflow_core::Project;
+use openflow_core::animation::evaluate_keyframe;
+use openflow_core::timeline::Timeline;
+use openflow_core::{
+    ActiveEffect, BlendMode, EasingType, Keyframe, Layer, LayerType, Point, Project,
+};
 use std::sync::Mutex;
 use tauri::State;
+use uuid::Uuid;
+
+// ─── App State ───────────────────────────────────────────────────────────────
 
 struct AppState {
     project: Mutex<Option<Project>>,
+    timeline: Mutex<Timeline>,
 }
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+
+fn parse_layer_type(raw: &str) -> Result<LayerType, String> {
+    match raw.to_lowercase().as_str() {
+        "video" => Ok(LayerType::Video),
+        "image" => Ok(LayerType::Image),
+        "text" => Ok(LayerType::Text),
+        "shape" => Ok(LayerType::Shape),
+        "audio" => Ok(LayerType::Audio),
+        "null" | "adjustment" => Ok(LayerType::Null),
+        other => Err(format!("Unknown layer type: {other}")),
+    }
+}
+
+fn parse_easing(raw: &str) -> EasingType {
+    let normalized = raw.to_lowercase().replace('_', "").replace(' ', "").replace('-', "");
+    match normalized.as_str() {
+        "easeinquad" => EasingType::EaseInQuad,
+        "easeoutquad" => EasingType::EaseOutQuad,
+        "easeinoutquad" => EasingType::EaseInOutQuad,
+        "easeincubic" => EasingType::EaseInCubic,
+        "easeoutcubic" => EasingType::EaseOutCubic,
+        "easeinoutcubic" => EasingType::EaseInOutCubic,
+        "easeinexpo" => EasingType::EaseInExpo,
+        "easeoutexpo" => EasingType::EaseOutExpo,
+        "easeinoutexpo" => EasingType::EaseInOutExpo,
+        "easeinback" => EasingType::EaseInBack,
+        "easeoutback" => EasingType::EaseOutBack,
+        "easeinoutback" => EasingType::EaseInOutBack,
+        "easeinelastic" => EasingType::EaseInElastic,
+        "easeoutelastic" => EasingType::EaseOutElastic,
+        "easeinoutelastic" => EasingType::EaseInOutElastic,
+        "easeinbounce" => EasingType::EaseInBounce,
+        "easeoutbounce" => EasingType::EaseOutBounce,
+        "easeinoutbounce" => EasingType::EaseInOutBounce,
+        _ => EasingType::Linear,
+    }
+}
+
+fn insert_keyframe<T: Clone>(frames: &mut Vec<Keyframe<T>>, keyframe: Keyframe<T>) {
+    if let Some(existing) = frames
+        .iter_mut()
+        .find(|k| (k.time - keyframe.time).abs() < 1e-4)
+    {
+        *existing = keyframe;
+    } else {
+        frames.push(keyframe);
+        frames.sort_by(|a, b| {
+            a.time
+                .partial_cmp(&b.time)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+}
+
+fn remove_keyframe_at<T>(frames: &mut Vec<Keyframe<T>>, time: f64) {
+    frames.retain(|k| (k.time - time).abs() >= 1e-4);
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewLayerSpec {
+    name: Option<String>,
+    #[serde(default = "default_layer_type")]
+    layer_type: String,
+    start_time: Option<f64>,
+    duration: Option<f64>,
+}
+
+fn default_layer_type() -> String {
+    "video".to_string()
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EvaluatedTransform {
+    x: f64,
+    y: f64,
+    scale_x: f64,
+    scale_y: f64,
+    rotation: f64,
+    opacity: f64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TimelineState {
+    current_time: f64,
+    playing: bool,
+}
+
+// ─── Project Commands ────────────────────────────────────────────────────────
 
 #[tauri::command]
 fn new_project(name: String, state: State<AppState>) -> Result<Project, String> {
-    let project = Project::new(&name);
-    *state.project.lock().unwrap() = Some(project.clone());
+    let mut project = Project::new(&name);
+    let (w, h) = (
+        project.composition.width as f64,
+        project.composition.height as f64,
+    );
+
+    // Seed a small starter stack so the timeline is immediately useful.
+    let mut background = Layer::new("Background", LayerType::Video);
+    background.width = w;
+    background.height = h;
+    background.x = w / 2.0;
+    background.y = h / 2.0;
+    background.duration = project.composition.duration;
+    background.color = Some("#101820".to_string());
+
+    let mut title = Layer::new("Title Text", LayerType::Text);
+    title.x = w / 2.0;
+    title.y = h / 2.0;
+    title.text_content = Some("OPENFLOW".to_string());
+    title.font_size = Some(120.0);
+    title.color = Some("#00d4aa".to_string());
+    title.start_time = 0.5;
+    title.duration = 4.0;
+
+    let mut accent = Layer::new("Accent Shape", LayerType::Shape);
+    accent.x = w / 2.0;
+    accent.y = h / 2.0 + 140.0;
+    accent.width = 480.0;
+    accent.height = 6.0;
+    accent.fill = Some("#00d4aa".to_string());
+    accent.start_time = 1.0;
+    accent.duration = 3.0;
+    accent.blend_mode = BlendMode::Screen;
+
+    project.add_layer(background);
+    project.add_layer(title);
+    project.add_layer(accent);
+    project.touch();
+
+    *state.timeline.lock().map_err(|e| e.to_string())? = Timeline::new();
+    *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
     Ok(project)
 }
 
 #[tauri::command]
 fn get_project(state: State<AppState>) -> Result<Option<Project>, String> {
-    Ok(state.project.lock().unwrap().clone())
+    Ok(state.project.lock().map_err(|e| e.to_string())?.clone())
 }
 
 #[tauri::command]
-fn save_project(path: String, state: State<AppState>) -> Result<(), String> {
-    let project = state.project.lock().unwrap();
+fn save_project(path: String, state: State<AppState>) -> Result<String, String> {
+    let project = state.project.lock().map_err(|e| e.to_string())?;
     if let Some(p) = project.as_ref() {
         let json = serde_json::to_string_pretty(p).map_err(|e| e.to_string())?;
         std::fs::write(&path, json).map_err(|e| e.to_string())?;
+        Ok(path)
+    } else {
+        Err("No project loaded".to_string())
     }
-    Ok(())
 }
+
+#[tauri::command]
+fn load_project(path: String, state: State<AppState>) -> Result<Project, String> {
+    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let project: Project = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    *state.timeline.lock().map_err(|e| e.to_string())? = Timeline::new();
+    *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
+    Ok(project)
+}
+
+// ─── Layer Commands ──────────────────────────────────────────────────────────
+
+#[tauri::command]
+fn add_layer(spec: NewLayerSpec, state: State<AppState>) -> Result<Layer, String> {
+    let layer_type = parse_layer_type(&spec.layer_type)?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+
+    let name = spec
+        .name
+        .unwrap_or_else(|| format!("{:?} Layer {}", layer_type, project.layers.len() + 1));
+    let mut layer = Layer::new(&name, layer_type);
+    layer.width = project.composition.width as f64;
+    layer.height = project.composition.height as f64;
+    layer.x = project.composition.width as f64 / 2.0;
+    layer.y = project.composition.height as f64 / 2.0;
+    layer.start_time = spec.start_time.unwrap_or(0.0).max(0.0);
+    layer.duration = spec
+        .duration
+        .unwrap_or(project.composition.duration)
+        .min(project.composition.duration);
+
+    let layer = project.add_layer(layer);
+    project.touch();
+    Ok(layer)
+}
+
+#[tauri::command]
+fn update_layer(layer: Layer, state: State<AppState>) -> Result<Layer, String> {
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let slot = project
+        .layer_mut(layer.id)
+        .ok_or_else(|| format!("Layer {} not found", layer.id))?;
+    *slot = layer.clone();
+    project.touch();
+    Ok(layer)
+}
+
+#[tauri::command]
+fn delete_layer(layer_id: String, state: State<AppState>) -> Result<bool, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let removed = project.remove_layer(id);
+    project.touch();
+    Ok(removed)
+}
+
+/// Add a keyframe at `time` (seconds). `x` is the primary value; `y` is used
+/// for two-dimensional properties (position, scale).
+#[tauri::command]
+fn add_keyframe(
+    layer_id: String,
+    property: String,
+    time: f64,
+    x: f64,
+    y: Option<f64>,
+    easing: Option<String>,
+    state: State<AppState>,
+) -> Result<Layer, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let easing = parse_easing(easing.as_deref().unwrap_or("linear"));
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let layer = project
+        .layer_mut(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+
+    let time = time.max(0.0);
+    match property.to_lowercase().as_str() {
+        "position" => insert_keyframe(
+            &mut layer.animation.position,
+            Keyframe {
+                time,
+                value: Point { x, y: y.unwrap_or(0.0) },
+                easing,
+            },
+        ),
+        "scale" => insert_keyframe(
+            &mut layer.animation.scale,
+            Keyframe {
+                time,
+                value: Point { x, y: y.unwrap_or(x) },
+                easing,
+            },
+        ),
+        "rotation" => insert_keyframe(
+            &mut layer.animation.rotation,
+            Keyframe { time, value: x, easing },
+        ),
+        "opacity" => insert_keyframe(
+            &mut layer.animation.opacity,
+            Keyframe {
+                time,
+                value: x.clamp(0.0, 100.0),
+                easing,
+            },
+        ),
+        other => return Err(format!("Unknown animated property: {other}")),
+    }
+
+    let layer = layer.clone();
+    project.touch();
+    Ok(layer)
+}
+
+#[tauri::command]
+fn remove_keyframe(
+    layer_id: String,
+    property: String,
+    time: f64,
+    state: State<AppState>,
+) -> Result<Layer, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let layer = project
+        .layer_mut(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+
+    match property.to_lowercase().as_str() {
+        "position" => remove_keyframe_at(&mut layer.animation.position, time),
+        "scale" => remove_keyframe_at(&mut layer.animation.scale, time),
+        "rotation" => remove_keyframe_at(&mut layer.animation.rotation, time),
+        "opacity" => remove_keyframe_at(&mut layer.animation.opacity, time),
+        other => return Err(format!("Unknown animated property: {other}")),
+    }
+
+    let layer = layer.clone();
+    project.touch();
+    Ok(layer)
+}
+
+#[tauri::command]
+fn evaluate_layer(
+    layer_id: String,
+    time: f64,
+    state: State<AppState>,
+) -> Result<EvaluatedTransform, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_ref().ok_or("No project loaded")?;
+    let layer = project
+        .layer(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+
+    let position = evaluate_keyframe(&layer.animation.position, time)
+        .unwrap_or(Point { x: layer.x, y: layer.y });
+    let scale = evaluate_keyframe(&layer.animation.scale, time)
+        .unwrap_or(Point { x: 100.0, y: 100.0 });
+    let rotation = evaluate_keyframe(&layer.animation.rotation, time)
+        .unwrap_or(layer.rotation_z);
+    let opacity = evaluate_keyframe(&layer.animation.opacity, time).unwrap_or(100.0);
+
+    Ok(EvaluatedTransform {
+        x: position.x,
+        y: position.y,
+        scale_x: scale.x,
+        scale_y: scale.y,
+        rotation,
+        opacity,
+    })
+}
+
+// ─── Effect Commands ─────────────────────────────────────────────────────────
+
+#[tauri::command]
+fn apply_effect(effect_name: String, state: State<AppState>) -> Result<Vec<ActiveEffect>, String> {
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let effect_id = effect_name.to_lowercase().replace(' ', "_").replace('-', "_");
+    if !project.effects.iter().any(|e| e.effect_id == effect_id) {
+        project.effects.push(ActiveEffect {
+            effect_id,
+            params: std::collections::HashMap::new(),
+            enabled: true,
+        });
+        project.touch();
+    }
+    Ok(project.effects.clone())
+}
+
+#[tauri::command]
+fn toggle_effect(
+    effect_id: String,
+    state: State<AppState>,
+) -> Result<Vec<ActiveEffect>, String> {
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    if let Some(effect) = project.effects.iter_mut().find(|e| e.effect_id == effect_id) {
+        effect.enabled = !effect.enabled;
+        project.touch();
+    }
+    Ok(project.effects.clone())
+}
+
+#[tauri::command]
+fn remove_effect(
+    effect_id: String,
+    state: State<AppState>,
+) -> Result<Vec<ActiveEffect>, String> {
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    project.effects.retain(|e| e.effect_id != effect_id);
+    project.touch();
+    Ok(project.effects.clone())
+}
+
+// ─── Timeline Commands ───────────────────────────────────────────────────────
+
+#[tauri::command]
+fn seek(time: f64, state: State<AppState>) -> Result<f64, String> {
+    let duration = {
+        let guard = state.project.lock().map_err(|e| e.to_string())?;
+        guard
+            .as_ref()
+            .map(|p| p.composition.duration)
+            .unwrap_or(10.0)
+    };
+    let mut timeline = state.timeline.lock().map_err(|e| e.to_string())?;
+    timeline.seek(time, duration);
+    Ok(timeline.current_time)
+}
+
+#[tauri::command]
+fn toggle_play(state: State<AppState>) -> Result<bool, String> {
+    let mut timeline = state.timeline.lock().map_err(|e| e.to_string())?;
+    timeline.toggle_play();
+    Ok(timeline.playing)
+}
+
+#[tauri::command]
+fn set_playing(playing: bool, state: State<AppState>) -> Result<bool, String> {
+    let mut timeline = state.timeline.lock().map_err(|e| e.to_string())?;
+    timeline.playing = playing;
+    Ok(timeline.playing)
+}
+
+#[tauri::command]
+fn get_timeline(state: State<AppState>) -> Result<TimelineState, String> {
+    let timeline = state.timeline.lock().map_err(|e| e.to_string())?;
+    Ok(TimelineState {
+        current_time: timeline.current_time,
+        playing: timeline.playing,
+    })
+}
+
+// ─── Entry Point ─────────────────────────────────────────────────────────────
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .manage(AppState { project: Mutex::new(None) })
-        .invoke_handler(tauri::generate_handler![new_project, get_project, save_project])
+        .manage(AppState {
+            project: Mutex::new(None),
+            timeline: Mutex::new(Timeline::new()),
+        })
+        .invoke_handler(tauri::generate_handler![
+            new_project,
+            get_project,
+            save_project,
+            load_project,
+            add_layer,
+            update_layer,
+            delete_layer,
+            add_keyframe,
+            remove_keyframe,
+            evaluate_layer,
+            apply_effect,
+            toggle_effect,
+            remove_effect,
+            seek,
+            toggle_play,
+            set_playing,
+            get_timeline,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
