@@ -1,7 +1,7 @@
 {
-  "productName": "KeyFlow",
+  "productName": "OPENFLOW",
   "version": "0.1.0",
-  "identifier": "com.keyflow.desktop",
+  "identifier": "com.openflow.desktop",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",
@@ -11,7 +11,7 @@
   "app": {
     "windows": [
       {
-        "title": "KeyFlow",
+        "title": "OPENFLOW",
         "width": 1440,
         "height": 900,
         "minWidth": 1024,
