@@ -20,7 +20,7 @@ impl GpuRenderer {
         }).await.ok_or_else(|| anyhow::anyhow!("No GPU adapter"))?;
 
         let (device, queue) = adapter.request_device(&DeviceDescriptor {
-            label: Some("keyflow-device"),
+            label: Some("openflow-device"),
             required_features: Features::empty(),
             required_limits: Limits::default(),
             memory_hints: MemoryHints::Performance,
