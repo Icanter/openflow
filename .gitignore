@@ -21,7 +21,7 @@ venv/
 models/*.onnx
 
 # Extracted APK assets (reference only, not part of source)
-keyflow-extracted/
+openflow-extracted/
 
 # IDE / OS
 .vscode/
