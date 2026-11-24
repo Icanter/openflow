@@ -1,19 +1,19 @@
-# KeyFlow Rust
+# OPENFLOW Rust
 
 Layer-based video editor rebuilt in Rust with Tauri 2.0 (replacing Electron).
 
 ## Architecture
 
 ```
-keyflow-rust/
+openflow-rust/
 ├── crates/
-│   ├── keyflow-core/     # Timeline, layers, keyframes, project types
-│   ├── keyflow-gpu/      # wgpu renderer + WGSL compute shaders
-│   ├── keyflow-ml/       # ONNX inference (depth, roto) via ort/candle
-│   └── keyflow-media/    # FFmpeg decode/encode
+│   ├── openflow-core/     # Timeline, layers, keyframes, project types
+│   ├── openflow-gpu/      # wgpu renderer + WGSL compute shaders
+│   ├── openflow-ml/       # ONNX inference (depth, roto) via ort/candle
+│   └── openflow-media/    # FFmpeg decode/encode
 ├── src-tauri/            # Tauri backend (Rust)
 ├── src/                  # Frontend (React + TypeScript + Vite)
-├── models/               # Converted ONNX models from KeyFlow APK
+├── models/               # Converted ONNX models from OPENFLOW APK
 └── scripts/              # Model conversion utilities
 ```
 
