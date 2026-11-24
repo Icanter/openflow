@@ -34,7 +34,7 @@ pub fn render_frame(project: &Project, time_seconds: f64) -> Result<String> {
 
     // Encode as RGBA (swap B/R channels for true RGBA)
     let rgba_buf: Vec<u8> = buf.chunks(4).map(|b| [b[2], b[1], b[0], b[3]]).flatten().collect();
-    let png_bytes = encode_png_basic(&rgba_buf, w as u32, h as u32)?;
+    let png_bytes = encode_png_basic(&rgba_buf, w as u32, h as u32).map_err(|e| e.to_string())?;
 
     Ok(format!(
         "data:image/png;base64,{}",
