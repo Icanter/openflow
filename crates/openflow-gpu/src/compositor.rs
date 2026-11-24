@@ -1,6 +1,7 @@
 use anyhow::Result;
 use openflow_core::{ActiveEffect, Keyframe, Layer, Project};
 use std::collections::HashMap;
+use std::io::Write;
 
 /// Render a single frame at `time_seconds` and return base64-encoded PNG.
 pub fn render_frame(project: &Project, time_seconds: f64) -> Result<String> {
@@ -406,7 +407,11 @@ fn apply_blur_pass(buf: &mut [u8], w: usize, h: usize, radius: usize) {
     let mut tmp: Vec<u8> = buf.to_vec();
     for y in radius..h.saturating_sub(radius) {
         for x in radius..w.saturating_sub(radius) {
-            let mut sr = 0.0, sg = 0.0, sb = 0.0, sa = 0.0, cnt = 0.0;
+            let mut sr = 0.0;
+            let mut sg = 0.0;
+            let mut sb = 0.0;
+            let mut sa = 0.0;
+            let mut cnt = 0.0;
             for dy in -radius as isize..=radius as isize {
                 for dx in -radius as isize..=radius as isize {
                     let nx = x as isize + dx;
