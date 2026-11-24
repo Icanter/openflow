@@ -22,4 +22,3 @@ bytemuck = { version = "1", features = ["derive"] }
 image = "0.25"
 uuid = { version = "1", features = ["v4", "serde"] }
 glam = "0.29"
-png = "0.18"
