@@ -1,0 +1,11 @@
+[package]
+name = "keyflow-gpu"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+keyflow-core = { path = "../keyflow-core" }
+wgpu.workspace = true
+bytemuck.workspace = true
+anyhow.workspace = true
+serde.workspace = true
