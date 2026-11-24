@@ -1,5 +1,5 @@
 """
-Convert KeyFlow TFLite models to ONNX for use in Rust (ort/candle)
+Convert OPENFLOW TFLite models to ONNX for use in Rust (ort/candle)
 Requires: pip install tensorflow onnx tf2onnx
 """
 import os
@@ -36,8 +36,8 @@ def convert_tflite_to_onnx(tflite_path, onnx_path):
         return False
 
 if __name__ == "__main__":
-    models_dir = "D:/Opencode/keyflow-extracted/assets"
-    output_dir = "D:/Opencode/keyflow-rust/models"
+    models_dir = "D:/Opencode/openflow-extracted/assets"
+    output_dir = "D:/Opencode/openflow-rust/models"
     os.makedirs(output_dir, exist_ok=True)
     
     models = [
