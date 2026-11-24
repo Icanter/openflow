@@ -1,0 +1,10 @@
+[package]
+name = "keyflow-ml"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+keyflow-core = { path = "../keyflow-core" }
+anyhow.workspace = true
+image.workspace = true
+serde.workspace = true
