@@ -240,10 +240,22 @@ body {
   position: relative;
   overflow: hidden;
 }
-.preview-canvas {
+/* Real rendered frame from Rust compositor */
+.preview-img {
   max-width: 100%; max-height: 100%;
-  image-rendering: pixelated;
+  object-fit: contain;
+  image-rendering: auto;
   border: 1px solid #2a2a2a;
+  border-radius: 2px;
+  display: block;
+}
+.preview-placeholder {
+  width: 100%; height: 100%;
+  display: flex; align-items: center; justify-content: center;
+  color: #555; font-size: 14px;
+  background: repeating-linear-gradient(0deg, transparent, transparent 20px, rgba(0,0,0,0.15) 20px, rgba(0,0,0,0.15) 21px),
+              repeating-linear-gradient(90deg, transparent, transparent 20px, rgba(0,0,0,0.15) 20px, rgba(0,0,0,0.15) 21px),
+              linear-gradient(135deg, #121a22 0%, #0a0f14 100%);
 }
 .hud-overlay {
   position: absolute; top: 8px; right: 8px;
@@ -251,9 +263,10 @@ body {
 }
 .hud-label, .hud-res, .hud-fps {
   font-size: 9px; font-weight: 600; letter-spacing: 0.5px;
-  background: rgba(0,0,0,0.6); color: #888;
+  background: rgba(0,0,0,0.6); color: #aaa;
   padding: 2px 6px; border-radius: 3px;
 }
+.hud-label { color: #00d4aa; }
 
 /* Transport bar */
 .transport-bar {

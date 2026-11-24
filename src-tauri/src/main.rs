@@ -5,6 +5,7 @@ use openflow_core::timeline::Timeline;
 use openflow_core::{
     ActiveEffect, BlendMode, EasingType, Keyframe, Layer, LayerType, Point, Project,
 };
+use openflow_gpu::compositor::render_frame;
 use std::sync::Mutex;
 use tauri::State;
 use uuid::Uuid;
@@ -429,6 +430,18 @@ fn get_timeline(state: State<AppState>) -> Result<TimelineState, String> {
     })
 }
 
+/// Render the current frame as a base64 PNG data URL for canvas display.
+#[tauri::command]
+fn render_frame_command(time_seconds: f64, state: State<AppState>) -> Result<String, String> {
+    let project = state
+        .project
+        .lock()
+        .map_err(|e| e.to_string())?
+        .as_ref()
+        .ok_or("No project loaded")?;
+    render_frame(project, time_seconds).map_err(|e| e.to_string())
+}
+
 // ─── Entry Point ─────────────────────────────────────────────────────────────
 
 fn main() {
@@ -456,6 +469,7 @@ fn main() {
             toggle_play,
             set_playing,
             get_timeline,
+            render_frame_command,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -9,3 +9,4 @@ wgpu.workspace = true
 bytemuck.workspace = true
 anyhow.workspace = true
 serde.workspace = true
+flate2 = "1"

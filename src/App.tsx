@@ -199,7 +199,8 @@ function App() {
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  // Keep ref for fallback, but rendering is now image-based from Rust compositor
+  const _canvasRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef(0);
   const playingRef = useRef(false);
 
@@ -338,67 +339,35 @@ function App() {
     return () => { cancelled = true; };
   }, [selectedLayerId, currentFrame, fps, layers, playing]);
 
-  // Viewer canvas: simulated composite preview driven by real timeline state
+  // Rendered frame data URL from Rust compositor
+  const [imageSrc, setImageSrc] = useState<string | null>(null);
+  const frameCacheRef = useRef(new Map<number, string>());
+  const lastFrameRef = useRef(-1);
+
+  // Request rendered frames from the Rust backend whenever the current frame changes
   useEffect(() => {
-    let raf = 0;
-    const draw = () => {
-      const canvas = canvasRef.current;
-      const ctx = canvas?.getContext("2d");
-      if (canvas && ctx) {
-        const w = canvas.width;
-        const h = canvas.height;
-        const gradient = ctx.createLinearGradient(0, 0, 0, h);
-        gradient.addColorStop(0, "#121a22");
-        gradient.addColorStop(1, "#0a0f14");
-        ctx.fillStyle = gradient;
-        ctx.fillRect(0, 0, w, h);
-
-        const t = performance.now() / 1000;
-        ctx.strokeStyle = "rgba(0, 212, 170, 0.18)";
-        ctx.lineWidth = 1;
-        for (let x = 0; x <= w; x += 60) {
-          ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+    if (!project || currentFrame === lastFrameRef.current) return;
+    lastFrameRef.current = currentFrame;
+    const key = currentFrame;
+    const cached = frameCacheRef.current.get(key);
+    if (cached) {
+      setImageSrc(cached);
+      return;
+    }
+    invoke<string>("render_frame_command", { timeSeconds: key / fps })
+      .then(dataUrl => {
+        frameCacheRef.current.set(key, dataUrl as string);
+        setImageSrc(dataUrl as string);
+        // Prune old entries to limit memory usage
+        if (frameCacheRef.current.size > 150) {
+          const oldest = Math.max(0, key - 120);
+          for (const k of [...frameCacheRef.current.keys()]) {
+            if (k < oldest) frameCacheRef.current.delete(k);
+          }
         }
-        for (let y = 0; y <= h; y += 60) {
-          ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
-        }
-
-        // Waveform pulse
-        ctx.strokeStyle = "rgba(0, 212, 170, 0.85)";
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        for (let x = 0; x < w; x++) {
-          const y = h / 2
-            + Math.sin(x * 0.014 + t * 2.2) * 26 * Math.sin(x * 0.0035)
-            + Math.sin(x * 0.045 + t * 4.0) * 7;
-          if (x === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-        }
-        ctx.stroke();
-
-        // Composition label
-        const projectName = project?.name ?? "";
-        if (projectName) {
-          ctx.fillStyle = "rgba(0, 212, 170, 0.75)";
-          ctx.font = "600 22px 'Segoe UI', sans-serif";
-          ctx.textAlign = "center";
-          ctx.fillText(projectName.toUpperCase(), w / 2, 62);
-          ctx.fillStyle = "rgba(160, 180, 190, 0.55)";
-          ctx.font = "12px 'Segoe UI', sans-serif";
-          ctx.fillText(`${project?.composition.width}×${project?.composition.height} · ${fps} fps`, w / 2, 84);
-          ctx.textAlign = "left";
-        }
-
-        // Playhead overlay
-        const px = (frameRef.current / durationFrames) * w;
-        ctx.strokeStyle = "rgba(255, 68, 68, 0.85)";
-        ctx.lineWidth = 2;
-        ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
-      }
-      raf = requestAnimationFrame(draw);
-    };
-    draw();
-    return () => cancelAnimationFrame(raf);
-  }, [project, fps, durationFrames]);
+      })
+      .catch(console.error);
+  }, [currentFrame, project, fps]);
 
   // ── Layer operations ───────────────────────────────────────────────────────
   const addLayer = useCallback(async (layerType: string) => {
@@ -666,9 +635,15 @@ function App() {
           </div>
 
           <div className="canvas-area">
-            <canvas ref={canvasRef} width={960} height={540} className="preview-canvas" />
+            {imageSrc ? (
+              <img src={imageSrc} alt="Preview" className="preview-img" />
+            ) : (
+              <div className="preview-placeholder">
+                <span>Rendering…</span>
+              </div>
+            )}
             <div className="hud-overlay">
-              <span className="hud-label">RGB</span>
+              <span className="hud-label">RGBA · Rust Compositor</span>
               <span className="hud-res">{comp.width}×{comp.height}</span>
               <span className="hud-fps">{fps} fps</span>
             </div>

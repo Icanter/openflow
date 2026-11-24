@@ -1,4 +1,5 @@
-pub mod renderer;
+pub mod compositor;
 pub mod effects;
+pub mod renderer;
 
-pub use renderer::*;
+pub use compositor::*;
