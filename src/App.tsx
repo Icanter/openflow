@@ -1,8 +1,26 @@
 import { useState, useCallback, useRef, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { Project, Layer } from "../crates/openflow-core/src/types";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
+interface Project {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  fps: number;
+  duration: number;
+}
+
+interface Layer {
+  id: string;
+  name: string;
+  type: string;
+  inPoint: number;
+  outPoint: number;
+  blendMode: string;
+  opacity: number;
+}
+
 interface CompSettings {
   width: number;
   height: number;
