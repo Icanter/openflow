@@ -1,17 +1,17 @@
-# KeyFlow Rust — Resume Guide
+# OPENFLOW Rust — Resume Guide
 
 Continue from here later. Everything is scaffolded; toolchain setup was paused mid-download.
 
 ## Current State
 
 ### ✅ Done
-- KeyFlow APK extracted to `D:\Opencode\keyflow-extracted` (87 MB)
+- OPENFLOW APK extracted to `D:\Opencode\openflow-extracted` (87 MB)
 - Revealed: Jetpack Compose UI, TFLite ML models (depth/MiDaS, roto/MagicTouch), no GLSL in assets
-- Full Rust workspace scaffolded at `D:\Opencode\keyflow-rust`:
-  - `crates/keyflow-core` (types, timeline, keyframe animation, project I/O)
-  - `crates/keyflow-gpu` (wgpu renderer + 3 WGSL shaders: color/blur/chromatic)
-  - `crates/keyflow-ml` (depth + roto inference stubs)
-  - `crates/keyflow-media` (FFmpeg decode/encode stubs)
+- Full Rust workspace scaffolded at `D:\Opencode\openflow-rust`:
+  - `crates/openflow-core` (types, timeline, keyframe animation, project I/O)
+  - `crates/openflow-gpu` (wgpu renderer + 3 WGSL shaders: color/blur/chromatic)
+  - `crates/openflow-ml` (depth + roto inference stubs)
+  - `crates/openflow-media` (FFmpeg decode/encode stubs)
   - `src-tauri` (Tauri 2.0 backend with commands)
   - `src/` (React + Vite frontend skeleton, AE-like layout)
   - `scripts/convert_models.py` (TFLite → ONNX converter)
@@ -38,16 +38,16 @@ python --version
 ```
 Or install manually from https://www.python.org/downloads/
 
-### 3. Convert KeyFlow ML models (TFLite → ONNX)
+### 3. Convert OPENFLOW ML models (TFLite → ONNX)
 ```cmd
-cd D:\Opencode\keyflow-rust
+cd D:\Opencode\openflow-rust
 pip install tensorflow onnx tf2onnx
 python scripts/convert_models.py
 ```
 
 ### 4. Install frontend deps
 ```cmd
-cd D:\Opencode\keyflow-rust
+cd D:\Opencode\openflow-rust
 npm install
 ```
 
@@ -60,11 +60,11 @@ npm run tauri build   # release installer
 ## Architecture Decision (confirmed)
 - **Replaced Electron with Tauri 2.0** (Rust backend + Web frontend) → ~10-20 MB binary vs ~150 MB
 - GPU effects via **wgpu/WGSL compute shaders** (where GLSL shaders would be)
-- ML effects via **ONNX models** converted from KeyFlow's own TFLite files (depth/MiDaS + roto/MagicTouch)
+- ML effects via **ONNX models** converted from OPENFLOW's own TFLite files (depth/MiDaS + roto/MagicTouch)
 - GUI: AE-style multi-panel layout (Project / Layers / Viewer / Properties / Timeline)
-- UI to be visually inspired by KeyFlow/After Effects but original assets (no copied artwork)
+- UI to be visually inspired by OPENFLOW/After Effects but original assets (no copied artwork)
 
 ## Note on IP
-- Do NOT copy KeyFlow's exact layout XMLs, drawables, icons, fonts, or shader source verbatim.
+- Do NOT copy OPENFLOW's exact layout XMLs, drawables, icons, fonts, or shader source verbatim.
 - Behavior/feature-level inspiration and original implementation is fine.
-- The extracted APK is at `D:\Opencode\keyflow-extracted` for reference.
+- The extracted APK is at `D:\Opencode\openflow-extracted` for reference.
