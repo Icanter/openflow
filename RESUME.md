@@ -30,12 +30,28 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   - Effect presets apply/toggle/remove real project effects
   - Save writes `openflow-project.ofproj` in the working directory
 
+### ✅ Software preview compositor (current)
+- `crates/openflow-gpu/src/compositor.rs` renders project state to a real PNG
+  frame at any timecode: gradient background, shapes, text placeholders, media
+  placeholders (video play glyph / image frame glyph), dashed null/audio bounds
+- Layers respect position/scale/rotation/opacity keyframes (via
+  `openflow_core::animation::evaluate_keyframe`) and are alpha-composited
+- Effect passes: Gaussian blur, chromatic aberration, brightness/contrast,
+  color balance, levels, noise, sharpen, pixelate, glow, bloom, distort,
+  lens flare (others are safe no-ops)
+- Pure-Rust PNG encoder (IHDR/IDAT/IEND + CRC32, flate2 zlib)
+- Tauri command `render_frame_command(time_seconds)` returns a `data:image/png`
+  URL; frontend shows it in an `<img>` with a 150-frame LRU cache
+- Type-checked locally via a linker-free scratch harness (no MSVC on the dev
+  machine); real build validated by CI
+
 ### ⏳ Not yet real
-- Viewer canvas shows an animated stand-in composite (not actual layer rendering)
-- `openflow-gpu` wgpu renderer is still a scaffold
+- Actual video/image pixel decode (media placeholders only)
 - `openflow-media` FFmpeg decode/encode is stubbed
 - `openflow-ml` ONNX inference is stubbed
 - Media import dialog is not implemented
+- GPU/wgpu renderer is still a scaffold (software path is used for preview)
+- Alpha-channel effects are approximations; real footage will need the wgpu path
 
 ## Build & Run
 
@@ -50,14 +66,16 @@ Rust stable toolchain is required (`rustup default stable`).
 
 ## Next Steps (suggested order)
 
-1. **GPU preview rendering** — wire `openflow-gpu` (wgpu surface) into the viewer;
-   render seeded layers (background/text/shape) instead of the canvas simulation
-2. **Media import** — add Tauri dialog plugin + `openflow-media` ffmpeg decode to
-   load real video/image footage into layers
-3. **Keyframe editing UX** — clickable playhead drag, editable values, easing selection
-4. **ML effects** — convert TFLite models from the APK to ONNX (`scripts/convert_models.py`),
-   run depth/roto inference and feed results into wgpu effect pipeline
-5. **Export/render queue** — compose frames on the GPU and encode via ffmpeg
+1. **Media import** — add Tauri dialog plugin + `openflow-media` ffmpeg decode to
+   load real video/image footage into layers (replace placeholder blocks)
+2. **Keyframe editing UX** — clickable playhead drag, editable values, easing selection
+3. **Effect parameter UI** — surface radius/intensity/amount controls for the
+   software effect passes; persist params through `apply_effect`
+4. **GPU preview rendering** — port the proven software passes to wgpu/WGSL for
+   real-time playback once footage decode exists
+5. **ML effects** — convert TFLite models from the APK to ONNX (`scripts/convert_models.py`),
+   run depth/roto inference and feed results into the effect pipeline
+6. **Export/render queue** — compose frames and encode via ffmpeg
 
 ## Architecture Decisions
 

@@ -343,8 +343,13 @@ function App() {
   const [imageSrc, setImageSrc] = useState<string | null>(null);
   const frameCacheRef = useRef(new Map<number, string>());
   const lastFrameRef = useRef(-1);
+  const previewSeqRef = useRef(0);
+  const lastRequestMsRef = useRef(0);
+  const pendingRenderRef = useRef<number | null>(null);
 
-  // Request rendered frames from the Rust backend whenever the current frame changes
+  // Request rendered frames from the Rust backend whenever the current frame
+  // changes. Requests are throttled to a stable trailing render and stale
+  // responses are dropped so scrubbing/playback never shows out-of-order frames.
   useEffect(() => {
     if (!project || currentFrame === lastFrameRef.current) return;
     lastFrameRef.current = currentFrame;
@@ -354,19 +359,39 @@ function App() {
       setImageSrc(cached);
       return;
     }
-    invoke<string>("render_frame_command", { timeSeconds: key / fps })
-      .then(dataUrl => {
-        frameCacheRef.current.set(key, dataUrl as string);
-        setImageSrc(dataUrl as string);
-        // Prune old entries to limit memory usage
-        if (frameCacheRef.current.size > 150) {
-          const oldest = Math.max(0, key - 120);
-          for (const k of [...frameCacheRef.current.keys()]) {
-            if (k < oldest) frameCacheRef.current.delete(k);
-          }
-        }
+
+    if (pendingRenderRef.current !== null) {
+      window.clearTimeout(pendingRenderRef.current);
+    }
+    const seq = ++previewSeqRef.current;
+    const delay = Math.max(0, 40 - (performance.now() - lastRequestMsRef.current));
+    pendingRenderRef.current = window.setTimeout(() => {
+      lastRequestMsRef.current = performance.now();
+      invoke<string>("render_frame_command", {
+        timeSeconds: key / fps,
+        maxWidth: 960,
       })
-      .catch(console.error);
+        .then(dataUrl => {
+          frameCacheRef.current.set(key, dataUrl as string);
+          if (seq === previewSeqRef.current) {
+            setImageSrc(dataUrl as string);
+          }
+          // Prune old entries to limit memory usage
+          if (frameCacheRef.current.size > 180) {
+            const oldest = Math.max(0, key - 150);
+            for (const k of [...frameCacheRef.current.keys()]) {
+              if (k < oldest) frameCacheRef.current.delete(k);
+            }
+          }
+        })
+        .catch(console.error);
+    }, delay);
+
+    return () => {
+      if (pendingRenderRef.current !== null) {
+        window.clearTimeout(pendingRenderRef.current);
+      }
+    };
   }, [currentFrame, project, fps]);
 
   // ── Layer operations ───────────────────────────────────────────────────────

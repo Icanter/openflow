@@ -13,8 +13,25 @@ use std::io::Write;
 /// The frame buffer is RGBA8. Layers are drawn back-to-front, then project
 /// effects are applied as full-frame passes, then the result is PNG-encoded.
 pub fn render_frame(project: &Project, time_seconds: f64) -> Result<String> {
-    let w = project.composition.width.max(1) as usize;
-    let h = project.composition.height.max(1) as usize;
+    render_frame_scaled(project, time_seconds, None)
+}
+
+/// Render a frame, optionally downscaling so its width does not exceed
+/// `max_width` pixels. The viewer uses a smaller preview to keep playback
+/// responsive; exports can pass `None` for full composition resolution.
+pub fn render_frame_scaled(
+    project: &Project,
+    time_seconds: f64,
+    max_width: Option<u32>,
+) -> Result<String> {
+    let base_w = project.composition.width.max(1) as f64;
+    let base_h = project.composition.height.max(1) as f64;
+    let scale = match max_width {
+        Some(mw) if mw > 0 => (mw as f64 / base_w).min(1.0),
+        _ => 1.0,
+    };
+    let w = ((base_w * scale).round() as usize).max(1);
+    let h = ((base_h * scale).round() as usize).max(1);
     let mut buf: Vec<u8> = vec![0u8; w * h * 4];
 
     fill_background(&mut buf, w, h, project);
