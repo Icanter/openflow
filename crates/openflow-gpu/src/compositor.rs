@@ -1,135 +1,889 @@
 use anyhow::Result;
-use openflow_core::{ActiveEffect, Keyframe, Layer, Project};
+use openflow_core::animation::evaluate_keyframe;
+use openflow_core::{ActiveEffect, Layer, LayerType, Point, Project};
 use std::collections::HashMap;
 use std::io::Write;
 
-/// Render a single frame at `time_seconds` and return base64-encoded PNG.
+// ─────────────────────────────────────────────────────────────────────────────
+// Frame entry point
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Render a single frame at `time_seconds` and return a base64 PNG data URL.
+///
+/// The frame buffer is RGBA8. Layers are drawn back-to-front, then project
+/// effects are applied as full-frame passes, then the result is PNG-encoded.
 pub fn render_frame(project: &Project, time_seconds: f64) -> Result<String> {
-    let w = project.composition.width as usize;
-    let h = project.composition.height as usize;
-    let mut buf: Vec<u8> = vec![0u8; w * h * 4]; // BGRA8
+    let w = project.composition.width.max(1) as usize;
+    let h = project.composition.height.max(1) as usize;
+    let mut buf: Vec<u8> = vec![0u8; w * h * 4];
 
-    fill_background(&mut buf, w, h, &project.composition);
+    fill_background(&mut buf, w, h, project);
 
-    // Composite layers top-to-bottom (last = front)
-    for layer in project.layers.iter().rev() {
+    // Last layer in the list is drawn last (front-most).
+    for layer in &project.layers {
         if !layer.visible || !layer.enabled {
             continue;
         }
-        if time_seconds < layer.start_time || time_seconds > layer.start_time + layer.duration {
+        if time_seconds < layer.start_time
+            || time_seconds > layer.start_time + layer.duration
+        {
             continue;
         }
-        apply_layer(
-            &mut buf, w, h, layer, time_seconds - layer.start_time,
-            project.composition.width as f64, project.composition.height as f64,
-        );
+        draw_layer(&mut buf, w, h, layer, time_seconds - layer.start_time, project);
     }
 
-    // Apply effects pass
     for effect in &project.effects {
-        if !effect.enabled {
-            continue;
+        if effect.enabled {
+            apply_effect_pass(&mut buf, w, h, effect);
         }
-        apply_effect_pass(&mut buf, w, h, effect);
     }
 
-    // Encode as RGBA (swap B/R channels for true RGBA)
-    let rgba_buf: Vec<u8> = buf.chunks(4).map(|b| [b[2], b[1], b[0], b[3]]).flatten().collect();
-    let png_bytes = encode_png_basic(&rgba_buf, w as u32, h as u32).map_err(|e| e.to_string())?;
-
-    Ok(format!(
-        "data:image/png;base64,{}",
-        base64_encode(&png_bytes)
-    ))
+    let png = encode_png(&buf, w as u32, h as u32)?;
+    Ok(format!("data:image/png;base64,{}", base64_encode(&png)))
 }
 
-/// Minimal PNG encoder (no external crates needed beyond what's in workspace).
-fn encode_png_basic(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
-    use std::io::Write;
-    let mut out = Vec::new();
+// ─────────────────────────────────────────────────────────────────────────────
+// Background
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn fill_background(buf: &mut [u8], w: usize, h: usize, project: &Project) {
+    if let Some((r, g, b)) = hex_color(&project.composition.background_color) {
+        let (r, g, b) = (to_u8(r), to_u8(g), to_u8(b));
+        fill_rect(buf, w, h, 0, 0, w as isize - 1, h as isize - 1, (r, g, b), 255);
+    } else {
+        // Subtle vertical gradient fallback.
+        for y in 0..h {
+            let t = if h > 1 { y as f64 / (h - 1) as f64 } else { 0.0 };
+            let r = lerp(0.055, 0.030, t);
+            let g = lerp(0.065, 0.038, t);
+            let b = lerp(0.085, 0.050, t);
+            let row = y * w * 4;
+            for x in 0..w {
+                let o = row + x * 4;
+                buf[o] = to_u8(r);
+                buf[o + 1] = to_u8(g);
+                buf[o + 2] = to_u8(b);
+                buf[o + 3] = 255;
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Layer drawing
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn draw_layer(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    layer: &Layer,
+    elapsed: f64,
+    project: &Project,
+) {
+    let comp_w = project.composition.width.max(1) as f64;
+    let comp_h = project.composition.height.max(1) as f64;
+
+    let pos = evaluate_keyframe(&layer.animation.position, elapsed)
+        .unwrap_or(Point { x: layer.x, y: layer.y });
+    let scale = evaluate_keyframe(&layer.animation.scale, elapsed)
+        .unwrap_or(Point { x: 100.0, y: 100.0 });
+    let rot_deg = evaluate_keyframe(&layer.animation.rotation, elapsed)
+        .unwrap_or(layer.rotation_z);
+    let opacity = evaluate_keyframe(&layer.animation.opacity, elapsed).unwrap_or(100.0);
+
+    let alpha = (opacity.clamp(0.0, 100.0) / 100.0 * 255.0).round() as u8;
+    if alpha == 0 {
+        return;
+    }
+
+    let sx = (scale.x / 100.0).clamp(0.0, 100.0);
+    let sy = (scale.y / 100.0).clamp(0.0, 100.0);
+
+    // Composition coords -> pixel coords.
+    let cx = pos.x * w as f64 / comp_w;
+    let cy = pos.y * h as f64 / comp_h;
+    let half_w = layer.width * sx * w as f64 / comp_w / 2.0;
+    let half_h = layer.height * sy * h as f64 / comp_h / 2.0;
+    if half_w <= 0.0 || half_h <= 0.0 {
+        return;
+    }
+    let angle = rot_deg.to_radians();
+
+    let fill = layer
+        .fill
+        .as_deref()
+        .and_then(hex_color)
+        .unwrap_or((0.30, 0.55, 0.95));
+    let text_color = layer
+        .color
+        .as_deref()
+        .and_then(hex_color)
+        .unwrap_or((1.0, 1.0, 1.0));
+
+    match layer.layer_type {
+        LayerType::Shape => {
+            fill_rotated_rect(
+                buf,
+                w,
+                h,
+                cx,
+                cy,
+                half_w,
+                half_h,
+                angle,
+                (to_u8(fill.0), to_u8(fill.1), to_u8(fill.2)),
+                alpha,
+            );
+        }
+        LayerType::Text => {
+            // Panel behind text
+            fill_rotated_rect(
+                buf,
+                w,
+                h,
+                cx,
+                cy,
+                half_w,
+                half_h,
+                angle,
+                (to_u8(fill.0), to_u8(fill.1), to_u8(fill.2)),
+                (alpha as f64 * 0.22) as u8,
+            );
+            // Text-like bars in the centre
+            draw_text_bars(
+                buf,
+                w,
+                h,
+                cx,
+                cy,
+                half_w,
+                half_h,
+                angle,
+                (to_u8(text_color.0), to_u8(text_color.1), to_u8(text_color.2)),
+                alpha,
+            );
+        }
+        LayerType::Video | LayerType::Image => {
+            let is_video = matches!(layer.layer_type, LayerType::Video);
+            draw_media_block(buf, w, h, cx, cy, half_w, half_h, angle, alpha, is_video);
+        }
+        LayerType::Null | LayerType::Audio => {
+            draw_dashed_outline(buf, w, h, cx, cy, half_w, half_h, angle, alpha);
+        }
+    }
+}
+
+/// Alpha-blend a single pixel into an RGBA8 buffer.
+#[inline]
+fn blend_pixel(buf: &mut [u8], idx: usize, r: u8, g: u8, b: u8, a: u8) {
+    if a == 0 {
+        return;
+    }
+    if a == 255 {
+        buf[idx] = r;
+        buf[idx + 1] = g;
+        buf[idx + 2] = b;
+        buf[idx + 3] = 255;
+        return;
+    }
+    let sa = a as f64 / 255.0;
+    let da = buf[idx + 3] as f64 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 0.0 {
+        return;
+    }
+    let mix = |s: u8, d: u8| -> u8 {
+        let v = (s as f64 * sa + d as f64 * da * (1.0 - sa)) / out_a;
+        v.round().clamp(0.0, 255.0) as u8
+    };
+    buf[idx] = mix(r, buf[idx]);
+    buf[idx + 1] = mix(g, buf[idx + 1]);
+    buf[idx + 2] = mix(b, buf[idx + 2]);
+    buf[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rect(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    x0: isize,
+    y0: isize,
+    x1: isize,
+    y1: isize,
+    rgb: (u8, u8, u8),
+    alpha: u8,
+) {
+    if alpha == 0 {
+        return;
+    }
+    let x0 = x0.max(0) as usize;
+    let y0 = y0.max(0) as usize;
+    let x1 = x1.min(w as isize - 1).max(-1);
+    let y1 = y1.min(h as isize - 1).max(-1);
+    if x1 < 0 || y1 < 0 {
+        return;
+    }
+    for y in y0..=y1 as usize {
+        let row = y * w;
+        for x in x0..=x1 as usize {
+            blend_pixel(buf, (row + x) * 4, rgb.0, rgb.1, rgb.2, alpha);
+        }
+    }
+}
+
+/// Fill a rotated rectangle centred at (cx, cy) with half extents (hw, hh).
+#[allow(clippy::too_many_arguments)]
+fn fill_rotated_rect(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: f64,
+    cy: f64,
+    hw: f64,
+    hh: f64,
+    angle: f64,
+    rgb: (u8, u8, u8),
+    alpha: u8,
+) {
+    if alpha == 0 || hw <= 0.0 || hh <= 0.0 {
+        return;
+    }
+    let (sin, cos) = angle.sin_cos();
+    let radius = (hw * hw + hh * hh).sqrt().ceil() + 1.0;
+    let x0 = (cx - radius).floor().max(0.0) as usize;
+    let x1 = (cx + radius).ceil().min(w as f64 - 1.0).max(0.0) as usize;
+    let y0 = (cy - radius).floor().max(0.0) as usize;
+    let y1 = (cy + radius).ceil().min(h as f64 - 1.0).max(0.0) as usize;
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+    for y in y0..=y1 {
+        let row = y * w;
+        for x in x0..=x1 {
+            let dx = x as f64 + 0.5 - cx;
+            let dy = y as f64 + 0.5 - cy;
+            let lx = dx * cos + dy * sin;
+            let ly = -dx * sin + dy * cos;
+            if lx.abs() <= hw && ly.abs() <= hh {
+                blend_pixel(buf, (row + x) * 4, rgb.0, rgb.1, rgb.2, alpha);
+            }
+        }
+    }
+}
+
+/// Draw 3 horizontal bars that stand in for text lines.
+#[allow(clippy::too_many_arguments)]
+fn draw_text_bars(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: f64,
+    cy: f64,
+    hw: f64,
+    hh: f64,
+    angle: f64,
+    rgb: (u8, u8, u8),
+    alpha: u8,
+) {
+    let (sin, cos) = angle.sin_cos();
+    let bar_h = (hh * 0.14).max(1.5);
+    let gap = bar_h * 1.7;
+    let widths = [0.62, 0.80, 0.48];
+    for (i, wf) in widths.iter().enumerate() {
+        let bar_w = hw * 2.0 * wf;
+        let offset = (i as f64 - 1.0) * gap;
+        let bx = cx - sin * offset;
+        let by = cy + cos * offset;
+        fill_rotated_rect(buf, w, h, bx, by, bar_w / 2.0, bar_h / 2.0, angle, rgb, alpha);
+    }
+}
+
+/// Decorated placeholder block used for video/image layers until real media
+/// decoding lands.
+#[allow(clippy::too_many_arguments)]
+fn draw_media_block(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: f64,
+    cy: f64,
+    hw: f64,
+    hh: f64,
+    angle: f64,
+    alpha: u8,
+    is_video: bool,
+) {
+    if hw <= 0.0 || hh <= 0.0 {
+        return;
+    }
+    let (sin, cos) = angle.sin_cos();
+    let radius = (hw * hw + hh * hh).sqrt().ceil() + 1.0;
+    let x0 = (cx - radius).floor().max(0.0) as usize;
+    let x1 = (cx + radius).ceil().min(w as f64 - 1.0).max(0.0) as usize;
+    let y0 = (cy - radius).floor().max(0.0) as usize;
+    let y1 = (cy + radius).ceil().min(h as f64 - 1.0).max(0.0) as usize;
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+
+    for y in y0..=y1 {
+        let row = y * w;
+        for x in x0..=x1 {
+            let dx = x as f64 + 0.5 - cx;
+            let dy = y as f64 + 0.5 - cy;
+            let lx = dx * cos + dy * sin;
+            let ly = -dx * sin + dy * cos;
+            if lx.abs() > hw || ly.abs() > hh {
+                continue;
+            }
+            let u = (lx + hw) / (2.0 * hw);
+            let v = (ly + hh) / (2.0 * hh);
+            let stripe_on = (((lx / 16.0).floor() as i64) + ((ly / 16.0).floor() as i64)) % 2 == 0;
+            let base = 0.08 + 0.14 * v + if stripe_on { 0.035 } else { 0.0 };
+            let r = to_u8(base * 0.85 + 0.02);
+            let g = to_u8(base * 1.0 + 0.03);
+            let b = to_u8(base * 1.25 + 0.05);
+            let _ = u;
+            blend_pixel(buf, (row + x) * 4, r, g, b, alpha);
+        }
+    }
+
+    // Centre badge: play triangle for video, mountain glyph box for image.
+    let br = (hh * 0.22).min(hw * 0.22).max(4.0);
+    if is_video {
+        // Right-pointing triangle.
+        let mut py = -br;
+        while py <= br {
+            let half = (1.0 - py.abs() / br) * br * 0.85;
+            let px0 = -br * 0.45;
+            let px1 = px0 + half * 1.5;
+            let mut px = px0;
+            while px <= px1 {
+                let gx = cx + px * cos - py * sin;
+                let gy = cy + px * sin + py * cos;
+                plot(buf, w, h, gx, gy, (245, 250, 255), alpha.min(220));
+                px += 0.75;
+            }
+            py += 0.75;
+        }
+    } else {
+        // Simple photo frame glyph.
+        fill_rotated_rect(buf, w, h, cx, cy, br, br * 0.72, angle, (235, 242, 250), alpha.min(200));
+        fill_rotated_rect(buf, w, h, cx + br * 0.18, cy - br * 0.18, br * 0.30, br * 0.30, angle, (90, 120, 160), alpha.min(220));
+    }
+}
+
+fn plot(buf: &mut [u8], w: usize, h: usize, x: f64, y: f64, rgb: (u8, u8, u8), alpha: u8) {
+    if x < 0.0 || y < 0.0 {
+        return;
+    }
+    let xi = x as usize;
+    let yi = y as usize;
+    if xi >= w || yi >= h {
+        return;
+    }
+    blend_pixel(buf, (yi * w + xi) * 4, rgb.0, rgb.1, rgb.2, alpha);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dashed_outline(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: f64,
+    cy: f64,
+    hw: f64,
+    hh: f64,
+    angle: f64,
+    alpha: u8,
+) {
+    let (sin, cos) = angle.sin_cos();
+    let dash = 10.0;
+    let thick = 1.5;
+    let mut t = -hw;
+    while t < hw {
+        let t1 = (t + dash * 0.6).min(hw);
+        // top edge (local y = -hh), bottom edge (local y = +hh)
+        let mut u = t;
+        while u <= t1 {
+            for sgn in [-1.0_f64, 1.0] {
+                let gx = cx + u * cos - (sgn * hh) * sin;
+                let gy = cy + u * sin + (sgn * hh) * cos;
+                brush(buf, w, h, gx, gy, thick, (255, 136, 0), alpha.min(200));
+            }
+            u += 0.9;
+        }
+        t += dash;
+    }
+    let mut t = -hh;
+    while t < hh {
+        let t1 = (t + dash * 0.6).min(hh);
+        let mut u = t;
+        while u <= t1 {
+            for sgn in [-1.0_f64, 1.0] {
+                let gx = cx + (sgn * hw) * cos - u * sin;
+                let gy = cy + (sgn * hw) * sin + u * cos;
+                brush(buf, w, h, gx, gy, thick, (255, 136, 0), alpha.min(200));
+            }
+            u += 0.9;
+        }
+        t += dash;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn brush(buf: &mut [u8], w: usize, h: usize, x: f64, y: f64, size: f64, rgb: (u8, u8, u8), alpha: u8) {
+    let r = size.ceil() as isize;
+    let xi = x.round() as isize;
+    let yi = y.round() as isize;
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let px = xi + dx;
+            let py = yi + dy;
+            if px < 0 || py < 0 || px >= w as isize || py >= h as isize {
+                continue;
+            }
+            blend_pixel(buf, (py as usize * w + px as usize) * 4, rgb.0, rgb.1, rgb.2, alpha);
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Effects
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn apply_effect_pass(buf: &mut [u8], w: usize, h: usize, effect: &ActiveEffect) {
+    let mut params: HashMap<String, f64> = HashMap::new();
+    for (k, v) in &effect.params {
+        if let Some(f) = v.as_f64() {
+            params.insert(k.clone(), f);
+        }
+    }
+    let get = |name: &str, default: f64| -> f64 { params.get(name).copied().unwrap_or(default) };
+
+    match effect.effect_id.as_str() {
+        "gaussian_blur" => {
+            let radius = get("radius", 2.0).round().clamp(0.0, 64.0) as usize;
+            apply_blur_pass(buf, w, h, radius);
+        }
+        "chromatic_aberration" => {
+            let offset = get("intensity", get("offset", 2.0)).round().clamp(0.0, 64.0) as usize;
+            apply_chromatic_pass(buf, w, h, offset);
+        }
+        "brightness_contrast" => {
+            apply_brightness_contrast(
+                buf,
+                get("brightness", 0.0),
+                get("contrast", 0.0),
+            );
+        }
+        "color_balance" => {
+            apply_color_balance(
+                buf,
+                get("red", 0.0),
+                get("green", 0.0),
+                get("blue", 0.0),
+            );
+        }
+        "levels" => {
+            apply_levels(buf, get("gamma", 1.0), get("min", 0.0), get("max", 1.0));
+        }
+        "noise" => {
+            apply_noise(buf, get("amount", 0.06), get("seed", 1337.0) as u32);
+        }
+        "sharpen" => {
+            apply_sharpen(buf, w, h, get("amount", 0.6));
+        }
+        "pixelate" => {
+            let block = get("block", 8.0).round().clamp(1.0, 256.0) as usize;
+            apply_pixelate(buf, w, h, block);
+        }
+        "glow" => {
+            apply_glow(buf, w, h, get("radius", 6.0).round().clamp(0.0, 64.0) as usize, get("amount", 0.55));
+        }
+        "bloom" => {
+            apply_bloom(buf, w, h, get("threshold", 0.7), get("radius", 10.0).round().clamp(0.0, 64.0) as usize, get("amount", 0.5));
+        }
+        "distort" => {
+            apply_distort(buf, w, h, get("strength", 6.0), get("frequency", 24.0));
+        }
+        "lens_flare" => {
+            apply_lens_flare(buf, w, h, get("intensity", 0.6), get("radius", 0.35));
+        }
+        // Recognised presets without a software pass yet: stay no-op instead of
+        // erroring so the render loop keeps producing frames.
+        _ => {}
+    }
+}
+
+fn apply_blur_pass(buf: &mut [u8], w: usize, h: usize, radius: usize) {
+    if radius == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let mut tmp = vec![0u8; buf.len()];
+
+    // Horizontal pass: buf -> tmp
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let xs = x.saturating_sub(radius);
+            let xe = (x + radius).min(w - 1);
+            let count = (xe - xs + 1) as u32;
+            let mut acc = [0u32; 4];
+            for xx in xs..=xe {
+                let o = (row + xx) * 4;
+                acc[0] += buf[o] as u32;
+                acc[1] += buf[o + 1] as u32;
+                acc[2] += buf[o + 2] as u32;
+                acc[3] += buf[o + 3] as u32;
+            }
+            let o = (row + x) * 4;
+            for c in 0..4 {
+                tmp[o + c] = (acc[c] / count) as u8;
+            }
+        }
+    }
+
+    // Vertical pass: tmp -> buf
+    for y in 0..h {
+        let ys = y.saturating_sub(radius);
+        let ye = (y + radius).min(h - 1);
+        let count = (ye - ys + 1) as u32;
+        for x in 0..w {
+            let mut acc = [0u32; 4];
+            for yy in ys..=ye {
+                let o = (yy * w + x) * 4;
+                acc[0] += tmp[o] as u32;
+                acc[1] += tmp[o + 1] as u32;
+                acc[2] += tmp[o + 2] as u32;
+                acc[3] += tmp[o + 3] as u32;
+            }
+            let o = (y * w + x) * 4;
+            for c in 0..4 {
+                buf[o + c] = (acc[c] / count) as u8;
+            }
+        }
+    }
+}
+
+fn apply_chromatic_pass(buf: &mut [u8], w: usize, h: usize, offset: usize) {
+    if offset == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let src = buf.to_vec();
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let o = (row + x) * 4;
+            let rxs = x.saturating_sub(offset);
+            let bxs = (x + offset).min(w - 1);
+            buf[o] = src[(row + rxs) * 4];
+            buf[o + 2] = src[(row + bxs) * 4 + 2];
+            // G and A are left untouched.
+        }
+    }
+}
+
+fn apply_brightness_contrast(buf: &mut [u8], brightness: f64, contrast: f64) {
+    let b = brightness.clamp(-1.0, 1.0) * 255.0;
+    let c = 1.0 + contrast.clamp(-1.0, 1.0);
+    for pix in buf.chunks_exact_mut(4) {
+        for ch in 0..3 {
+            let v = (pix[ch] as f64 + b - 128.0) * c + 128.0;
+            pix[ch] = v.clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+fn apply_color_balance(buf: &mut [u8], red: f64, green: f64, blue: f64) {
+    let dr = red.clamp(-1.0, 1.0) * 255.0;
+    let dg = green.clamp(-1.0, 1.0) * 255.0;
+    let db = blue.clamp(-1.0, 1.0) * 255.0;
+    for pix in buf.chunks_exact_mut(4) {
+        pix[0] = (pix[0] as f64 + dr).clamp(0.0, 255.0) as u8;
+        pix[1] = (pix[1] as f64 + dg).clamp(0.0, 255.0) as u8;
+        pix[2] = (pix[2] as f64 + db).clamp(0.0, 255.0) as u8;
+    }
+}
+
+fn apply_levels(buf: &mut [u8], gamma: f64, min: f64, max: f64) {
+    let lo = min.clamp(0.0, 1.0) * 255.0;
+    let hi = (max.clamp(0.0, 1.0) * 255.0).max(lo + 1.0);
+    let inv_gamma = if gamma <= 0.01 { 1.0 } else { 1.0 / gamma };
+    for pix in buf.chunks_exact_mut(4) {
+        for ch in 0..3 {
+            let v = (pix[ch] as f64 - lo) / (hi - lo);
+            let v = v.clamp(0.0, 1.0).powf(inv_gamma) * 255.0;
+            pix[ch] = v as u8;
+        }
+    }
+}
+
+fn apply_noise(buf: &mut [u8], amount: f64, seed: u32) {
+    let amount = (amount.clamp(0.0, 1.0) * 255.0) as f64;
+    let mut state = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    let mut next = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 8) as f64 / 16_777_216.0 // 0..1
+    };
+    for pix in buf.chunks_exact_mut(4) {
+        let n = (next() - 0.5) * 2.0 * amount;
+        for ch in 0..3 {
+            pix[ch] = (pix[ch] as f64 + n).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+fn apply_sharpen(buf: &mut [u8], w: usize, h: usize, amount: f64) {
+    if w < 3 || h < 3 {
+        return;
+    }
+    let amount = amount.clamp(0.0, 2.0);
+    let src = buf.to_vec();
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let o = (y * w + x) * 4;
+            for ch in 0..3 {
+                let c = src[o + ch] as f64;
+                let n = (src[((y - 1) * w + x) * 4 + ch] as f64
+                    + src[((y + 1) * w + x) * 4 + ch] as f64
+                    + src[(y * w + x - 1) * 4 + ch] as f64
+                    + src[(y * w + x + 1) * 4 + ch] as f64)
+                    / 4.0;
+                let v = c + (c - n) * amount;
+                buf[o + ch] = v.clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+fn apply_pixelate(buf: &mut [u8], w: usize, h: usize, block: usize) {
+    if block <= 1 || w == 0 || h == 0 {
+        return;
+    }
+    let src = buf.to_vec();
+    let mut y = 0;
+    while y < h {
+        let ye = (y + block).min(h);
+        let mut x = 0;
+        while x < w {
+            let xe = (x + block).min(w);
+            let mut acc = [0u64; 4];
+            let mut count = 0u64;
+            for yy in y..ye {
+                for xx in x..xe {
+                    let o = (yy * w + xx) * 4;
+                    for c in 0..4 {
+                        acc[c] += src[o + c] as u64;
+                    }
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                for yy in y..ye {
+                    for xx in x..xe {
+                        let o = (yy * w + xx) * 4;
+                        for c in 0..4 {
+                            buf[o + c] = (acc[c] / count) as u8;
+                        }
+                    }
+                }
+            }
+            x += block;
+        }
+        y += block;
+    }
+}
+
+fn apply_glow(buf: &mut [u8], w: usize, h: usize, radius: usize, amount: f64) {
+    let amount = amount.clamp(0.0, 1.0);
+    if radius == 0 || amount == 0.0 {
+        return;
+    }
+    let mut glow = buf.to_vec();
+    apply_blur_pass(&mut glow, w, h, radius);
+    for i in (0..buf.len()).step_by(4) {
+        for c in 0..3 {
+            let base = buf[i + c] as f64;
+            let g = glow[i + c] as f64;
+            let screen = 255.0 - (255.0 - base) * (255.0 - g) / 255.0;
+            let v = base + (screen - base) * amount;
+            buf[i + c] = v.clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+fn apply_bloom(buf: &mut [u8], w: usize, h: usize, threshold: f64, radius: usize, amount: f64) {
+    let amount = amount.clamp(0.0, 1.0);
+    if radius == 0 || amount == 0.0 {
+        return;
+    }
+    let threshold = threshold.clamp(0.0, 1.0);
+    let thr = (threshold * 255.0) as u8;
+    let mut glow = buf.to_vec();
+    for i in (0..glow.len()).step_by(4) {
+        let lum = ((glow[i] as u16 + glow[i + 1] as u16 + glow[i + 2] as u16) / 3) as u8;
+        if lum < thr {
+            glow[i] = 0;
+            glow[i + 1] = 0;
+            glow[i + 2] = 0;
+        }
+    }
+    apply_blur_pass(&mut glow, w, h, radius);
+    for i in (0..buf.len()).step_by(4) {
+        for c in 0..3 {
+            let v = buf[i + c] as f64 + glow[i + c] as f64 * amount;
+            buf[i + c] = v.clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+fn apply_distort(buf: &mut [u8], w: usize, h: usize, strength: f64, frequency: f64) {
+    if strength == 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let src = buf.to_vec();
+    let freq = if frequency.abs() < 0.001 { 1.0 } else { frequency };
+    for y in 0..h {
+        let dx = (y as f64 / freq).sin() * strength;
+        for x in 0..w {
+            let sx = (x as f64 + dx).round().clamp(0.0, w as f64 - 1.0) as usize;
+            let so = (y * w + sx) * 4;
+            let o = (y * w + x) * 4;
+            buf[o] = src[so];
+            buf[o + 1] = src[so + 1];
+            buf[o + 2] = src[so + 2];
+            buf[o + 3] = src[so + 3];
+        }
+    }
+}
+
+fn apply_lens_flare(buf: &mut [u8], w: usize, h: usize, intensity: f64, radius: f64) {
+    if intensity <= 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let cx = w as f64 * 0.5;
+    let cy = h as f64 * 0.5;
+    let max_r = radius.clamp(0.05, 1.0) * w.min(h) as f64 * 0.75;
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d >= max_r {
+                continue;
+            }
+            let fall = (1.0 - d / max_r).powi(3) * intensity;
+            let o = (y * w + x) * 4;
+            for c in 0..3 {
+                let add = fall * 255.0 * 0.8;
+                buf[o + c] = (buf[o + c] as f64 + add).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PNG encoding (RGBA8, filter 0, zlib/deflate)
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn encode_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(rgba.len() / 2 + 1024);
 
     // PNG signature
     out.write_all(b"\x89PNG\r\n\x1a\n")?;
 
-    // IHDR chunk
-    {
-        let mut chunk = Vec::new();
-        chunk.extend_from_slice(b"IHDR");
-        chunk.extend_from_slice(&width.to_be_bytes());
-        chunk.extend_from_slice(&height.to_be_bytes());
-        chunk.push(8);   // bit depth
-        chunk.push(2);   // color type: RGB
-        chunk.push(0);   // compression
-        chunk.push(0);   // filter
-        chunk.push(0);   // interlace
-        let crc = crc32(&chunk);
-        write_chunk(&mut out, &chunk, crc)?;
-    }
+    // IHDR
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(6); // colour type: RGBA
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter method
+    ihdr.push(0); // interlace
+    write_chunk(&mut out, b"IHDR", &ihdr)?;
 
-    // IDAT chunk (deflate-compressed raw image data)
-    {
-        let row_size = width as usize * 3;
-        let mut raw = Vec::with_capacity(row_size * height as usize + height as usize);
-        for y in 0..height {
-            raw.push(0); // filter type: None
-            let row_start = (y as usize) * row_size;
-            raw.extend_from_slice(&data[row_start..row_start + row_size]);
-        }
-        let compressed = deflate_compress(&raw)?;
-        let mut chunk_data = Vec::new();
-        chunk_data.extend_from_slice(b"IDAT");
-        chunk_data.extend_from_slice(&compressed);
-        let crc = crc32(&chunk_data);
-        write_chunk(&mut out, &chunk_data, crc)?;
+    // IDAT: one filter byte (0 = None) per scanline.
+    let w = width as usize;
+    let row_bytes = w * 4;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0);
+        let start = y * row_bytes;
+        raw.extend_from_slice(&rgba[start..start + row_bytes]);
     }
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&raw)?;
+    let compressed = enc.finish()?;
+    write_chunk(&mut out, b"IDAT", &compressed)?;
 
-    // IEND chunk
-    {
-        let mut chunk = Vec::new();
-        chunk.extend_from_slice(b"IEND");
-        let crc = crc32(&chunk);
-        write_chunk(&mut out, &chunk, crc)?;
-    }
+    // IEND
+    write_chunk(&mut out, b"IEND", &[])?;
 
     Ok(out)
 }
 
-fn write_chunk<W: Write>(out: &mut W, data: &[u8], crc: u32) -> std::io::Result<()> {
-    use std::io::Write;
-    let len = data.len() as u32 - 4; // subtract chunk type length
-    out.write_all(&len.to_be_bytes())?;
+fn write_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) -> std::io::Result<()> {
+    out.write_all(&(data.len() as u32).to_be_bytes())?;
+    out.write_all(chunk_type)?;
     out.write_all(data)?;
+    let crc = crc32_parts(&[chunk_type, data]);
     out.write_all(&crc.to_be_bytes())?;
     Ok(())
 }
 
-fn crc32(data: &[u8]) -> u32 {
-    // Standard CRC32 table (polynomial 0xEDB88320, reversed)
+fn crc32_parts(parts: &[&[u8]]) -> u32 {
     let mut table = [0u32; 256];
-    for i in 0..256 {
+    for (i, slot) in table.iter_mut().enumerate() {
         let mut c = i as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB88320 } else { c >> 1 };
+            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
         }
-        table[i] = c;
+        *slot = c;
     }
-    let mut crc: u32 = 0xFFFFFFFF;
-    for &byte in data {
-        crc = table[(crc ^ byte as u32) & 0xFF] ^ (crc >> 8);
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for part in parts {
+        for &byte in *part {
+            crc = table[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
+        }
     }
     !crc
 }
 
-/// Minimal zlib deflate encoder (DEFLATE without header).
-fn deflate_compress(input: &[u8]) -> Result<Vec<u8>> {
-    use flate2::{Compression, write::ZlibEncoder};
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(input)?;
-    Ok(enc.finish()?)
+fn base64_encode(data: &[u8]) -> String {
+    const CHARS: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(CHARS[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(CHARS[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            CHARS[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            CHARS[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Colour helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
 fn hex_color(s: &str) -> Option<(f64, f64, f64)> {
-    let s = s.trim_start_matches('#');
+    let s = s.trim().trim_start_matches('#');
     if s.len() != 6 && s.len() != 8 {
         return None;
     }
@@ -139,367 +893,52 @@ fn hex_color(s: &str) -> Option<(f64, f64, f64)> {
     Some((r, g, b))
 }
 
-fn comp_to_pixel(cx: f64, cy: f64, cw: f64, ch: f64, pw: usize, ph: usize) -> (usize, usize) {
-    let px = (cx / cw * pw as f64) as usize;
-    let py = (cy / ch * ph as f64) as usize;
-    (px.min(pw - 1), py.min(ph - 1))
+#[inline]
+fn to_u8(v: f64) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-fn fill_rect(buf: &mut [u8], w: usize, h: usize, x0: usize, y0: usize, x1: usize, y1: usize, r: u8, g: u8, b: u8, a: u8) {
-    let x0 = x0.min(w - 1);
-    let y0 = y0.min(h - 1);
-    let x1 = (x1 + 1).min(w);
-    let y1 = (y1 + 1).min(h);
-    for y in y0..y1 {
-        let row_off = y * w * 4;
-        for x in x0..x1 {
-            let off = row_off + x * 4;
-            buf[off] = b;
-            buf[off + 1] = g;
-            buf[off + 2] = r;
-            buf[off + 3] = a;
-        }
-    }
+#[inline]
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
 }
 
-fn apply_bg_gradient(buf: &mut [u8], w: usize, h: usize, color_top: &[f64; 3], color_bot: &[f64; 3]) {
-    for y in 0..h {
-        let t = y as f64 / h as f64;
-        let r = color_top[0] + (color_bot[0] - color_top[0]) * t;
-        let g = color_top[1] + (color_bot[1] - color_top[1]) * t;
-        let b = color_top[2] + (color_bot[2] - color_top[2]) * t;
-        let row_off = y * w * 4;
-        for x in 0..w {
-            buf[row_off + x * 4] = (b * 255.0) as u8;
-            buf[row_off + x * 4 + 1] = (g * 255.0) as u8;
-            buf[row_off + x * 4 + 2] = (r * 255.0) as u8;
-            buf[row_off + x * 4 + 3] = 255;
-        }
-    }
-}
-
-fn fill_background(buf: &mut [u8], w: usize, h: usize, project: &Project) {
-    let bg = project.composition.background_color.as_str();
-    if let Some((r, g, b)) = hex_color(bg) {
-        fill_rect(buf, w, h, 0, 0, w, h, (r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, 255);
-    } else {
-        let ct: [f64; 3] = [0.07, 0.10, 0.13];
-        let cb: [f64; 3] = [0.04, 0.06, 0.08];
-        apply_bg_gradient(buf, w, h, &ct, &cb);
-    }
-}
-
-fn get_anim_value<T: Clone>(keyframes: &[Keyframe<T>], elapsed: f64, default: T) -> T {
-    if keyframes.is_empty() {
-        return default;
-    }
-    if keyframes.len() == 1 {
-        return keyframes[0].value.clone();
-    }
-    let mut prev = &keyframes[0];
-    let mut next = &keyframes[keyframes.len() - 1];
-    for i in 0..keyframes.len() - 1 {
-        if elapsed >= keyframes[i].time && elapsed <= keyframes[i + 1].time {
-            prev = &keyframes[i];
-            next = &keyframes[i + 1];
-            break;
-        }
-    }
-    if elapsed <= prev.time {
-        return prev.value.clone();
-    }
-    if elapsed >= next.time {
-        return next.value.clone();
-    }
-    let duration = next.time - prev.time;
-    let t = if duration == 0.0 { 0.0 } else { (elapsed - prev.time) / duration };
-    match (&prev.easing, &next.easing) {
-        (openflow_core::EasingType::Linear, _) | (_, openflow_core::EasingType::Linear) => {
-            // simple linear blend for now
-        }
-        _ => {}
-    }
-    default
-}
-
-fn apply_layer(
-    buf: &mut [u8], w: usize, h: usize, layer: &Layer, elapsed: f64,
-    comp_w: f64, comp_h: f64,
-) {
-    // Current transform from animation
-    let position = get_anim_value(&layer.animation.position, elapsed,
-        openflow_core::Point { x: layer.x, y: layer.y });
-    let scale = get_anim_value(&layer.animation.scale, elapsed,
-        openflow_core::Point { x: 100.0, y: 100.0 });
-    let rotation = get_anim_value(&layer.animation.rotation, elapsed, layer.rotation_z);
-    let opacity_val = get_anim_value(&layer.animation.opacity, elapsed, 100.0);
-    let alpha = (opacity_val / 100.0 * 255.0) as u8;
-
-    let cx = position.x * w as f64 / comp_w;
-    let cy = position.y * h as f64 / comp_h;
-    let sz = scale.max(0.0) / 100.0;
-    let lw = (layer.width * sz * w as f64 / comp_w) as usize;
-    let lh = (layer.height * sz * h as f64 / comp_h) as usize;
-    let left = (cx - lw as f64 / 2.0) as isize;
-    let top = (cy - lh as f64 / 2.0) as isize;
-    let right = (cx + lw as f64 / 2.0) as isize;
-    let bottom = (cy + lh as f64 / 2.0) as isize;
-
-    let (fill_r, fill_g, fill_b) = layer.fill.and_then(hex_color).unwrap_or((1.0, 1.0, 1.0));
-    let (text_color_r, text_color_g, text_color_b) = layer.color.and_then(hex_color).unwrap_or((1.0, 1.0, 1.0));
-
-    match layer.layer_type {
-        openflow_core::LayerType::Shape => {
-            let (lx, ly, rx, ry) = clamp_rect(left, top, right, bottom, w, h);
-            fill_rect(buf, w, h, lx, ly, rx, ry,
-                (fill_r * 255.0) as u8,
-                (fill_g * 255.0) as u8,
-                (fill_b * 255.0) as u8,
-                alpha);
-        }
-        openflow_core::LayerType::Text => {
-            // Draw a centered label representing text
-            let (lx, ly, rx, ry) = clamp_rect(left, top, right, bottom, w, h);
-            // Fill a rect background
-            fill_rect(buf, w, h, lx, ly, rx, ry,
-                (fill_r * 80.0) as u8, (fill_g * 80.0) as u8, (fill_b * 80.0) as u8, alpha.min(180));
-            // Text placeholder
-            let cx_px = ((left + right) / 2).max(0).min(w - 1) as usize;
-            let cy_px = ((top + bottom) / 2).max(0).min(h - 1) as usize;
-            draw_text_region(buf, w, h, cx_px, cy_px, (text_color_r * 255.0) as u8,
-                (text_color_g * 255.0) as u8, (text_color_b * 255.0) as u8, alpha);
-        }
-        openflow_core::LayerType::Video | openflow_core::LayerType::Image => {
-            // Placeholder gradient block with name
-            let (lx, ly, rx, ry) = clamp_rect(left, top, right, bottom, w, h);
-            draw_media_placeholder(buf, w, h, lx, ly, rx, ry,
-                &layer.name, &layer.media_path, alpha);
-        }
-        _ => {
-            // Null / Audio — draw bounding box outline only
-            let (lx, ly, rx, ry) = clamp_rect(left, top, right, bottom, w, h);
-            draw_outline(buf, w, h, lx, ly, rx, ry, 0xFF, 0x88, 0x00, alpha / 2);
-        }
-    }
-}
-
-fn clamp_rect(l: isize, t: isize, r: isize, b: isize, w: usize, h: usize) -> (isize, isize, isize, isize) {
-    (l.max(0), t.max(0), r.min(w as isize - 1), b.min(h as isize - 1))
-}
-
-fn draw_text_region(buf: &mut [u8], w: usize, h: usize, cx: usize, cy: usize, r: u8, g: u8, b: u8, a: u8) {
-    let size = 28usize.min(cx.min(w - cx).min(cy.min(h - cy)));
-    // Simple horizontal bar pattern to simulate text
-    for y in (cy.saturating_sub(size)).min(h-1)..(cy + size).min(h) {
-        let row_off = y * w * 4;
-        for dx in (-size..size) {
-            let x = (cx as isize + dx as isize).clamp(0, w as isize - 1) as usize;
-            let dist = (dx as isize - size as isize / 2).abs();
-            if dist < size as isize / 3 {
-                let off = row_off + x * 4;
-                buf[off] = b;
-                buf[off + 1] = g;
-                buf[off + 2] = r;
-                buf[off + 3] = a;
-            }
-        }
-    }
-}
-
-fn draw_media_placeholder(buf: &mut [u8], w: usize, h: usize, l: isize, t: isize, r: isize, b_: isize, name: &str, path: &Option<String>, a: u8) {
-    // Striped gradient placeholder for video/image media
-    for yy in t.max(0)..b_.min(h as isize) {
-        let row_off = (yy as usize) * w * 4;
-        for xx in l.max(0)..r.min(w as isize) {
-            let stripe = (((xx as usize + yy as usize) % 16) < 8) as u8;
-            let off = (xx as usize) * 4;
-            let base_r = 20 + stripe * 10;
-            let base_g = 25 + stripe * 12;
-            let base_b = 35 + stripe * 15;
-            buf[row_off + off] = base_b.min(a as u8) as u8;
-            buf[row_off + off + 1] = base_g.min(a as u8) as u8;
-            buf[row_off + off + 2] = base_r.min(a as u8) as u8;
-            buf[row_off + off + 3] = a.min(buf[row_off + off + 3].max(a));
-        }
-    }
-    // Center label
-    let cx = ((l + r) / 2).max(0).min(w as isize - 1) as usize;
-    let cy = ((t + b_) / 2).max(0).min(h as isize - 1) as usize;
-    for dy in (-8..8) {
-        let sy = (cy as isize + dy).clamp(0, h as isize - 1) as usize;
-        let row_off = sy * w * 4;
-        for dx in (-32..32) {
-            let sx = (cx as isize + dx).clamp(0, w as isize - 1) as usize;
-            if dx.abs() < 4 {
-                let off = row_off + sx * 4;
-                buf[off] = 200;
-                buf[off + 1] = 220;
-                buf[off + 2] = 255;
-                buf[off + 3] = 180;
-            }
-        }
-    }
-}
-
-fn draw_outline(buf: &mut [u8], w: usize, h: usize, l: isize, t: isize, r: isize, b: isize, r_c: u8, g_c: u8, b_c: u8, a: u8) {
-    let thick = 2usize;
-    let draw_line_x = |y: isize| {
-        if (t..=b).contains(&y) && y >= 0 && y < h as isize {
-            let yo = (y as usize) * w * 4;
-            for x in l.max(0)..=r.min(w as isize - 1) {
-                let xo = (x as usize) * 4;
-                buf[yo + xo] = b_c;
-                buf[yo + xo + 1] = g_c;
-                buf[yo + xo + 2] = r_c;
-                buf[yo + xo + 3] = a;
-            }
-        }
-    };
-    let draw_line_y = |x: isize| {
-        if (l..=r).contains(&x) && x >= 0 && x < w as isize {
-            for y in t.max(0)..=b.min(h as isize - 1) {
-                let yo = (y as usize) * w * 4;
-                let xo = (x as usize) * 4;
-                buf[yo + xo] = b_c;
-                buf[yo + xo + 1] = g_c;
-                buf[yo + xo + 2] = r_c;
-                buf[yo + xo + 3] = a;
-            }
-        }
-    };
-    // Top edge
-    for dy in 0..thick {
-        draw_line_x(t + dy as isize);
-    }
-    // Bottom edge
-    for dy in 0..thick {
-        draw_line_x(b - dy as isize);
-    }
-    // Left edge
-    for dx in 0..thick {
-        draw_line_y(l + dx as isize);
-    }
-    // Right edge
-    for dx in 0..thick {
-        draw_line_y(r - dx as isize);
-    }
-}
-
-fn apply_effect_pass(buf: &mut [u8], w: usize, h: usize, effect: &ActiveEffect) {
-    // Simplified effect processing pass
-    let params: HashMap<String, f64> = effect.params.iter()
-        .map(|(k, v)| (k.clone(), v.as_f64().unwrap_or(0.0)))
-        .collect();
-
-    match effect.effect_id.as_str() {
-        "gaussian_blur" => apply_blur_pass(buf, w, h, params.get("radius").copied().unwrap_or(2.0) as usize),
-        "chromatic_aberration" => apply_chromatic_pass(buf, w, h, params.get("intensity").copied().unwrap_or(1.0) as usize),
-        "brightness_contrast" => apply_brightness_contrast(buf, w, h,
-            params.get("brightness").copied().unwrap_or(0.0),
-            params.get("contrast").copied().unwrap_or(1.0),
-        ),
-        _ => {} // unknown effects are no-ops
-    }
-}
-
-fn apply_blur_pass(buf: &mut [u8], w: usize, h: usize, radius: usize) {
-    if radius == 0 || w == 0 || h == 0 { return; }
-    let mut tmp: Vec<u8> = buf.to_vec();
-    for y in radius..h.saturating_sub(radius) {
-        for x in radius..w.saturating_sub(radius) {
-            let mut sr = 0.0;
-            let mut sg = 0.0;
-            let mut sb = 0.0;
-            let mut sa = 0.0;
-            let mut cnt = 0.0;
-            for dy in -radius as isize..=radius as isize {
-                for dx in -radius as isize..=radius as isize {
-                    let nx = x as isize + dx;
-                    let ny = y as isize + dy;
-                    if nx >= 0 && nx < w as isize && ny >= 0 && ny < h as isize {
-                        let off = (ny as usize) * w * 4 + (nx as usize) * 4;
-                        sr += buf[off] as f64;
-                        sg += buf[off + 1] as f64;
-                        sb += buf[off + 2] as f64;
-                        sa += buf[off + 3] as f64;
-                        cnt += 1.0;
-                    }
-                }
-            }
-            let off = y * w * 4 + x * 4;
-            tmp[off]     = (sr / cnt) as u8;
-            tmp[off + 1] = (sg / cnt) as u8;
-            tmp[off + 2] = (sb / cnt) as u8;
-            tmp[off + 3] = (sa / cnt) as u8;
-        }
-    }
-    buf.copy_from_slice(&tmp);
-}
-
-fn apply_chromatic_pass(buf: &mut [u8], w: usize, h: usize, offset: usize) {
-    if offset == 0 { return; }
-    let mut tmp: Vec<u8> = buf.to_vec();
-    for y in 0..h {
-        for x in 0..w {
-            let off = y * w * 4 + x * 4;
-            // Shift R channel left, B channel right
-            let rs = if x >= offset { (x - offset) * 4 + 2 } else { off };
-            let bs = if x + offset < w { (y * w * 4 + (x + offset) * 4) } else { off };
-            tmp[off]     = buf[rs];       // R from shifted-left
-            tmp[off + 1] = buf[off + 1];  // G stays
-            tmp[off + 2] = buf[bs];       // B from shifted-right
-            tmp[off + 3] = buf[off + 3];
-        }
-    }
-    buf.copy_from_slice(&tmp);
-}
-
-fn apply_brightness_contrast(buf: &mut [u8], w: usize, h: usize, brightness: f64, contrast: f64) {
-    for pix in buf.chunks_exact_mut(4) {
-        let b = brightness.clamp(-1.0, 1.0) * 255.0;
-        let c = 1.0 + contrast.clamp(-1.0, 1.0);
-        pix[0] = (pix[0] as f64 + b).clamp(0.0, 255.0) * c + (1.0 - c) * pix[0] as f64;
-        pix[1] = (pix[1] as f64 + b).clamp(0.0, 255.0) * c + (1.0 - c) * pix[1] as f64;
-        pix[2] = (pix[2] as f64 + b).clamp(0.0, 255.0) * c + (1.0 - c) * pix[2] as f64;
-        // clamp again after contrast
-        pix[0] = pix[0].clamp(0.0, 255.0) as u8;
-        pix[1] = pix[1].clamp(0.0, 255.0) as u8;
-        pix[2] = pix[2].clamp(0.0, 255.0) as u8;
-    }
-}
-
-fn base64_encode(data: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(4 * ((data.len() + 2) / 3));
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(CHARS[(triple >> 18) as usize] as char);
-        out.push(CHARS[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(CHARS[((triple >> 6) & 0x3F) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(CHARS[(triple & 0x3F) as usize] as char);
-        }
-    }
-    while out.len() % 4 != 0 {
-        out.push('=');
-    }
-    out
-}
+// ─────────────────────────────────────────────────────────────────────────────
+// Tests
+// ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn test_render_no_panic() {
-        let p = openflow_core::Project::new("Test");
-        let result = render_frame(&p, 0.0);
-        assert!(result.is_ok());
-        let data = result.unwrap();
+    fn render_empty_project_returns_png() {
+        let p = Project::new("Test");
+        let data = render_frame(&p, 0.0).expect("render should succeed");
         assert!(data.starts_with("data:image/png;base64,"));
+        assert!(data.len() > 100);
+    }
+
+    #[test]
+    fn render_with_shape_layer_returns_png() {
+        let mut p = Project::new("Test");
+        p.composition.width = 64;
+        p.composition.height = 36;
+        let mut layer = Layer::new("Box", LayerType::Shape);
+        layer.width = 32.0;
+        layer.height = 18.0;
+        layer.x = 32.0;
+        layer.y = 18.0;
+        layer.fill = Some("#ff8800".to_string());
+        p.layers.push(layer);
+        let data = render_frame(&p, 0.5).expect("render should succeed");
+        assert!(data.starts_with("data:image/png;base64,"));
+    }
+
+    #[test]
+    fn base64_padding_is_correct() {
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
     }
 }
