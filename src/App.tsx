@@ -138,6 +138,64 @@ const EFFECT_PRESETS = [
   "Pixelate", "Tilt Shift", "Fish Eye", "Warp",
 ];
 
+interface EffectParam {
+  key: string;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  default: number;
+}
+
+const EFFECT_PARAMS: Record<string, EffectParam[]> = {
+  gaussian_blur: [
+    { key: "radius", label: "Radius", min: 0, max: 64, step: 0.5, default: 2 },
+  ],
+  chromatic_aberration: [
+    { key: "intensity", label: "Intensity", min: 0, max: 64, step: 0.5, default: 2 },
+  ],
+  brightness_contrast: [
+    { key: "brightness", label: "Brightness", min: -1, max: 1, step: 0.01, default: 0 },
+    { key: "contrast", label: "Contrast", min: -1, max: 1, step: 0.01, default: 0 },
+  ],
+  color_balance: [
+    { key: "red", label: "Red", min: -1, max: 1, step: 0.01, default: 0 },
+    { key: "green", label: "Green", min: -1, max: 1, step: 0.01, default: 0 },
+    { key: "blue", label: "Blue", min: -1, max: 1, step: 0.01, default: 0 },
+  ],
+  levels: [
+    { key: "gamma", label: "Gamma", min: 0.1, max: 5, step: 0.01, default: 1 },
+    { key: "min", label: "Min", min: 0, max: 1, step: 0.01, default: 0 },
+    { key: "max", label: "Max", min: 0, max: 1, step: 0.01, default: 1 },
+  ],
+  noise: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 0.06 },
+  ],
+  sharpen: [
+    { key: "amount", label: "Amount", min: 0, max: 2, step: 0.01, default: 0.6 },
+  ],
+  pixelate: [
+    { key: "block", label: "Block Size", min: 1, max: 256, step: 1, default: 8 },
+  ],
+  glow: [
+    { key: "radius", label: "Radius", min: 0, max: 64, step: 0.5, default: 6 },
+    { key: "amount", label: "Amount", min: 0, max: 2, step: 0.01, default: 0.55 },
+  ],
+  bloom: [
+    { key: "threshold", label: "Threshold", min: 0, max: 1, step: 0.01, default: 0.7 },
+    { key: "radius", label: "Radius", min: 0, max: 64, step: 0.5, default: 10 },
+    { key: "amount", label: "Amount", min: 0, max: 2, step: 0.01, default: 0.5 },
+  ],
+  distort: [
+    { key: "strength", label: "Strength", min: 0, max: 30, step: 0.1, default: 6 },
+    { key: "frequency", label: "Frequency", min: 1, max: 100, step: 1, default: 24 },
+  ],
+  lens_flare: [
+    { key: "intensity", label: "Intensity", min: 0, max: 2, step: 0.01, default: 0.6 },
+    { key: "radius", label: "Radius", min: 0, max: 1, step: 0.01, default: 0.35 },
+  ],
+};
+
 const LAYER_TYPES: { value: string; label: string }[] = [
   { value: "video", label: "Video" },
   { value: "image", label: "Image" },
@@ -533,6 +591,27 @@ function App() {
     }
   }, []);
 
+  const setEffectParam = useCallback(async (effectId: string, key: string, value: number) => {
+    // Optimistic update of local project state.
+    setProject(p => {
+      if (!p) return p;
+      return {
+        ...p,
+        effects: p.effects.map(e =>
+          e.effectId === effectId
+            ? { ...e, params: { ...e.params, [key]: value } }
+            : e
+        ),
+      };
+    });
+    try {
+      const effects = await invoke<ActiveEffect[]>("set_effect_param", { effectId, key, value });
+      setProject(p => (p ? { ...p, effects } : p));
+    } catch (e) {
+      console.error(e);
+    }
+  }, []);
+
   // ── Timeline ruler ─────────────────────────────────────────────────────────
   const onRulerClick = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -912,19 +991,46 @@ function App() {
                   {project.effects.length === 0 ? (
                     <div className="small-empty">No effects — pick a preset below.</div>
                   ) : (
-                    project.effects.map(effect => (
-                      <div key={effect.effectId} className={`applied-effect ${effect.enabled ? "" : "disabled"}`}>
-                        <button
-                          className="ae-toggle"
-                          title={effect.enabled ? "Disable" : "Enable"}
-                          onClick={() => toggleEffect(effect.effectId)}
-                        >
-                          {effect.enabled ? "●" : "○"}
-                        </button>
-                        <span className="ae-name">{effect.effectId.replace(/_/g, " ")}</span>
-                        <button className="ae-remove" title="Remove" onClick={() => removeEffect(effect.effectId)}>×</button>
-                      </div>
-                    ))
+                    project.effects.map(effect => {
+                      const schema = EFFECT_PARAMS[effect.effectId];
+                      return (
+                        <div key={effect.effectId} className={`applied-effect ${effect.enabled ? "" : "disabled"}`}>
+                          <button
+                            className="ae-toggle"
+                            title={effect.enabled ? "Disable" : "Enable"}
+                            onClick={() => toggleEffect(effect.effectId)}
+                          >
+                            {effect.enabled ? "●" : "○"}
+                          </button>
+                          <span className="ae-name">{effect.effectId.replace(/_/g, " ")}</span>
+                          <button className="ae-remove" title="Remove" onClick={() => removeEffect(effect.effectId)}>×</button>
+                          {schema && schema.length > 0 ? (
+                            <div className="ae-params">
+                              {schema.map(param => {
+                                const val = (effect.params?.[param.key] as number) ?? param.default;
+                                return (
+                                  <div className="ae-param-row" key={param.key}>
+                                    <label className="ae-param-label">{param.label}</label>
+                                    <input
+                                      type="range"
+                                      className="ae-slider"
+                                      min={param.min}
+                                      max={param.max}
+                                      step={param.step}
+                                      value={val}
+                                      onChange={e => setEffectParam(effect.effectId, param.key, Number(e.target.value))}
+                                    />
+                                    <span className="ae-param-value">{round(val, 2)}</span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <div className="ae-no-params">no parameters</div>
+                          )}
+                        </div>
+                      );
+                    })
                   )}
                 </div>
               </div>

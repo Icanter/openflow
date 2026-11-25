@@ -351,16 +351,36 @@ fn evaluate_layer(
 // ─── Effect Commands ─────────────────────────────────────────────────────────
 
 #[tauri::command]
-fn apply_effect(effect_name: String, state: State<AppState>) -> Result<Vec<ActiveEffect>, String> {
+fn apply_effect(
+    effect_name: String,
+    params: Option<std::collections::HashMap<String, serde_json::Value>>,
+    state: State<AppState>,
+) -> Result<Vec<ActiveEffect>, String> {
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
     let effect_id = effect_name.to_lowercase().replace(' ', "_").replace('-', "_");
     if !project.effects.iter().any(|e| e.effect_id == effect_id) {
         project.effects.push(ActiveEffect {
             effect_id,
-            params: std::collections::HashMap::new(),
+            params: params.unwrap_or_default(),
             enabled: true,
         });
+        project.touch();
+    }
+    Ok(project.effects.clone())
+}
+
+#[tauri::command]
+fn set_effect_param(
+    effect_id: String,
+    key: String,
+    value: f64,
+    state: State<AppState>,
+) -> Result<Vec<ActiveEffect>, String> {
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    if let Some(effect) = project.effects.iter_mut().find(|e| e.effect_id == effect_id) {
+        effect.params.insert(key, serde_json::json!(value));
         project.touch();
     }
     Ok(project.effects.clone())
@@ -536,6 +556,7 @@ fn main() {
             remove_keyframe,
             evaluate_layer,
             apply_effect,
+            set_effect_param,
             toggle_effect,
             remove_effect,
             seek,
