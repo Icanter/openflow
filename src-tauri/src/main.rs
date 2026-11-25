@@ -8,6 +8,7 @@ use openflow_core::{
 use openflow_gpu::compositor::render_frame_scaled;
 use std::sync::Mutex;
 use tauri::State;
+use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
 // ─── App State ───────────────────────────────────────────────────────────────
@@ -437,13 +438,80 @@ fn render_frame_command(
     max_width: Option<u32>,
     state: State<AppState>,
 ) -> Result<String, String> {
-    let project = state
-        .project
-        .lock()
-        .map_err(|e| e.to_string())?
-        .as_ref()
-        .ok_or("No project loaded")?;
+    let guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_ref().ok_or("No project loaded")?;
     render_frame_scaled(project, time_seconds, max_width).map_err(|e| e.to_string())
+}
+
+/// Open a native file picker and create an Image/Video layer for the chosen
+/// file. Returns `None` if the user cancels.
+#[tauri::command]
+async fn import_media(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<Layer>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Import Media")
+        .add_filter(
+            "Media files",
+            &[
+                "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "mp4", "mov", "mkv",
+                "webm", "avi", "m4v", "wmv",
+            ],
+        )
+        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"])
+        .add_filter("Videos", &["mp4", "mov", "mkv", "webm", "avi", "m4v", "wmv"])
+        .pick_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+
+    let picked = rx.await.map_err(|e| e.to_string())?;
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = file_path.into_path().map_err(|e| e.to_string())?;
+
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Imported Media".to_string());
+    let is_video = openflow_media::is_video_path(&path);
+    let layer_type = if is_video {
+        LayerType::Video
+    } else {
+        LayerType::Image
+    };
+    let mut layer = Layer::new(&name, layer_type);
+    layer.media_path = Some(path.to_string_lossy().to_string());
+
+    let info = openflow_media::probe(&path).unwrap_or(openflow_media::MediaInfo {
+        width: 1920,
+        height: 1080,
+        duration: 5.0,
+        fps: 30.0,
+    });
+
+    let comp_w = project.composition.width.max(1) as f64;
+    let comp_h = project.composition.height.max(1) as f64;
+    let fit = (comp_w / info.width.max(1) as f64).min(comp_h / info.height.max(1) as f64);
+    layer.width = info.width.max(1) as f64 * fit;
+    layer.height = info.height.max(1) as f64 * fit;
+    layer.x = comp_w / 2.0;
+    layer.y = comp_h / 2.0;
+    layer.duration = if is_video {
+        info.duration.clamp(0.1, project.composition.duration.max(0.1))
+    } else {
+        project.composition.duration
+    };
+
+    project.add_layer(layer.clone());
+    project.touch();
+    Ok(Some(layer))
 }
 
 // ─── Entry Point ─────────────────────────────────────────────────────────────
@@ -451,6 +519,7 @@ fn render_frame_command(
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             project: Mutex::new(None),
             timeline: Mutex::new(Timeline::new()),
@@ -474,6 +543,7 @@ fn main() {
             set_playing,
             get_timeline,
             render_frame_command,
+            import_media,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

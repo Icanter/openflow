@@ -203,6 +203,13 @@ function App() {
   const _canvasRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef(0);
   const playingRef = useRef(false);
+  // Preview frame cache + request bookkeeping. Declared early so project
+  // mutations can invalidate cached/in-flight frames.
+  const frameCacheRef = useRef(new Map<number, string>());
+  const lastFrameRef = useRef(-1);
+  const previewSeqRef = useRef(0);
+  const lastRequestMsRef = useRef(0);
+  const pendingRenderRef = useRef<number | null>(null);
 
   const fps = project?.composition.fps ?? 30;
   const duration = project?.composition.duration ?? 10;
@@ -221,6 +228,10 @@ function App() {
   const applyProject = useCallback((p: Project) => {
     setProject(p);
     setLayers(p.layers);
+    // The project changed: cached frames and in-flight renders are stale.
+    frameCacheRef.current.clear();
+    lastFrameRef.current = -1;
+    previewSeqRef.current += 1;
   }, []);
 
   const refresh = useCallback(async () => {
@@ -341,11 +352,6 @@ function App() {
 
   // Rendered frame data URL from Rust compositor
   const [imageSrc, setImageSrc] = useState<string | null>(null);
-  const frameCacheRef = useRef(new Map<number, string>());
-  const lastFrameRef = useRef(-1);
-  const previewSeqRef = useRef(0);
-  const lastRequestMsRef = useRef(0);
-  const pendingRenderRef = useRef<number | null>(null);
 
   // Request rendered frames from the Rust backend whenever the current frame
   // changes. Requests are throttled to a stable trailing render and stale
@@ -356,6 +362,13 @@ function App() {
     const key = currentFrame;
     const cached = frameCacheRef.current.get(key);
     if (cached) {
+      // Showing a cached frame must also invalidate any render already in
+      // flight, otherwise a late response could overwrite this frame.
+      previewSeqRef.current += 1;
+      if (pendingRenderRef.current !== null) {
+        window.clearTimeout(pendingRenderRef.current);
+        pendingRenderRef.current = null;
+      }
       setImageSrc(cached);
       return;
     }
@@ -376,6 +389,7 @@ function App() {
           if (seq === previewSeqRef.current) {
             setImageSrc(dataUrl as string);
           }
+          pendingRenderRef.current = null;
           // Prune old entries to limit memory usage
           if (frameCacheRef.current.size > 180) {
             const oldest = Math.max(0, key - 150);
@@ -414,6 +428,20 @@ function App() {
       flashStatus("Could not add layer");
     }
   }, [project, layers.length, currentFrame, fps, refresh, flashStatus]);
+
+  const importMedia = useCallback(async () => {
+    setAddMenuOpen(false);
+    try {
+      const layer = await invoke<Layer | null>("import_media");
+      if (!layer) return;
+      await refresh();
+      setSelectedLayerId(layer.id);
+      flashStatus(`Imported ${layer.name}`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Import failed");
+    }
+  }, [refresh, flashStatus]);
 
   const deleteSelectedLayer = useCallback(async () => {
     if (!selectedLayerId) return;
@@ -593,7 +621,7 @@ function App() {
           <div className="panel-header">
             <span>Project</span>
             <div className="panel-actions">
-              <button className="panel-btn" title="Import media (coming soon)" disabled>+</button>
+              <button className="panel-btn" title="Import media" onClick={() => { void importMedia(); }}>+</button>
             </div>
           </div>
           <div className="search-bar">
@@ -713,6 +741,11 @@ function App() {
               </button>
               {addMenuOpen && (
                 <div className="add-layer-menu">
+                  <button className="add-layer-item" onClick={() => { void importMedia(); }}>
+                    <span className="layer-type-dot type-image" />
+                    Import Media…
+                  </button>
+                  <div className="add-layer-sep" />
                   {LAYER_TYPES.map(t => (
                     <button key={t.value} className="add-layer-item" onClick={() => addLayer(t.value)}>
                       <span className={`layer-type-dot type-${t.value}`} />

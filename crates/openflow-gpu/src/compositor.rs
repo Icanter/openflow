@@ -3,6 +3,7 @@ use openflow_core::animation::evaluate_keyframe;
 use openflow_core::{ActiveEffect, Layer, LayerType, Point, Project};
 use std::collections::HashMap;
 use std::io::Write;
+use std::path::Path;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Frame entry point
@@ -183,7 +184,25 @@ fn draw_layer(
         }
         LayerType::Video | LayerType::Image => {
             let is_video = matches!(layer.layer_type, LayerType::Video);
-            draw_media_block(buf, w, h, cx, cy, half_w, half_h, angle, alpha, is_video);
+            let decoded = if !is_video {
+                layer
+                    .media_path
+                    .as_deref()
+                    .map(Path::new)
+                    .filter(|p| openflow_media::is_image_path(p))
+                    .and_then(|p| openflow_media::decode_image(p).ok())
+            } else {
+                None
+            };
+
+            match decoded {
+                Some(image) => draw_image_block(
+                    buf, w, h, cx, cy, half_w, half_h, angle, alpha, &image,
+                ),
+                None => draw_media_block(
+                    buf, w, h, cx, cy, half_w, half_h, angle, alpha, is_video,
+                ),
+            }
         }
         LayerType::Null | LayerType::Audio => {
             draw_dashed_outline(buf, w, h, cx, cy, half_w, half_h, angle, alpha);
@@ -402,6 +421,128 @@ fn plot(buf: &mut [u8], w: usize, h: usize, x: f64, y: f64, rgb: (u8, u8, u8), a
         return;
     }
     blend_pixel(buf, (yi * w + xi) * 4, rgb.0, rgb.1, rgb.2, alpha);
+}
+
+/// Draw a decoded image inside a (possibly rotated) rectangle. The source is
+/// sampled bilinearly and aspect-fitted by the layer bounds set at import.
+#[allow(clippy::too_many_arguments)]
+fn draw_image_block(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: f64,
+    cy: f64,
+    hw: f64,
+    hh: f64,
+    angle: f64,
+    alpha: u8,
+    image: &openflow_media::DecodedImage,
+) {
+    if alpha == 0 || hw <= 0.0 || hh <= 0.0 || image.width == 0 || image.height == 0 {
+        return;
+    }
+
+    // Fast path for axis-aligned layers (the common case).
+    if angle.abs() < 1e-6 {
+        let x0 = (cx - hw).floor().max(0.0) as usize;
+        let x1 = (cx + hw).ceil().min(w as f64 - 1.0).max(0.0) as usize;
+        let y0 = (cy - hh).floor().max(0.0) as usize;
+        let y1 = (cy + hh).ceil().min(h as f64 - 1.0).max(0.0) as usize;
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        let left = cx - hw;
+        let top = cy - hh;
+        for y in y0..=y1 {
+            let row = y * w;
+            let v = (y as f64 + 0.5 - top) / (2.0 * hh);
+            for x in x0..=x1 {
+                let u = (x as f64 + 0.5 - left) / (2.0 * hw);
+                let (r, g, b, a) = sample_bilinear(image, u, v);
+                let out_a = ((a as u32 * alpha as u32) / 255) as u8;
+                blend_pixel(buf, (row + x) * 4, r, g, b, out_a);
+            }
+        }
+        return;
+    }
+
+    let (sin, cos) = angle.sin_cos();
+    let radius = (hw * hw + hh * hh).sqrt().ceil() + 1.0;
+    let x0 = (cx - radius).floor().max(0.0) as usize;
+    let x1 = (cx + radius).ceil().min(w as f64 - 1.0).max(0.0) as usize;
+    let y0 = (cy - radius).floor().max(0.0) as usize;
+    let y1 = (cy + radius).ceil().min(h as f64 - 1.0).max(0.0) as usize;
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+
+    for y in y0..=y1 {
+        let row = y * w;
+        for x in x0..=x1 {
+            let dx = x as f64 + 0.5 - cx;
+            let dy = y as f64 + 0.5 - cy;
+            let lx = dx * cos + dy * sin;
+            let ly = -dx * sin + dy * cos;
+            if lx.abs() > hw || ly.abs() > hh {
+                continue;
+            }
+            let u = (lx + hw) / (2.0 * hw);
+            let v = (ly + hh) / (2.0 * hh);
+            let (r, g, b, a) = sample_bilinear(image, u, v);
+            let out_a = ((a as u32 * alpha as u32) / 255) as u8;
+            blend_pixel(buf, (row + x) * 4, r, g, b, out_a);
+        }
+    }
+}
+
+fn sample_bilinear(
+    image: &openflow_media::DecodedImage,
+    u: f64,
+    v: f64,
+) -> (u8, u8, u8, u8) {
+    let iw = image.width as usize;
+    let ih = image.height as usize;
+    if iw == 0 || ih == 0 {
+        return (0, 0, 0, 0);
+    }
+
+    let fx = u.clamp(0.0, 1.0) * (iw - 1) as f64;
+    let fy = v.clamp(0.0, 1.0) * (ih - 1) as f64;
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(iw - 1);
+    let y1 = (y0 + 1).min(ih - 1);
+    let tx = fx - x0 as f64;
+    let ty = fy - y0 as f64;
+
+    let sample = |x: usize, y: usize| -> [f64; 4] {
+        let o = (y * iw + x) * 4;
+        [
+            image.rgba[o] as f64,
+            image.rgba[o + 1] as f64,
+            image.rgba[o + 2] as f64,
+            image.rgba[o + 3] as f64,
+        ]
+    };
+    let mix = |p: [f64; 4], q: [f64; 4], t: f64| -> [f64; 4] {
+        [
+            p[0] + (q[0] - p[0]) * t,
+            p[1] + (q[1] - p[1]) * t,
+            p[2] + (q[2] - p[2]) * t,
+            p[3] + (q[3] - p[3]) * t,
+        ]
+    };
+
+    let top = mix(sample(x0, y0), sample(x1, y0), tx);
+    let bottom = mix(sample(x0, y1), sample(x1, y1), tx);
+    let out = mix(top, bottom, ty);
+
+    (
+        out[0].round().clamp(0.0, 255.0) as u8,
+        out[1].round().clamp(0.0, 255.0) as u8,
+        out[2].round().clamp(0.0, 255.0) as u8,
+        out[3].round().clamp(0.0, 255.0) as u8,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

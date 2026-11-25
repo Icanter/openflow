@@ -40,16 +40,27 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   color balance, levels, noise, sharpen, pixelate, glow, bloom, distort,
   lens flare (others are safe no-ops)
 - Pure-Rust PNG encoder (IHDR/IDAT/IEND + CRC32, flate2 zlib)
-- Tauri command `render_frame_command(time_seconds)` returns a `data:image/png`
-  URL; frontend shows it in an `<img>` with a 150-frame LRU cache
+- Tauri command `render_frame_command(time_seconds, max_width)` returns a
+  `data:image/png` URL; the viewer requests 960 px-wide previews with a
+  40 ms trailing throttle and stale-response dropping, cached per frame
 - Type-checked locally via a linker-free scratch harness (no MSVC on the dev
   machine); real build validated by CI
 
+### ✅ Media import (images)
+- Tauri dialog plugin opens a native picker from the project panel `+` button
+  or the Add Layer menu (`Import Media…`)
+- `openflow-media::probe` reports real dimensions for images; `decode_image`
+  decodes PNG/JPEG/WebP/BMP/GIF/TIFF to RGBA8 with a 2048 px downscale cap and
+  an mtime-aware 32-entry in-memory cache
+- Imported images become Image layers fitted to the composition; the software
+  compositor samples them bilinearly with rotation support
+- Video files import as Video layers with placeholder metadata until ffmpeg
+  decode lands
+
 ### ⏳ Not yet real
-- Actual video/image pixel decode (media placeholders only)
+- Actual video pixel decode (video layers still draw play-glyph placeholders)
 - `openflow-media` FFmpeg decode/encode is stubbed
 - `openflow-ml` ONNX inference is stubbed
-- Media import dialog is not implemented
 - GPU/wgpu renderer is still a scaffold (software path is used for preview)
 - Alpha-channel effects are approximations; real footage will need the wgpu path
 
@@ -66,8 +77,8 @@ Rust stable toolchain is required (`rustup default stable`).
 
 ## Next Steps (suggested order)
 
-1. **Media import** — add Tauri dialog plugin + `openflow-media` ffmpeg decode to
-   load real video/image footage into layers (replace placeholder blocks)
+1. **Video decode** — wire ffmpeg (sidecar or ffmpeg-next) into
+   `openflow-media` so Video layers play real frames; images already decode
 2. **Keyframe editing UX** — clickable playhead drag, editable values, easing selection
 3. **Effect parameter UI** — surface radius/intensity/amount controls for the
    software effect passes; persist params through `apply_effect`

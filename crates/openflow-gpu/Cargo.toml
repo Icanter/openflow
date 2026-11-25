@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 openflow-core = { path = "../openflow-core" }
+openflow-media = { path = "../openflow-media" }
 wgpu.workspace = true
 bytemuck.workspace = true
 anyhow.workspace = true
