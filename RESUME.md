@@ -15,6 +15,12 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
 - Tauri 2.0 app builds and produces installers (MSI ~3.6 MB, NSIS ~2.4 MB)
 - After Effects–style UI: project panel, viewer canvas, transport bar, timeline,
   effect controls, effects & presets panel
+- **Project creation modal**: on splash screen, click "New Project" to pick a preset
+  (1080p / 4K UHD / Vertical 9:16 / Square 1:1) or custom resolution, select fps
+  (24 / 30 / 60 / 120 / 240), set duration — live preview shows dimensions and
+  megapixel count; defaults remain 1920×1080 @ 30 fps / 10 s for quick entry via
+  keyboard shortcut (coming soon). Backend clamps width ≤ 7680 px, height ≤ 4320,
+  fps ≤ 240 (commit `04dbd5a`)
 - **Timeline wired to the Rust backend** via Tauri commands:
   - Project: `new_project` (seeds 3 starter layers), `get_project`, `save_project`, `load_project`
   - Layers: `add_layer`, `update_layer`, `delete_layer`
