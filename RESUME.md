@@ -25,8 +25,13 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   - Add Layer menu (Video / Image / Text / Shape / Null / Audio)
   - Layer select, hide/show, lock, delete
   - Keyframe diamonds in the properties panel (add at playhead)
+  - Editable keyframe rows per property: time, X/Y (or scalar value), easing
+    dropdown, and per-property remove
   - Keyframe markers in the timeline (double-click to remove)
-  - Playhead scrubbing on the ruler, frame stepping, Space to play/pause
+  - Drag the timeline ruler (or playhead) to scrub; frame stepping; Space to
+    play/pause
+  - All 19 easing curves implemented in `openflow-core` (quad, cubic, expo,
+    back, elastic, bounce)
   - Effect presets apply/toggle/remove real project effects; each applied
     effect now exposes radius/intensity/amount sliders that persist params
     into the project and drive the software compositor passes
@@ -79,14 +84,13 @@ Rust stable toolchain is required (`rustup default stable`).
 
 ## Next Steps (suggested order)
 
-1. **Keyframe editing UX** — clickable playhead drag, editable values, easing selection
-2. **Video decode** — wire ffmpeg (sidecar or ffmpeg-next) into
+1. **Video decode** — wire ffmpeg (sidecar or ffmpeg-next) into
    `openflow-media` so Video layers play real frames; images already decode
-3. **GPU preview rendering** — port the proven software passes to wgpu/WGSL for
+2. **GPU preview rendering** — port the proven software passes to wgpu/WGSL for
    real-time playback once footage decode exists
-4. **ML effects** — convert TFLite models from the APK to ONNX (`scripts/convert_models.py`),
+3. **ML effects** — convert TFLite models from the APK to ONNX (`scripts/convert_models.py`),
    run depth/roto inference and feed results into the effect pipeline
-5. **Export/render queue** — compose frames and encode via ffmpeg
+4. **Export/render queue** — compose frames and encode via ffmpeg
 
 ## Architecture Decisions
 

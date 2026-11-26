@@ -633,6 +633,35 @@ button.tree-item.selected { background: #16352b; color: #d8fff5; }
 .kf-btn:hover { color: #00d4aa; }
 .kf-btn.has-kf { color: #00d4aa; }
 
+/* Editable keyframe rows */
+.kf-editor {
+  margin: 2px 0 6px 12px;
+  padding-left: 8px;
+  border-left: 1px solid #2f3a3a;
+  display: flex; flex-direction: column; gap: 3px;
+}
+.kf-edit-row { display: flex; align-items: center; gap: 4px; }
+.kf-edit-dot { color: #00d4aa; font-size: 8px; flex-shrink: 0; }
+.kf-edit-input {
+  width: 48px; min-width: 0;
+  background: #1c1c1c; border: 1px solid #333; border-radius: 3px;
+  color: #ccc; font-size: 10px; padding: 2px 3px;
+  font-variant-numeric: tabular-nums;
+}
+.kf-edit-input:focus { border-color: #00d4aa55; outline: none; }
+.kf-time-input { width: 44px; color: #8ac; }
+.kf-easing {
+  flex: 1; min-width: 0;
+  background: #1c1c1c; border: 1px solid #333; border-radius: 3px;
+  color: #999; font-size: 9px; padding: 2px;
+}
+.kf-easing:focus { border-color: #00d4aa55; outline: none; }
+.kf-edit-remove {
+  background: transparent; border: none; color: #666;
+  cursor: pointer; font-size: 13px; line-height: 1; padding: 0 2px;
+}
+.kf-edit-remove:hover { color: #ff6666; }
+
 /* Selected layer chip */
 .selected-chip {
   font-size: 9px; color: #bbb;
@@ -643,7 +672,7 @@ button.tree-item.selected { background: #16352b; color: #d8fff5; }
 .small-empty { font-size: 10px; color: #555; padding: 4px 6px; }
 
 /* Timeline ruler: label alignment */
-.timeline-ruler { cursor: pointer; }
+.timeline-ruler { cursor: pointer; touch-action: none; user-select: none; }
 
 /* Scrollbar styling */
 ::-webkit-scrollbar { width: 6px; height: 6px; }

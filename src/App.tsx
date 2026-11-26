@@ -1,5 +1,10 @@
 import { useState, useCallback, useRef, useEffect } from "react";
-import type { ReactNode, MouseEvent as ReactMouseEvent } from "react";
+import type {
+  ReactNode,
+  PointerEvent as ReactPointerEvent,
+  FocusEvent as ReactFocusEvent,
+  KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 // ─── Backend Types (mirror openflow-core serde output) ───────────────────────
@@ -62,6 +67,23 @@ interface EvaluatedTransform {
 
 type Tool = "selection" | "hand" | "zoom";
 type AnimProperty = "position" | "scale" | "rotation" | "opacity";
+
+const EASING_OPTIONS = [
+  "Linear",
+  "EaseInQuad", "EaseOutQuad", "EaseInOutQuad",
+  "EaseInCubic", "EaseOutCubic", "EaseInOutCubic",
+  "EaseInExpo", "EaseOutExpo", "EaseInOutExpo",
+  "EaseInBack", "EaseOutBack", "EaseInOutBack",
+  "EaseInElastic", "EaseOutElastic", "EaseInOutElastic",
+  "EaseInBounce", "EaseOutBounce", "EaseInOutBounce",
+] as const;
+
+interface KeyframePatch {
+  x?: number;
+  y?: number;
+  easing?: string;
+  newTime?: number;
+}
 
 // ─── Icons ───────────────────────────────────────────────────────────────────
 const IconSelection = () => (
@@ -350,6 +372,7 @@ function App() {
   const seekToFrame = useCallback((frame: number) => {
     const clamped = Math.max(0, Math.min(durationFrames, Math.round(frame)));
     pauseBackend();
+    if (frameRef.current === clamped) return;
     setCurrentFrame(clamped);
     invoke("seek", { time: clamped / fps }).catch(console.error);
   }, [durationFrames, fps, pauseBackend]);
@@ -562,6 +585,35 @@ function App() {
     }
   }, [refresh]);
 
+  const updateKeyframe = useCallback(async (
+    layer: Layer,
+    property: AnimProperty,
+    time: number,
+    patch: KeyframePatch,
+  ) => {
+    try {
+      await invoke("update_keyframe", {
+        layerId: layer.id,
+        property,
+        time,
+        ...patch,
+      });
+      await refresh();
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not update keyframe");
+    }
+  }, [refresh, flashStatus]);
+
+  const removeKeyframe = useCallback(async (layer: Layer, property: AnimProperty, time: number) => {
+    try {
+      await invoke("remove_keyframe", { layerId: layer.id, property, time });
+      await refresh();
+    } catch (e) {
+      console.error(e);
+    }
+  }, [refresh]);
+
   // ── Effect operations ──────────────────────────────────────────────────────
   const applyEffect = useCallback(async (effectName: string) => {
     try {
@@ -613,11 +665,29 @@ function App() {
   }, []);
 
   // ── Timeline ruler ─────────────────────────────────────────────────────────
-  const onRulerClick = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+  const scrubRuler = useCallback((clientX: number, element: HTMLElement) => {
+    const rect = element.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
     seekToFrame(ratio * durationFrames);
   }, [durationFrames, seekToFrame]);
+
+  const onRulerPointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    pauseBackend();
+    scrubRuler(e.clientX, e.currentTarget);
+  }, [pauseBackend, scrubRuler]);
+
+  const onRulerPointerMove = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if ((e.buttons & 1) === 0) return;
+    scrubRuler(e.clientX, e.currentTarget);
+  }, [scrubRuler]);
+
+  const onRulerPointerUp = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  }, []);
 
   const rulerStep = duration <= 10 ? 1 : duration <= 30 ? 2 : 5;
   const rulerMarks: number[] = [];
@@ -845,7 +915,12 @@ function App() {
           </div>
 
           <div className="timeline-body">
-            <div className="timeline-ruler" onClick={onRulerClick}>
+            <div
+              className="timeline-ruler"
+              onPointerDown={onRulerPointerDown}
+              onPointerMove={onRulerPointerMove}
+              onPointerUp={onRulerPointerUp}
+            >
               {rulerMarks.map(s => (
                 <span key={s} className="ruler-mark" style={{ left: `${(s / duration) * 100}%` }}>
                   {s}s
@@ -942,11 +1017,25 @@ function App() {
                     onKeyframe={() => addKeyframe("position")}
                     hasKeyframes={selectedLayer.animation.position.length > 0}
                   />
+                  <KeyframeEditor
+                    key={`${selectedLayer.id}-position`}
+                    property="position"
+                    keyframes={selectedLayer.animation.position}
+                    onUpdate={(time, patch) => updateKeyframe(selectedLayer, "position", time, patch)}
+                    onRemove={time => removeKeyframe(selectedLayer, "position", time)}
+                  />
                   <PropertyRow
                     label="Scale"
                     value={transform ? `${round(transform.scaleX)}%, ${round(transform.scaleY)}%` : "—"}
                     onKeyframe={() => addKeyframe("scale")}
                     hasKeyframes={selectedLayer.animation.scale.length > 0}
+                  />
+                  <KeyframeEditor
+                    key={`${selectedLayer.id}-scale`}
+                    property="scale"
+                    keyframes={selectedLayer.animation.scale}
+                    onUpdate={(time, patch) => updateKeyframe(selectedLayer, "scale", time, patch)}
+                    onRemove={time => removeKeyframe(selectedLayer, "scale", time)}
                   />
                   <PropertyRow
                     label="Rotation"
@@ -954,11 +1043,25 @@ function App() {
                     onKeyframe={() => addKeyframe("rotation")}
                     hasKeyframes={selectedLayer.animation.rotation.length > 0}
                   />
+                  <KeyframeEditor
+                    key={`${selectedLayer.id}-rotation`}
+                    property="rotation"
+                    keyframes={selectedLayer.animation.rotation}
+                    onUpdate={(time, patch) => updateKeyframe(selectedLayer, "rotation", time, patch)}
+                    onRemove={time => removeKeyframe(selectedLayer, "rotation", time)}
+                  />
                   <PropertyRow
                     label="Opacity"
                     value={transform ? `${round(transform.opacity)}%` : "—"}
                     onKeyframe={() => addKeyframe("opacity")}
                     hasKeyframes={selectedLayer.animation.opacity.length > 0}
+                  />
+                  <KeyframeEditor
+                    key={`${selectedLayer.id}-opacity`}
+                    property="opacity"
+                    keyframes={selectedLayer.animation.opacity}
+                    onUpdate={(time, patch) => updateKeyframe(selectedLayer, "opacity", time, patch)}
+                    onRemove={time => removeKeyframe(selectedLayer, "opacity", time)}
                   />
                 </div>
 
@@ -1085,6 +1188,111 @@ function PropertyRow({
           ◆
         </button>
       )}
+    </div>
+  );
+}
+
+function KeyframeEditor({
+  property,
+  keyframes,
+  onUpdate,
+  onRemove,
+}: {
+  property: AnimProperty;
+  keyframes: Keyframe<Point>[] | Keyframe<number>[];
+  onUpdate: (time: number, patch: KeyframePatch) => void;
+  onRemove: (time: number) => void;
+}) {
+  if (keyframes.length === 0) return null;
+  const isPoint = property === "position" || property === "scale";
+
+  const commit = (
+    e: ReactFocusEvent<HTMLInputElement>,
+    apply: (value: number) => void,
+  ) => {
+    const value = Number(e.currentTarget.value);
+    if (Number.isFinite(value)) apply(value);
+  };
+  const onEnter = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") e.currentTarget.blur();
+  };
+
+  return (
+    <div className="kf-editor">
+      {keyframes.map((kf, index) => {
+        const point = kf.value as Point;
+        const scalar = kf.value as number;
+        return (
+          <div className="kf-edit-row" key={`${property}-${index}-${kf.time}`}>
+            <span className="kf-edit-dot">◆</span>
+            <input
+              className="kf-edit-input kf-time-input"
+              type="number"
+              min={0}
+              step={0.01}
+              defaultValue={round(kf.time, 2)}
+              title="Time (seconds)"
+              onBlur={e => commit(e, v => {
+                if (Math.abs(v - kf.time) > 1e-4) {
+                  onUpdate(kf.time, { newTime: Math.max(0, v) });
+                }
+              })}
+              onKeyDown={onEnter}
+            />
+            {isPoint ? (
+              <>
+                <input
+                  className="kf-edit-input"
+                  type="number"
+                  step={1}
+                  defaultValue={round(point.x, 1)}
+                  title="X"
+                  onBlur={e => commit(e, v => onUpdate(kf.time, { x: v }))}
+                  onKeyDown={onEnter}
+                />
+                <input
+                  className="kf-edit-input"
+                  type="number"
+                  step={1}
+                  defaultValue={round(point.y, 1)}
+                  title="Y"
+                  onBlur={e => commit(e, v => onUpdate(kf.time, { y: v }))}
+                  onKeyDown={onEnter}
+                />
+              </>
+            ) : (
+              <input
+                className="kf-edit-input"
+                type="number"
+                step={0.1}
+                min={property === "opacity" ? 0 : undefined}
+                max={property === "opacity" ? 100 : undefined}
+                defaultValue={round(scalar, 2)}
+                title={property === "opacity" ? "Opacity %" : "Rotation degrees"}
+                onBlur={e => commit(e, v => onUpdate(kf.time, { x: v }))}
+                onKeyDown={onEnter}
+              />
+            )}
+            <select
+              className="kf-easing"
+              value={kf.easing}
+              title="Outgoing easing"
+              onChange={e => onUpdate(kf.time, { easing: e.target.value })}
+            >
+              {EASING_OPTIONS.map(option => (
+                <option key={option} value={option}>{option}</option>
+              ))}
+            </select>
+            <button
+              className="kf-edit-remove"
+              title="Remove keyframe"
+              onClick={() => onRemove(kf.time)}
+            >
+              ×
+            </button>
+          </div>
+        );
+      })}
     </div>
   );
 }

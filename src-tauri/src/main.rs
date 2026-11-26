@@ -317,6 +317,129 @@ fn remove_keyframe(
     Ok(layer)
 }
 
+/// Edit an existing keyframe in place. `time` identifies the keyframe; `x`/`y`
+/// replace its value, `easing` changes the outgoing interpolation, and
+/// `new_time` moves it (columns are re-sorted afterwards).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn update_keyframe(
+    layer_id: String,
+    property: String,
+    time: f64,
+    x: Option<f64>,
+    y: Option<f64>,
+    easing: Option<String>,
+    new_time: Option<f64>,
+    state: State<AppState>,
+) -> Result<Layer, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let easing = easing.map(|raw| parse_easing(&raw));
+    let target_time = new_time.map(|t| t.max(0.0));
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let layer = project
+        .layer_mut(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+
+    let found = match property.to_lowercase().as_str() {
+        "position" => update_keyframe_at(
+            &mut layer.animation.position,
+            time,
+            |kf| {
+                if let Some(v) = x {
+                    kf.value.x = v;
+                }
+                if let Some(v) = y {
+                    kf.value.y = v;
+                }
+            },
+            easing,
+            target_time,
+        ),
+        "scale" => update_keyframe_at(
+            &mut layer.animation.scale,
+            time,
+            |kf| {
+                if let Some(v) = x {
+                    kf.value.x = v;
+                }
+                if let Some(v) = y {
+                    kf.value.y = v;
+                }
+            },
+            easing,
+            target_time,
+        ),
+        "rotation" => update_keyframe_at(
+            &mut layer.animation.rotation,
+            time,
+            |kf| {
+                if let Some(v) = x {
+                    kf.value = v;
+                }
+            },
+            easing,
+            target_time,
+        ),
+        "opacity" => update_keyframe_at(
+            &mut layer.animation.opacity,
+            time,
+            |kf| {
+                if let Some(v) = x {
+                    kf.value = v.clamp(0.0, 100.0);
+                }
+            },
+            easing,
+            target_time,
+        ),
+        other => return Err(format!("Unknown animated property: {other}")),
+    };
+
+    if !found {
+        return Err(format!("No {property} keyframe at {time:.3}s"));
+    }
+
+    sort_keyframes(&mut layer.animation.position);
+    sort_keyframes(&mut layer.animation.scale);
+    sort_keyframes(&mut layer.animation.rotation);
+    sort_keyframes(&mut layer.animation.opacity);
+
+    let layer = layer.clone();
+    project.touch();
+    Ok(layer)
+}
+
+fn update_keyframe_at<T>(
+    frames: &mut [Keyframe<T>],
+    time: f64,
+    update: impl FnOnce(&mut Keyframe<T>),
+    easing: Option<EasingType>,
+    new_time: Option<f64>,
+) -> bool {
+    let Some(keyframe) = frames
+        .iter_mut()
+        .find(|k| (k.time - time).abs() < 1e-4)
+    else {
+        return false;
+    };
+    update(keyframe);
+    if let Some(easing) = easing {
+        keyframe.easing = easing;
+    }
+    if let Some(new_time) = new_time {
+        keyframe.time = new_time;
+    }
+    true
+}
+
+fn sort_keyframes<T>(frames: &mut [Keyframe<T>]) {
+    frames.sort_by(|a, b| {
+        a.time
+            .partial_cmp(&b.time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
 #[tauri::command]
 fn evaluate_layer(
     layer_id: String,
@@ -554,6 +677,7 @@ fn main() {
             delete_layer,
             add_keyframe,
             remove_keyframe,
+            update_keyframe,
             evaluate_layer,
             apply_effect,
             set_effect_param,
