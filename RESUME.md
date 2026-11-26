@@ -94,7 +94,9 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
 
 ### ⏳ Not yet real
 - Full-motion playback still uses per-frame ffmpeg extraction — fine for
-  scrubbing but slow for sustained playback until streaming decoder lands
+  scrubbing but slow for sustained playback until streaming decoder lands;
+  RAF back-pressure (commit `945e42b`) prevents frame-queue buildup during
+  video playback: the compositor advances only when idle
 - `openflow-ml` ONNX inference is stubbed
 - GPU/wgpu renderer is still a scaffold (software path is used for preview
   and export)
