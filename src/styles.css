@@ -779,3 +779,54 @@ button.tree-item.selected { background: #16352b; color: #d8fff5; }
 .export-job-row.failed .job-status-icon { color: #e84040; }
 .job-path { flex: 1; color: #bbb; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .job-meta { color: #555; font-size: 10px; white-space: nowrap; }
+
+/* ── New Project Modal ───────────────────────────────────────────────────── */
+.new-proj-modal { width: 460px; }
+.modal-backdrop {
+  position: fixed; inset: 0; z-index: 1100;
+  background: rgba(0, 0, 0, 0.7);
+  display: flex; align-items: center; justify-content: center;
+}
+.np-section { display: flex; flex-direction: column; gap: 8px; }
+.np-label {
+  font-size: 11px; color: #888; text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.np-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+.np-preset-btn {
+  padding: 6px 12px; border-radius: 5px; font-size: 12px;
+  background: #1e1e1e; border: 1px solid #3e3e42; color: #bbb;
+  cursor: pointer; transition: all .15s;
+}
+.np-preset-btn:hover { border-color: #555; background: #2a2a2a; }
+.np-preset-btn.active {
+  border-color: #00d4aa; background: rgba(0,212,170,0.12);
+  color: #00d4aa;
+}
+.np-grid {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+}
+.np-field { display: flex; flex-direction: column; gap: 5px; }
+.np-field > label { font-size: 11px; color: #888; }
+.np-row { display: flex; align-items: center; gap: 6px; }
+.np-sep { color: #555; font-size: 14px; }
+.np-input {
+  width: 100%; background: #1e1e1e; border: 1px solid #3e3e42;
+  border-radius: 4px; color: #ccc; padding: 5px 7px; font-size: 12px;
+  outline: none;
+}
+.np-input:focus { border-color: #00d4aa; }
+.np-input:disabled { opacity: 0.45; cursor: not-allowed; }
+.np-duration { width: 100%; }
+.np-select {
+  width: 100%; background: #1e1e1e; border: 1px solid #3e3e42;
+  border-radius: 4px; color: #ccc; padding: 5px 7px; font-size: 12px;
+  outline: none; cursor: pointer;
+}
+.np-select:focus { border-color: #00d4aa; }
+.np-preview {
+  display: flex; gap: 6px; align-items: center;
+  font-size: 11px; color: #00d4aa; padding: 6px 10px;
+  background: rgba(0,212,170,0.06); border-radius: 4px;
+  border: 1px solid rgba(0,212,170,0.15);
+}

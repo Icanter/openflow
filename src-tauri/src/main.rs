@@ -114,25 +114,38 @@ struct TimelineState {
 // ─── Project Commands ────────────────────────────────────────────────────────
 
 #[tauri::command]
-fn new_project(name: String, state: State<AppState>) -> Result<Project, String> {
+fn new_project(
+    name: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<f64>,
+    duration: Option<f64>,
+    state: State<AppState>,
+) -> Result<Project, String> {
+    // Resolve composition parameters with defaults; clamp fps to [1, 240].
+    let w = width.unwrap_or(1920).clamp(1, 7680);
+    let h = height.unwrap_or(1080).clamp(1, 4320);
+    let fps_val = fps.map(|f| f.clamp(1.0, 240.0)).unwrap_or(30.0);
+    let dur = duration.unwrap_or(10.0).clamp(0.5, 9999.0);
     let mut project = Project::new(&name);
-    let (w, h) = (
-        project.composition.width as f64,
-        project.composition.height as f64,
-    );
+    project.composition.width = w;
+    project.composition.height = h;
+    project.composition.fps = fps_val;
+    project.composition.duration = dur;
+    let (fw, fh) = (w as f64, h as f64);
 
     // Seed a small starter stack so the timeline is immediately useful.
     let mut background = Layer::new("Background", LayerType::Video);
-    background.width = w;
-    background.height = h;
-    background.x = w / 2.0;
-    background.y = h / 2.0;
+    background.width = fw;
+    background.height = fh;
+    background.x = fw / 2.0;
+    background.y = fh / 2.0;
     background.duration = project.composition.duration;
     background.color = Some("#101820".to_string());
 
     let mut title = Layer::new("Title Text", LayerType::Text);
-    title.x = w / 2.0;
-    title.y = h / 2.0;
+    title.x = fw / 2.0;
+    title.y = fh / 2.0;
     title.text_content = Some("OPENFLOW".to_string());
     title.font_size = Some(120.0);
     title.color = Some("#00d4aa".to_string());
@@ -140,8 +153,8 @@ fn new_project(name: String, state: State<AppState>) -> Result<Project, String> 
     title.duration = 4.0;
 
     let mut accent = Layer::new("Accent Shape", LayerType::Shape);
-    accent.x = w / 2.0;
-    accent.y = h / 2.0 + 140.0;
+    accent.x = fw / 2.0;
+    accent.y = fh / 2.0 + 140.0;
     accent.width = 480.0;
     accent.height = 6.0;
     accent.fill = Some("#00d4aa".to_string());

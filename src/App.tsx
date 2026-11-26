@@ -306,6 +306,14 @@ function App() {
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
+  // New-project creation modal state
+  const [showNewProjectModal, setShowNewProjectModal] = useState(false);
+  type ProjPreset = "1080p" | "4K" | "vertical" | "square" | "custom";
+  const [newProjPreset, setNewProjPreset] = useState<ProjPreset>("1080p");
+  const [newProjWidth, setNewProjWidth] = useState("1920");
+  const [newProjHeight, setNewProjHeight] = useState("1080");
+  const [newProjFps, setNewProjFps] = useState("30");
+  const [newProjDuration, setNewProjDuration] = useState("10");
 
   // ── Export / render queue ──────────────────────────────────────────────────
   const [exportOpen, setExportOpen] = useState(false);
@@ -363,21 +371,47 @@ function App() {
     return p;
   }, [applyProject]);
 
+  // Preset definitions: label, resolution, default fps options
+  const PRESETS: { key: ProjPreset; label: string; w: number; h: number }[] = [
+    { key: "1080p", label: "1080p HD", w: 1920, h: 1080 },
+    { key: "4K", label: "4K UHD", w: 3840, h: 2160 },
+    { key: "vertical", label: "Vertical (9:16)", w: 1080, h: 1920 },
+    { key: "square", label: "Square (1:1)", w: 1920, h: 1920 },
+    { key: "custom", label: "Custom", w: 1920, h: 1080 },
+  ];
+  const FPS_OPTIONS = [24, 30, 60, 120, 240];
+
   const createProject = useCallback(async () => {
     setBusy(true);
     try {
-      const p = await invoke<Project>("new_project", { name: "Untitled" });
+      const preset = PRESETS.find(p => p.key === newProjPreset)!;
+      const w = newProjPreset === "custom"
+        ? parseInt(newProjWidth, 10) || preset.w
+        : preset.w;
+      const h = newProjPreset === "custom"
+        ? parseInt(newProjHeight, 10) || preset.h
+        : preset.h;
+      const fps = parseFloat(newProjFps) || 30;
+      const dur = parseFloat(newProjDuration) || 10;
+      const p = await invoke<Project>("new_project", {
+        name: "Untitled",
+        width: w,
+        height: h,
+        fps,
+        duration: dur,
+      });
       applyProject(p);
       setCurrentFrame(0);
       setPlaying(false);
       setSelectedLayerId(p.layers.length > 1 ? p.layers[1].id : p.layers[0]?.id ?? null);
+      setShowNewProjectModal(false);
     } catch (e) {
       console.error(e);
       flashStatus("Could not create project");
     } finally {
       setBusy(false);
     }
-  }, [applyProject, flashStatus]);
+  }, [applyProject, flashStatus, newProjPreset, newProjWidth, newProjHeight, newProjFps, newProjDuration]);
 
   const saveProject = useCallback(async () => {
     if (!project) return;
@@ -908,8 +942,8 @@ function App() {
           </div>
           <p className="splash-sub">Professional Motion Compositing &amp; VFX Editor</p>
           <div className="splash-actions">
-            <button className="btn-primary" onClick={createProject} disabled={busy}>
-              {busy ? "Creating…" : "✦ New Project"}
+            <button className="btn-primary" onClick={() => setShowNewProjectModal(true)} disabled={busy}>
+              ✦ New Project
             </button>
             <button className="btn-secondary" disabled title="Import dialog coming next">Open Existing…</button>
             <button className="btn-ghost" disabled>Templates</button>
@@ -919,6 +953,85 @@ function App() {
             <span>•</span>
             <span>Tauri 2.0 · React · wgpu</span>
           </div>
+
+          {/* ── New Project Modal ── */}
+          {showNewProjectModal && (
+            <div className="modal-backdrop" onClick={() => setShowNewProjectModal(false)}>
+              <div className="modal new-proj-modal" onClick={e => e.stopPropagation()}>
+                <div className="modal-header">
+                  <span>New Project</span>
+                  <button className="modal-close" onClick={() => setShowNewProjectModal(false)}>✕</button>
+                </div>
+                <div className="modal-body">
+                  <div className="np-section">
+                    <label className="np-label">Preset</label>
+                    <div className="np-presets">
+                      {PRESETS.map(p => (
+                        <button
+                          key={p.key}
+                          className={`np-preset-btn ${newProjPreset === p.key ? "active" : ""}`}
+                          onClick={() => {
+                            setNewProjPreset(p.key);
+                            if (p.key !== "custom") {
+                              setNewProjWidth(String(p.w));
+                              setNewProjHeight(String(p.h));
+                            }
+                          }}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="np-grid">
+                    <div className="np-field">
+                      <label>Resolution (px)</label>
+                      <div className="np-row">
+                        <input type="number" min={1} max={7680} value={newProjWidth}
+                          onChange={e => setNewProjWidth(e.target.value)}
+                          disabled={newProjPreset !== "custom"}
+                          className="np-input" />
+                        <span className="np-sep">×</span>
+                        <input type="number" min={1} max={4320} value={newProjHeight}
+                          onChange={e => setNewProjHeight(e.target.value)}
+                          disabled={newProjPreset !== "custom"}
+                          className="np-input" />
+                      </div>
+                    </div>
+                    <div className="np-field">
+                      <label>Frame Rate</label>
+                      <select value={newProjFps} onChange={e => setNewProjFps(e.target.value)} className="np-select">
+                        {FPS_OPTIONS.map(f => (
+                          <option key={f} value={f}>{f} fps</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="np-field">
+                      <label>Duration (s)</label>
+                      <input type="number" min={0.5} max={9999} step={0.5} value={newProjDuration}
+                        onChange={e => setNewProjDuration(e.target.value)}
+                        className="np-input np-duration" />
+                    </div>
+                  </div>
+                  <div className="np-preview">
+                    <span>{newProjWidth} × {newProjHeight}</span>
+                    <span>·</span>
+                    <span>{newProjFps} fps</span>
+                    <span>·</span>
+                    <span>{newProjDuration}s</span>
+                    <span>·</span>
+                    <span>{Math.round(parseInt(newProjWidth) * parseInt(newProjHeight) / 1e6 * 10) / 10} MP</span>
+                  </div>
+                </div>
+                <div className="modal-footer">
+                  <button className="btn-ghost" onClick={() => setShowNewProjectModal(false)}>Cancel</button>
+                  <button className="btn-primary" onClick={createProject} disabled={busy}>
+                    {busy ? "Creating…" : "Create Project"}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     );
