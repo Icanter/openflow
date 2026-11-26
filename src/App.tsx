@@ -1229,11 +1229,11 @@ function KeyframeEditor({
               className="kf-edit-input kf-time-input"
               type="number"
               min={0}
-              step={0.01}
-              defaultValue={round(kf.time, 2)}
+              step={0.001}
+              defaultValue={round(kf.time, 3)}
               title="Time (seconds)"
               onBlur={e => commit(e, v => {
-                if (Math.abs(v - kf.time) > 1e-4) {
+                if (Math.abs(v - kf.time) > 5e-4) {
                   onUpdate(kf.time, { newTime: Math.max(0, v) });
                 }
               })}
