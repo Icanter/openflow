@@ -329,6 +329,10 @@ function App() {
   const previewSeqRef = useRef(0);
   const lastRequestMsRef = useRef(0);
   const pendingRenderRef = useRef<number | null>(null);
+  // Track whether a compositor render is currently in flight. The RAF loop
+  // reads this to back-pressure: no new frame advance while the previous
+  // render is still being produced (avoids queue backlog during video playback).
+  const renderingRef = useRef(false);
 
   const fps = project?.composition.fps ?? 30;
   const duration = project?.composition.duration ?? 10;
@@ -405,6 +409,12 @@ function App() {
     if (playingRef.current) {
       setPlaying(false);
       invoke("set_playing", { playing: false }).catch(console.error);
+    }
+    // Cancel any in-flight render so scrubbing is instant.
+    renderingRef.current = false;
+    if (pendingRenderRef.current !== null) {
+      window.clearTimeout(pendingRenderRef.current);
+      pendingRenderRef.current = null;
     }
   }, []);
 
@@ -547,7 +557,7 @@ function App() {
     }
   }, [project, currentFrame, fps, flashStatus]);
 
-  // Playback clock
+  // Playback clock — back-pressured: only advances when compositor is idle.
   useEffect(() => {
     if (!playing) return;
     let raf = 0;
@@ -557,7 +567,10 @@ function App() {
       const dt = (now - last) / 1000;
       last = now;
       acc += dt * fps;
-      if (acc >= 1) {
+      // Only advance the playhead when the compositor isn't busy. This
+      // prevents building up dozens of stale render requests when video
+      // decode makes each frame take 50–200 ms.
+      if (acc >= 1 && !renderingRef.current) {
         const advance = Math.floor(acc);
         acc -= advance;
         setCurrentFrame(f => {
@@ -624,6 +637,9 @@ function App() {
     }
     const seq = ++previewSeqRef.current;
     const delay = Math.max(0, 40 - (performance.now() - lastRequestMsRef.current));
+    // Mark that a render is now in flight so the RAF loop back-pressure stops
+    // advancing the playhead until this one lands.
+    renderingRef.current = true;
     pendingRenderRef.current = window.setTimeout(() => {
       lastRequestMsRef.current = performance.now();
       invoke<string>("render_frame_command", {
@@ -635,6 +651,10 @@ function App() {
           if (seq === previewSeqRef.current) {
             setImageSrc(dataUrl as string);
           }
+          // Free the slot so the RAF can advance again. The back-pressured
+          // RAF will likely fire on its next tick (~16 ms) with accumulated
+          // time and jump forward several frames if needed.
+          renderingRef.current = false;
           pendingRenderRef.current = null;
           // Prune old entries to limit memory usage
           if (frameCacheRef.current.size > 180) {
@@ -644,7 +664,11 @@ function App() {
             }
           }
         })
-        .catch(console.error);
+        .catch(e => {
+          renderingRef.current = false;
+          pendingRenderRef.current = null;
+          console.error("preview render failed", e);
+        });
     }, delay);
 
     return () => {
