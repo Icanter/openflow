@@ -7,7 +7,7 @@ use openflow_core::{
 };
 use openflow_gpu::compositor::render_frame_scaled;
 use std::sync::Mutex;
-use tauri::State;
+use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
@@ -576,14 +576,23 @@ fn get_timeline(state: State<AppState>) -> Result<TimelineState, String> {
 
 /// Render the current frame as a base64 PNG data URL for canvas display.
 #[tauri::command]
-fn render_frame_command(
+async fn render_frame_command(
     time_seconds: f64,
     max_width: Option<u32>,
-    state: State<AppState>,
+    state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let guard = state.project.lock().map_err(|e| e.to_string())?;
-    let project = guard.as_ref().ok_or("No project loaded")?;
-    render_frame_scaled(project, time_seconds, max_width).map_err(|e| e.to_string())
+    let project = {
+        let guard = state.project.lock().map_err(|e| e.to_string())?;
+        guard.as_ref().ok_or("No project loaded")?.clone()
+    };
+
+    // Rasterizing (and possibly spawning ffmpeg for video layers) is blocking,
+    // so run it off the UI thread.
+    tokio::task::spawn_blocking(move || {
+        render_frame_scaled(&project, time_seconds, max_width).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Open a native file picker and create an Image/Video layer for the chosen
@@ -663,6 +672,34 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(path) = std::env::var("OPENFLOW_FFMPEG") {
+                candidates.push(std::path::PathBuf::from(path));
+            }
+            if let Ok(dir) = app.path().resource_dir() {
+                candidates.push(dir.join("resources").join("ffmpeg.exe"));
+                candidates.push(dir.join("ffmpeg.exe"));
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    candidates.push(dir.join("resources").join("ffmpeg.exe"));
+                    candidates.push(dir.join("ffmpeg.exe"));
+                }
+            }
+            candidates.push(
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("resources")
+                    .join("ffmpeg.exe"),
+            );
+            if let Ok(cwd) = std::env::current_dir() {
+                candidates.push(cwd.join("src-tauri").join("resources").join("ffmpeg.exe"));
+            }
+            if let Some(path) = candidates.into_iter().find(|path| path.exists()) {
+                openflow_media::set_ffmpeg_path(path);
+            }
+            Ok(())
+        })
         .manage(AppState {
             project: Mutex::new(None),
             timeline: Mutex::new(Timeline::new()),

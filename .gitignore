@@ -11,6 +11,9 @@ dist/
 src-tauri/target/
 src-tauri/gen/
 
+# Bundled ffmpeg binary (downloaded in CI, not committed)
+src-tauri/resources/ffmpeg.exe
+
 # Python
 __pycache__/
 *.pyc

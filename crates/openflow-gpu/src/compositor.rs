@@ -184,16 +184,15 @@ fn draw_layer(
         }
         LayerType::Video | LayerType::Image => {
             let is_video = matches!(layer.layer_type, LayerType::Video);
-            let decoded = if !is_video {
-                layer
-                    .media_path
-                    .as_deref()
-                    .map(Path::new)
-                    .filter(|p| openflow_media::is_image_path(p))
-                    .and_then(|p| openflow_media::decode_image(p).ok())
-            } else {
-                None
-            };
+            let decoded = layer.media_path.as_deref().map(Path::new).and_then(|p| {
+                if is_video {
+                    openflow_media::decode_video_frame(p, elapsed, 640).ok()
+                } else if openflow_media::is_image_path(p) {
+                    openflow_media::decode_image(p).ok()
+                } else {
+                    None
+                }
+            });
 
             match decoded {
                 Some(image) => draw_image_block(

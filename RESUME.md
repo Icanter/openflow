@@ -53,20 +53,26 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
 - Type-checked locally via a linker-free scratch harness (no MSVC on the dev
   machine); real build validated by CI
 
-### ✅ Media import (images)
+### ✅ Media import & video decode
 - Tauri dialog plugin opens a native picker from the project panel `+` button
   or the Add Layer menu (`Import Media…`)
-- `openflow-media::probe` reports real dimensions for images; `decode_image`
-  decodes PNG/JPEG/WebP/BMP/GIF/TIFF to RGBA8 with a 2048 px downscale cap and
-  an mtime-aware 32-entry in-memory cache
-- Imported images become Image layers fitted to the composition; the software
-  compositor samples them bilinearly with rotation support
-- Video files import as Video layers with placeholder metadata until ffmpeg
-  decode lands
+- `openflow-media::probe` reports real dimensions for images and real
+  duration/resolution/fps for videos by parsing `ffmpeg -i` output
+- `decode_image` decodes PNG/JPEG/WebP/BMP/GIF/TIFF to RGBA8 with a 2048 px
+  downscale cap and an mtime-aware 32-entry in-memory cache
+- `decode_video_frame` extracts a single frame at any timecode through the
+  bundled ffmpeg (accurate seek, RGBA pipe), downscales to 640 px, and caches
+  40 frames so scrubbing does not re-spawn ffmpeg for the same frame
+- Imported media becomes Image/Video layers fitted to the composition; the
+  software compositor samples frames bilinearly with rotation support
+- ffmpeg is bundled as a Tauri resource (`src-tauri/resources/ffmpeg.exe`);
+  CI downloads the LGPL static build. Local dev can set `OPENFLOW_FFMPEG` or
+  place the exe at `src-tauri/resources/ffmpeg.exe` (also falls back to `PATH`)
 
 ### ⏳ Not yet real
-- Actual video pixel decode (video layers still draw play-glyph placeholders)
-- `openflow-media` FFmpeg decode/encode is stubbed
+- Video playback is per-frame ffmpeg extraction — fine for scrubbing, slow for
+  full-motion playback until the streaming/GPU decoder lands
+- MP4 export/encoding is not wired yet (ffmpeg sidecar is ready for it)
 - `openflow-ml` ONNX inference is stubbed
 - GPU/wgpu renderer is still a scaffold (software path is used for preview)
 - Alpha-channel effects are approximations; real footage will need the wgpu path
@@ -82,15 +88,20 @@ npm run tauri build    # release installers (target/release/bundle/...)
 
 Rust stable toolchain is required (`rustup default stable`).
 
+**ffmpeg:** release builds bundle `src-tauri/resources/ffmpeg.exe`. CI downloads
+it automatically; for local builds put a static `ffmpeg.exe` there (or set
+`OPENFLOW_FFMPEG`). Without it, videos still import but render placeholders.
+
 ## Next Steps (suggested order)
 
-1. **Video decode** — wire ffmpeg (sidecar or ffmpeg-next) into
-   `openflow-media` so Video layers play real frames; images already decode
+1. **Export/render queue** — compose frames and encode to MP4 via the bundled
+   ffmpeg; the sidecar plumbing already exists
 2. **GPU preview rendering** — port the proven software passes to wgpu/WGSL for
    real-time playback once footage decode exists
 3. **ML effects** — convert TFLite models from the APK to ONNX (`scripts/convert_models.py`),
    run depth/roto inference and feed results into the effect pipeline
-4. **Export/render queue** — compose frames and encode via ffmpeg
+4. **Streaming video decoder** — persistent ffmpeg process / ring buffer instead
+   of per-frame extraction for smooth playback
 
 ## Architecture Decisions
 
