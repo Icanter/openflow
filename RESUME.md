@@ -69,12 +69,35 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   CI downloads the LGPL static build. Local dev can set `OPENFLOW_FFMPEG` or
   place the exe at `src-tauri/resources/ffmpeg.exe` (also falls back to `PATH`)
 
+### ✅ Video export / render queue
+- `crates/openflow-media/src/encoder.rs`: `VideoEncoder` streams raw RGBA8 into
+  a spawned ffmpeg process (libx264 + fast-start MP4 mux). Constructor takes
+  `(path, width, height, fps, crf, preset)`; `write_frame()` writes one plane;
+  `finish()` waits and returns frame count; `abort()` kills the child.
+  Drop impl is cancel-safe.
+- `decode_video_frame_hq()` in decoder: uncached HQ path up to 2048 px wide,
+  reused by the exporter so output resolution is independent of the preview
+  cache width
+- `render_frame_rgba()` in compositor: new entry returning `RenderedFrame`
+  (width, height, rgba Vec<u8>); accepts a `media_width` param so video
+  layers decode at full export resolution instead of 640 px preview size
+- `render_frame_png()` for single-frame PNG export (existing pipeline,
+  wraps `encode_png` on the raw buffer)
+- `src-tauri/src/export.rs`: four Tauri commands — `choose_export_path` (save
+  dialog for MP4 or PNG), `export_video` (progress events + cancellation),
+  `export_frame`, `cancel_export`; progress emitted as `export-progress`
+  events with `{frame, total, phase, width, height, output}` payload
+- Frontend: Export button (⬇) in Project panel header; modal with output path
+  input, quality presets (High CRF 16/slow · Balanced CRF 20/medium · Web
+  CRF 26/veryfast), resolution scale slider (0.1–2.0×), animated progress
+  bar, recent-jobs history list, Cancel button during render
+
 ### ⏳ Not yet real
-- Video playback is per-frame ffmpeg extraction — fine for scrubbing, slow for
-  full-motion playback until the streaming/GPU decoder lands
-- MP4 export/encoding is not wired yet (ffmpeg sidecar is ready for it)
+- Full-motion playback still uses per-frame ffmpeg extraction — fine for
+  scrubbing but slow for sustained playback until streaming decoder lands
 - `openflow-ml` ONNX inference is stubbed
-- GPU/wgpu renderer is still a scaffold (software path is used for preview)
+- GPU/wgpu renderer is still a scaffold (software path is used for preview
+  and export)
 - Alpha-channel effects are approximations; real footage will need the wgpu path
 
 ## Build & Run
