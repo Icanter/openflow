@@ -11,6 +11,8 @@ use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
+mod export;
+
 // ─── App State ───────────────────────────────────────────────────────────────
 
 struct AppState {
@@ -704,6 +706,7 @@ fn main() {
             project: Mutex::new(None),
             timeline: Mutex::new(Timeline::new()),
         })
+        .manage(export::ExportState::default())
         .invoke_handler(tauri::generate_handler![
             new_project,
             get_project,
@@ -726,6 +729,10 @@ fn main() {
             get_timeline,
             render_frame_command,
             import_media,
+            export::choose_export_path,
+            export::export_video,
+            export::export_frame,
+            export::cancel_export,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

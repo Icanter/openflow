@@ -9,6 +9,13 @@ use std::path::Path;
 // Frame entry point
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// A composited RGBA8 frame at preview or export resolution.
+pub struct RenderedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 /// Render a single frame at `time_seconds` and return a base64 PNG data URL.
 ///
 /// The frame buffer is RGBA8. Layers are drawn back-to-front, then project
@@ -25,6 +32,35 @@ pub fn render_frame_scaled(
     time_seconds: f64,
     max_width: Option<u32>,
 ) -> Result<String> {
+    // Preview footage is decoded at 640 px wide and reused from the frame
+    // cache. Export callers ask for a larger media width instead.
+    let frame = render_frame_rgba(project, time_seconds, max_width, 640)?;
+    let png = encode_png(&frame.rgba, frame.width, frame.height)?;
+    Ok(format!("data:image/png;base64,{}", base64_encode(&png)))
+}
+
+/// Render a frame and return the PNG file bytes (used by frame export).
+pub fn render_frame_png(
+    project: &Project,
+    time_seconds: f64,
+    max_width: Option<u32>,
+) -> Result<Vec<u8>> {
+    let media_width = max_width.unwrap_or(project.composition.width.max(1));
+    let frame = render_frame_rgba(project, time_seconds, max_width, media_width)?;
+    encode_png(&frame.rgba, frame.width, frame.height)
+}
+
+/// Composite one frame into a raw RGBA buffer.
+///
+/// `max_width` limits the output size; `media_width` is the resolution that
+/// video layers are decoded at. Previews pass 640 so frames stay cacheable,
+/// while exports pass the output width for full-detail footage.
+pub fn render_frame_rgba(
+    project: &Project,
+    time_seconds: f64,
+    max_width: Option<u32>,
+    media_width: u32,
+) -> Result<RenderedFrame> {
     let base_w = project.composition.width.max(1) as f64;
     let base_h = project.composition.height.max(1) as f64;
     let scale = match max_width {
@@ -47,7 +83,15 @@ pub fn render_frame_scaled(
         {
             continue;
         }
-        draw_layer(&mut buf, w, h, layer, time_seconds - layer.start_time, project);
+        draw_layer(
+            &mut buf,
+            w,
+            h,
+            layer,
+            time_seconds - layer.start_time,
+            project,
+            media_width,
+        );
     }
 
     for effect in &project.effects {
@@ -56,8 +100,11 @@ pub fn render_frame_scaled(
         }
     }
 
-    let png = encode_png(&buf, w as u32, h as u32)?;
-    Ok(format!("data:image/png;base64,{}", base64_encode(&png)))
+    Ok(RenderedFrame {
+        width: w as u32,
+        height: h as u32,
+        rgba: buf,
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -98,6 +145,7 @@ fn draw_layer(
     layer: &Layer,
     elapsed: f64,
     project: &Project,
+    media_width: u32,
 ) {
     let comp_w = project.composition.width.max(1) as f64;
     let comp_h = project.composition.height.max(1) as f64;
@@ -186,7 +234,11 @@ fn draw_layer(
             let is_video = matches!(layer.layer_type, LayerType::Video);
             let decoded = layer.media_path.as_deref().map(Path::new).and_then(|p| {
                 if is_video {
-                    openflow_media::decode_video_frame(p, elapsed, 640).ok()
+                    if media_width > 704 {
+                        openflow_media::decode_video_frame_hq(p, elapsed, media_width).ok()
+                    } else {
+                        openflow_media::decode_video_frame(p, elapsed, 640).ok()
+                    }
                 } else if openflow_media::is_image_path(p) {
                     openflow_media::decode_image(p).ok()
                 } else {

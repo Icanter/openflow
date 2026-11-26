@@ -1,0 +1,283 @@
+use crate::AppState;
+use openflow_gpu::compositor::{render_frame_png, render_frame_rgba};
+use openflow_media::encoder::VideoEncoder;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tauri::{Emitter, State};
+use tauri_plugin_dialog::DialogExt;
+
+/// Error returned when the user cancels a render. The frontend matches on the
+/// word "cancel" to tell cancellation apart from a real failure.
+const CANCELLED: &str = "Export cancelled";
+
+const X264_PRESETS: &[&str] = &[
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
+];
+
+/// Shared between the app and any running export job.
+#[derive(Default)]
+pub struct ExportState {
+    cancel: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+}
+
+/// Progress event emitted on the `export-progress` channel.
+#[derive(Clone, Serialize)]
+struct ExportProgress {
+    frame: u64,
+    total: u64,
+    phase: String,
+    width: u32,
+    height: u32,
+    output: String,
+}
+
+/// Keeps the "export active" flag true for as long as the command runs,
+/// including early returns and errors.
+struct ActiveGuard(Arc<AtomicBool>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn clone_project(state: &State<'_, AppState>) -> Result<openflow_core::Project, String> {
+    let guard = state.project.lock().map_err(|e| e.to_string())?;
+    guard.as_ref().ok_or("No project loaded")?.clone()
+}
+
+fn normalize_output(raw: &str, extension: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Choose an output file first".into());
+    }
+    let mut path = PathBuf::from(trimmed);
+    if path.extension().is_none() {
+        path.set_extension(extension);
+    }
+    Ok(path)
+}
+
+fn ensure_output_folder(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Open a native save dialog for a video or frame export and return the chosen
+/// path. Returns `None` when the user cancels the dialog.
+#[tauri::command]
+pub async fn choose_export_path(
+    app: tauri::AppHandle,
+    kind: Option<String>,
+    default_name: Option<String>,
+) -> Result<Option<String>, String> {
+    let frame_export = kind.as_deref() == Some("png");
+    let fallback = if frame_export {
+        "openflow-frame.png"
+    } else {
+        "openflow-export.mp4"
+    };
+    let name = default_name.unwrap_or_else(|| fallback.to_string());
+    let title = if frame_export {
+        "Export Frame"
+    } else {
+        "Export Video"
+    };
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut builder = app.dialog().file().set_title(title).set_file_name(name);
+    builder = if frame_export {
+        builder.add_filter("PNG image", &["png"])
+    } else {
+        builder.add_filter("MP4 video", &["mp4"])
+    };
+    builder.save_file(move |picked| {
+        let _ = tx.send(picked);
+    });
+
+    let picked = rx.await.map_err(|e| e.to_string())?;
+    match picked {
+        Some(path) => Ok(Some(
+            path.into_path()
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .to_string(),
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Render the whole composition to an H.264 MP4 through the bundled ffmpeg.
+///
+/// Rendering and encoding both happen off the UI thread. Progress is emitted
+/// as `export-progress` events and the render can be stopped with
+/// `cancel_export`.
+#[tauri::command]
+pub async fn export_video(
+    path: String,
+    scale: Option<f64>,
+    crf: Option<u8>,
+    preset: Option<String>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    export_state: State<'_, ExportState>,
+) -> Result<String, String> {
+    if export_state
+        .active
+        .swap(true, Ordering::SeqCst)
+    {
+        return Err("An export is already running".into());
+    }
+    let _active_guard = ActiveGuard(export_state.active.clone());
+    export_state.cancel.store(false, Ordering::SeqCst);
+
+    let project = clone_project(&state)?;
+    let output = normalize_output(&path, "mp4")?;
+    ensure_output_folder(&output)?;
+
+    let scale = scale.unwrap_or(1.0).clamp(0.1, 2.0);
+    let crf = crf.unwrap_or(20).min(51);
+    let preset = preset.unwrap_or_else(|| "medium".into());
+    let preset = if X264_PRESETS.contains(&preset.as_str()) {
+        preset
+    } else {
+        "medium".into()
+    };
+
+    let fps = project.composition.fps.clamp(1.0, 240.0);
+    let total = ((project.composition.duration.max(0.0) * fps).round() as u64).max(1);
+    let target_width = ((project.composition.width.max(2) as f64 * scale).round() as u32).max(2);
+
+    let app_handle = app.clone();
+    let cancel = export_state.cancel.clone();
+    let output_label = output.to_string_lossy().to_string();
+
+    let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let emit_every = (total / 500).max(1);
+        let mut encoder: Option<VideoEncoder> = None;
+        let mut last_width = target_width;
+        let mut last_height = 0u32;
+
+        let mut run = || -> Result<String, String> {
+            for frame in 0..total {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(CANCELLED.to_string());
+                }
+
+                let time = frame as f64 / fps;
+                let rendered = render_frame_rgba(&project, time, Some(target_width), target_width)
+                    .map_err(|e| e.to_string())?;
+                last_width = rendered.width;
+                last_height = rendered.height;
+
+                if encoder.is_none() {
+                    encoder = Some(
+                        VideoEncoder::create(
+                            &output,
+                            rendered.width,
+                            rendered.height,
+                            fps,
+                            crf,
+                            &preset,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    );
+                }
+                if let Some(encoder) = encoder.as_mut() {
+                    encoder
+                        .write_frame(&rendered.rgba)
+                        .map_err(|e| e.to_string())?;
+                }
+
+                if frame % emit_every == 0 || frame + 1 == total {
+                    let _ = app_handle.emit(
+                        "export-progress",
+                        ExportProgress {
+                            frame: frame + 1,
+                            total,
+                            phase: "rendering".into(),
+                            width: rendered.width,
+                            height: rendered.height,
+                            output: output_label.clone(),
+                        },
+                    );
+                }
+            }
+
+            let encoder = encoder
+                .take()
+                .ok_or_else(|| "No frames were rendered".to_string())?;
+            encoder.finish().map_err(|e| e.to_string())?;
+
+            let _ = app_handle.emit(
+                "export-progress",
+                ExportProgress {
+                    frame: total,
+                    total,
+                    phase: "done".into(),
+                    width: last_width,
+                    height: last_height,
+                    output: output_label.clone(),
+                },
+            );
+            Ok(output_label.clone())
+        };
+
+        let outcome = run();
+        if outcome.is_err() {
+            if let Some(encoder) = encoder.take() {
+                encoder.abort();
+            }
+            let _ = std::fs::remove_file(&output);
+        }
+        outcome
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    result
+}
+
+/// Export a single fully-composited frame as PNG.
+#[tauri::command]
+pub async fn export_frame(
+    path: String,
+    time_seconds: f64,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let project = clone_project(&state)?;
+    let output = normalize_output(&path, "png")?;
+    ensure_output_folder(&output)?;
+
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let png =
+            render_frame_png(&project, time_seconds.max(0.0), None).map_err(|e| e.to_string())?;
+        std::fs::write(&output, png)
+            .map_err(|e| format!("Could not write {}: {e}", output.display()))?;
+        Ok(output.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Ask the running export to stop. Safe to call when nothing is rendering.
+#[tauri::command]
+pub fn cancel_export(export_state: State<'_, ExportState>) {
+    export_state.cancel.store(true, Ordering::SeqCst);
+}

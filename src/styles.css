@@ -679,3 +679,103 @@ button.tree-item.selected { background: #16352b; color: #d8fff5; }
 ::-webkit-scrollbar-track { background: #1a1a1a; }
 ::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 3px; }
 ::-webkit-scrollbar-thumb:hover { background: #555; }
+
+/* ── Button variants ─────────────────────────────────────────────────────── */
+.btn-sm { padding: 4px 10px; font-size: 11px; }
+.btn-danger {
+  background: linear-gradient(135deg, #e84040, #c03030); color: #fff;
+  border: none; border-radius: 5px; padding: 7px 16px; font-size: 12px;
+  cursor: pointer; font-weight: 600; transition: all .15s;
+}
+.btn-danger:hover { background: linear-gradient(135deg, #f05050, #d04040); }
+.btn-danger:disabled { opacity: 0.4; cursor: not-allowed; }
+
+/* ── Modal ───────────────────────────────────────────────────────────────── */
+.modal-overlay {
+  position: fixed; inset: 0; z-index: 1000;
+  background: rgba(0, 0, 0, 0.65);
+  display: flex; align-items: center; justify-content: center;
+}
+.modal {
+  background: #252526; border: 1px solid #3e3e42;
+  border-radius: 8px; width: 480px; max-width: 95vw;
+  box-shadow: 0 16px 48px rgba(0,0,0,0.6);
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.export-modal { width: 520px; }
+.modal-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 16px; border-bottom: 1px solid #3e3e42;
+  font-size: 13px; font-weight: 600; color: #e0e0e0;
+}
+.modal-close {
+  background: none; border: none; color: #888; font-size: 16px;
+  cursor: pointer; padding: 2px 6px; border-radius: 4px; line-height: 1;
+}
+.modal-close:hover { background: #3a3a3a; color: #ddd; }
+.modal-body { padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+.modal-footer {
+  display: flex; justify-content: flex-end; gap: 10px;
+  padding: 12px 16px; border-top: 1px solid #3e3e42;
+}
+
+/* ── Export panel fields ──────────────────────────────────────────────────── */
+.export-field { display: flex; flex-direction: column; gap: 6px; }
+.export-field > label {
+  font-size: 11px; color: #999; text-transform: uppercase; letter-spacing: 0.5px;
+}
+.export-path-row { display: flex; gap: 8px; align-items: center; }
+.export-path-input {
+  flex: 1; background: #1e1e1e; border: 1px solid #3e3e42;
+  border-radius: 4px; color: #ccc; padding: 6px 8px; font-size: 11px;
+  cursor: pointer; outline: none;
+}
+.export-path-input:hover { border-color: #555; }
+.export-slider { width: 100%; accent-color: #00d4aa; }
+
+/* Quality preset buttons */
+.quality-options { display: flex; gap: 8px; }
+.quality-btn {
+  flex: 1; background: #1e1e1e; border: 1px solid #3e3e42;
+  border-radius: 5px; padding: 8px 10px; cursor: pointer;
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  transition: all .15s; color: #aaa;
+}
+.quality-btn:hover { border-color: #555; background: #2a2a2a; }
+.quality-btn.active { border-color: #00d4aa; background: rgba(0,212,170,0.08); color: #e0e0e0; }
+.quality-label { font-size: 11px; font-weight: 600; }
+.quality-meta { font-size: 10px; color: #666; }
+.quality-btn.active .quality-meta { color: #00d4aa; }
+
+/* Progress bar */
+.export-progress-wrap { margin-top: 2px; }
+.export-progress-bar {
+  height: 6px; background: #1a1a1a; border-radius: 3px; overflow: hidden;
+}
+.export-progress-fill {
+  height: 100%; background: linear-gradient(90deg, #00d4aa, #00b894);
+  transition: width 0.2s ease;
+}
+.export-progress-label {
+  margin-top: 4px; font-size: 11px; color: #888; display: flex;
+  justify-content: space-between;
+}
+.export-error-text { color: #e84040; }
+
+/* Job history */
+.export-jobs { margin-top: 4px; }
+.export-jobs-title { font-size: 10px; color: #555; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 6px; }
+.export-job-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 8px; background: #1e1e1e; border-radius: 4px;
+  margin-bottom: 4px; font-size: 11px;
+}
+.export-job-row.done { border-left: 2px solid #00d4aa; }
+.export-job-row.cancelled { border-left: 2px solid #e8a040; }
+.export-job-row.failed { border-left: 2px solid #e84040; }
+.job-status-icon { color: #555; width: 14px; text-align: center; }
+.export-job-row.done .job-status-icon { color: #00d4aa; }
+.export-job-row.cancelled .job-status-icon { color: #e8a040; }
+.export-job-row.failed .job-status-icon { color: #e84040; }
+.job-path { flex: 1; color: #bbb; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-meta { color: #555; font-size: 10px; white-space: nowrap; }

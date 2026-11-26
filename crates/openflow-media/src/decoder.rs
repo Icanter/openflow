@@ -16,6 +16,7 @@ const CACHE_LIMIT: usize = 32;
 /// Video frames are decoded at most this wide for the software preview. Full
 /// resolution frames would cost far too much memory in the per-frame cache.
 const VIDEO_PREVIEW_WIDTH: u32 = 640;
+const VIDEO_HQ_MAX_DIM: u32 = 2048;
 const VIDEO_CACHE_LIMIT: usize = 40;
 
 #[derive(Debug, Clone)]
@@ -72,7 +73,7 @@ fn ffmpeg_program() -> OsString {
     }
 }
 
-fn ffmpeg_command() -> Command {
+pub(crate) fn ffmpeg_command() -> Command {
     let mut command = Command::new(ffmpeg_program());
     #[cfg(windows)]
     {
@@ -203,75 +204,18 @@ pub fn decode_video_frame(
     time: f64,
     max_width: u32,
 ) -> Result<Arc<DecodedImage>> {
-    let info = probe_video(path)?;
-    let src_w = info.width.max(1);
-    let src_h = info.height.max(1);
-    let target_w = src_w.min(max_width.min(VIDEO_PREVIEW_WIDTH).max(1));
-    let target_h = ((src_h as f64) * (target_w as f64 / src_w as f64))
-        .round()
-        .max(1.0) as u32;
-
-    let fps = if info.fps > 0.0 { info.fps } else { 30.0 };
-    let max_time = if info.duration > 0.0 {
-        (info.duration - 1.0 / fps).max(0.0)
-    } else {
-        f64::MAX
-    };
-    let time = time.clamp(0.0, max_time);
+    let plan = plan_frame(path, time, max_width.min(VIDEO_PREVIEW_WIDTH).max(1))?;
     let key = VideoCacheKey {
         path: path.to_path_buf(),
-        time_ms: (time * 1000.0).round() as i64,
-        width: target_w,
+        time_ms: (plan.time * 1000.0).round() as i64,
+        width: plan.width,
     };
 
     if let Some(frame) = video_cache_get(&key) {
         return Ok(frame);
     }
 
-    // Serialize ffmpeg invocations: a burst of preview requests must not spawn
-    // a dozen processes at once.
-    let _guard = FFMPEG_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(frame) = video_cache_get(&key) {
-        return Ok(frame);
-    }
-
-    let output = ffmpeg_command()
-        .args(["-v", "error", "-nostdin", "-noautorotate"])
-        .arg("-ss")
-        .arg(format!("{time:.3}"))
-        .arg("-i")
-        .arg(path)
-        .args(["-frames:v", "1", "-an", "-sn", "-dn"])
-        .arg("-vf")
-        .arg(format!("scale={target_w}:{target_h}"))
-        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
-        .output()
-        .context("failed to launch ffmpeg for video decode")?;
-
-    if !output.status.success() {
-        return Err(anyhow!(
-            "ffmpeg could not decode {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-
-    let expected = target_w as usize * target_h as usize * 4;
-    if output.stdout.len() < expected {
-        return Err(anyhow!(
-            "ffmpeg returned {} bytes for {} (expected {expected})",
-            output.stdout.len(),
-            path.display()
-        ));
-    }
-
-    let frame = Arc::new(DecodedImage {
-        width: target_w,
-        height: target_h,
-        rgba: output.stdout[..expected].to_vec(),
-    });
+    let frame = extract_video_frame(path, &plan)?;
 
     if let Ok(mut cache) = VIDEO_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -286,6 +230,91 @@ pub fn decode_video_frame(
     }
 
     Ok(frame)
+}
+
+/// Extract a single video frame at up to `VIDEO_HQ_MAX_DIM` wide without
+/// caching. Used by the exporter, where output resolution matters more than
+/// repeated scrubbing and frames are never revisited.
+pub fn decode_video_frame_hq(
+    path: &Path,
+    time: f64,
+    max_width: u32,
+) -> Result<Arc<DecodedImage>> {
+    let plan = plan_frame(path, time, max_width.min(VIDEO_HQ_MAX_DIM).max(1))?;
+    extract_video_frame(path, &plan)
+}
+
+struct FramePlan {
+    time: f64,
+    width: u32,
+    height: u32,
+}
+
+fn plan_frame(path: &Path, time: f64, target_width: u32) -> Result<FramePlan> {
+    let info = probe_video(path)?;
+    let src_w = info.width.max(1);
+    let src_h = info.height.max(1);
+    let width = src_w.min(target_width.max(1));
+    let height = ((src_h as f64) * (width as f64 / src_w as f64))
+        .round()
+        .max(1.0) as u32;
+
+    let fps = if info.fps > 0.0 { info.fps } else { 30.0 };
+    let max_time = if info.duration > 0.0 {
+        (info.duration - 1.0 / fps).max(0.0)
+    } else {
+        f64::MAX
+    };
+
+    Ok(FramePlan {
+        time: time.clamp(0.0, max_time),
+        width,
+        height,
+    })
+}
+
+fn extract_video_frame(path: &Path, plan: &FramePlan) -> Result<Arc<DecodedImage>> {
+    // Serialize ffmpeg invocations: a burst of preview requests must not spawn
+    // a dozen processes at once.
+    let _guard = FFMPEG_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let output = ffmpeg_command()
+        .args(["-v", "error", "-nostdin", "-noautorotate"])
+        .arg("-ss")
+        .arg(format!("{:.3}", plan.time))
+        .arg("-i")
+        .arg(path)
+        .args(["-frames:v", "1", "-an", "-sn", "-dn"])
+        .arg("-vf")
+        .arg(format!("scale={}:{}", plan.width, plan.height))
+        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+        .output()
+        .context("failed to launch ffmpeg for video decode")?;
+
+    if !output.status.success() {
+        return Err(anyhow!(
+            "ffmpeg could not decode {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    let expected = plan.width as usize * plan.height as usize * 4;
+    if output.stdout.len() < expected {
+        return Err(anyhow!(
+            "ffmpeg returned {} bytes for {} (expected {expected})",
+            output.stdout.len(),
+            path.display()
+        ));
+    }
+
+    Ok(Arc::new(DecodedImage {
+        width: plan.width,
+        height: plan.height,
+        rgba: output.stdout[..expected].to_vec(),
+    }))
 }
 
 fn video_cache_get(key: &VideoCacheKey) -> Option<Arc<DecodedImage>> {

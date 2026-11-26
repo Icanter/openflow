@@ -6,6 +6,7 @@ import type {
   KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 // ─── Backend Types (mirror openflow-core serde output) ───────────────────────
 interface Point { x: number; y: number }
@@ -83,6 +84,33 @@ interface KeyframePatch {
   y?: number;
   easing?: string;
   newTime?: number;
+}
+
+// ─── Export types ────────────────────────────────────────────────────────────
+type ExportQuality = "high" | "balanced" | "web";
+
+const EXPORT_QUALITY: Record<ExportQuality, { crf: number; preset: string; label: string }> = {
+  high: { crf: 16, preset: "slow", label: "High — CRF 16" },
+  balanced: { crf: 20, preset: "medium", label: "Balanced — CRF 20" },
+  web: { crf: 26, preset: "veryfast", label: "Web — CRF 26" },
+};
+
+interface ExportProgress {
+  frame: number;
+  total: number;
+  phase: string;
+  width: number;
+  height: number;
+  output: string;
+}
+
+interface ExportJob {
+  id: number;
+  path: string;
+  width: number;
+  height: number;
+  frames: number;
+  status: "done" | "cancelled" | "failed";
 }
 
 // ─── Icons ───────────────────────────────────────────────────────────────────
@@ -279,6 +307,17 @@ function App() {
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
 
+  // ── Export / render queue ──────────────────────────────────────────────────
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportPath, setExportPath] = useState("");
+  const [exportScale, setExportScale] = useState(1);
+  const [exportQuality, setExportQuality] = useState<ExportQuality>("balanced");
+  const [exportRunning, setExportRunning] = useState(false);
+  const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
+  const [exportError, setExportError] = useState("");
+  const [exportJobs, setExportJobs] = useState<ExportJob[]>([]);
+  const exportJobIdRef = useRef(0);
+
   // Keep ref for fallback, but rendering is now image-based from Rust compositor
   const _canvasRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef(0);
@@ -381,6 +420,132 @@ function App() {
     pauseBackend();
     seekToFrame(frameRef.current + dir);
   }, [seekToFrame, pauseBackend]);
+
+  // ── Export / render queue ──────────────────────────────────────────────────
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    listen<ExportProgress>("export-progress", event => {
+      setExportProgress(event.payload);
+    })
+      .then(fn => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(console.error);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const openExport = useCallback(() => {
+    setExportError("");
+    setExportProgress(null);
+    setExportOpen(true);
+  }, []);
+
+  const pickExportPath = useCallback(async () => {
+    if (!project) return;
+    try {
+      const chosen = await invoke<string | null>("choose_export_path", {
+        kind: "mp4",
+        defaultName: `${project.name || "openflow"}-export.mp4`,
+      });
+      if (chosen) {
+        setExportPath(chosen);
+        setExportError("");
+      }
+    } catch (e) {
+      setExportError(String(e));
+    }
+  }, [project]);
+
+  const startExport = useCallback(async () => {
+    if (!project || exportRunning) return;
+    if (!exportPath.trim()) {
+      setExportError("Choose an output file first.");
+      return;
+    }
+
+    const quality = EXPORT_QUALITY[exportQuality];
+    const comp = project.composition;
+    const width = Math.round(comp.width * exportScale);
+    const height = Math.round(comp.height * exportScale);
+    const frames = Math.max(1, Math.round(comp.duration * comp.fps));
+
+    pauseBackend();
+    setExportError("");
+    setExportRunning(true);
+    setExportProgress({
+      frame: 0,
+      total: frames,
+      phase: "rendering",
+      width,
+      height,
+      output: exportPath,
+    });
+
+    try {
+      const output = await invoke<string>("export_video", {
+        path: exportPath,
+        scale: exportScale,
+        crf: quality.crf,
+        preset: quality.preset,
+      });
+      setExportJobs(jobs => [
+        { id: ++exportJobIdRef.current, path: output, width, height, frames, status: "done" as ExportJob["status"] },
+        ...jobs,
+      ].slice(0, 8));
+      flashStatus(`Exported ${output.split(/[\\/]/).pop()}`);
+    } catch (e) {
+      const message = String(e);
+      const cancelled = message.toLowerCase().includes("cancel");
+      setExportJobs(jobs => [
+        {
+          id: ++exportJobIdRef.current,
+          path: exportPath,
+          width,
+          height,
+          frames,
+          status: (cancelled ? "cancelled" : "failed") as ExportJob["status"],
+        },
+        ...jobs,
+      ].slice(0, 8));
+      if (cancelled) {
+        flashStatus("Export cancelled");
+      } else {
+        setExportError(message);
+        flashStatus("Export failed");
+      }
+    } finally {
+      setExportRunning(false);
+    }
+  }, [project, exportRunning, exportPath, exportQuality, exportScale, flashStatus, pauseBackend]);
+
+  const cancelExport = useCallback(() => {
+    invoke("cancel_export").catch(console.error);
+    flashStatus("Stopping export…");
+  }, [flashStatus]);
+
+  const exportCurrentFrame = useCallback(async () => {
+    if (!project) return;
+    try {
+      const chosen = await invoke<string | null>("choose_export_path", {
+        kind: "png",
+        defaultName: `${project.name || "openflow"}-frame-${currentFrame}.png`,
+      });
+      if (!chosen) return;
+      const output = await invoke<string>("export_frame", {
+        path: chosen,
+        timeSeconds: currentFrame / fps,
+      });
+      flashStatus(`Frame saved to ${output.split(/[\\/]/).pop()}`);
+    } catch (e) {
+      setExportError(String(e));
+      flashStatus("Frame export failed");
+    }
+  }, [project, currentFrame, fps, flashStatus]);
 
   // Playback clock
   useEffect(() => {
@@ -771,6 +936,7 @@ function App() {
             <span>Project</span>
             <div className="panel-actions">
               <button className="panel-btn" title="Import media" onClick={() => { void importMedia(); }}>+</button>
+              <button className="panel-btn" title="Export video" onClick={openExport} disabled={exportRunning}>⬇</button>
             </div>
           </div>
           <div className="search-bar">
@@ -1159,6 +1325,114 @@ function App() {
           </div>
         </aside>
       </div>
+
+      {/* ═══ Export Modal ═══ */}
+      {exportOpen && (
+        <div className="modal-overlay" onClick={() => setExportOpen(false)}>
+          <div className="modal export-modal" onClick={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <span>Export Video</span>
+              <button className="modal-close" onClick={() => setExportOpen(false)}>×</button>
+            </div>
+            <div className="modal-body">
+              <div className="export-field">
+                <label>Output file</label>
+                <div className="export-path-row">
+                  <input
+                    className="export-path-input"
+                    value={exportPath}
+                    placeholder="Choose output path…"
+                    readOnly
+                    onClick={pickExportPath}
+                    title="Click to choose a file"
+                  />
+                  <button className="btn-secondary btn-sm" onClick={pickExportPath}>Browse</button>
+                </div>
+              </div>
+
+              <div className="export-field">
+                <label>Quality preset</label>
+                <div className="quality-options">
+                  {(Object.entries(EXPORT_QUALITY) as [ExportQuality, typeof EXPORT_QUALITY["high"]][]).map(([key, q]) => (
+                    <button
+                      key={key}
+                      className={`quality-btn ${exportQuality === key ? "active" : ""}`}
+                      onClick={() => setExportQuality(key)}
+                      title={`${q.label}: CRF ${q.crf}, preset ${q.preset}`}
+                    >
+                      <span className="quality-label">{q.label}</span>
+                      <span className="quality-meta">CRF {q.crf} · {q.preset}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="export-field">
+                <label>Resolution scale: {exportScale.toFixed(1)}× ({Math.round(comp.width * exportScale)} × {Math.round(comp.height * exportScale)})</label>
+                <input
+                  type="range"
+                  min={0.1}
+                  max={2.0}
+                  step={0.1}
+                  value={exportScale}
+                  onChange={e => setExportScale(Number(e.target.value))}
+                  className="export-slider"
+                />
+              </div>
+
+              {exportProgress && (
+                <div className="export-progress-wrap">
+                  <div className="export-progress-bar">
+                    <div
+                      className="export-progress-fill"
+                      style={{ width: `${exportProgress.total > 0 ? (exportProgress.frame / exportProgress.total) * 100 : 0}%` }}
+                    />
+                  </div>
+                  <div className="export-progress-label">
+                    {exportProgress.phase === "done"
+                      ? "Done"
+                      : exportProgress.phase === "canceling"
+                      ? "Canceling…"
+                      : `Rendering ${exportProgress.frame} / ${exportProgress.total} frames`}
+                    {exportError && <span className="export-error-text"> — {exportError}</span>}
+                  </div>
+                </div>
+              )}
+
+              {exportJobs.length > 0 && (
+                <div className="export-jobs">
+                  <div className="export-jobs-title">Recent exports</div>
+                  {exportJobs.map(job => (
+                    <div key={job.id} className={`export-job-row ${job.status}`}>
+                      <span className="job-status-icon">
+                        {job.status === "done" ? "✓" : job.status === "cancelled" ? "✗" : "!"}
+                      </span>
+                      <span className="job-path">{job.path.split(/[\\/]/).pop()}</span>
+                      <span className="job-meta">{job.width}×{job.height} · {job.frames}f</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button
+                className="btn-secondary"
+                onClick={() => setExportOpen(false)}
+                disabled={exportRunning}
+              >
+                Close
+              </button>
+              {exportRunning ? (
+                <button className="btn-danger" onClick={cancelExport}>Cancel</button>
+              ) : (
+                <button className="btn-primary" onClick={startExport} disabled={!exportPath.trim()}>
+                  Export MP4
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
