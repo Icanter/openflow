@@ -459,6 +459,26 @@ body {
 .prop-row:hover { background: #252525; }
 .prop-label { font-size: 11px; color: #999; }
 .prop-value { font-size: 11px; color: #ccc; font-variant-numeric: tabular-nums; }
+
+/* ── Text layer controls ─────────────────────────────────────────────────── */
+.prop-field { display: flex; flex-direction: column; gap: 5px; padding: 4px 8px; }
+.text-content-input {
+  width: 100%; resize: vertical; min-height: 44px;
+  background: #1e1e1e; border: 1px solid #3e3e42; border-radius: 4px;
+  color: #ddd; padding: 6px 8px; font-size: 12px; font-family: inherit;
+  outline: none; user-select: text;
+}
+.text-content-input:focus { border-color: #00d4aa; }
+.prop-number-input {
+  width: 84px; background: #1e1e1e; border: 1px solid #3e3e42;
+  border-radius: 4px; color: #ccc; padding: 3px 6px; font-size: 11px;
+  outline: none; font-variant-numeric: tabular-nums;
+}
+.prop-number-input:focus { border-color: #00d4aa; }
+.prop-color-input {
+  width: 48px; height: 20px; padding: 1px 2px; background: #1e1e1e;
+  border: 1px solid #3e3e42; border-radius: 4px; cursor: pointer;
+}
 .kf-dot {
   width: 7px; height: 7px;
   background: #00d4aa;

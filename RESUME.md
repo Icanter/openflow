@@ -98,6 +98,21 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   CRF 26/veryfast), resolution scale slider (0.1–2.0×), animated progress
   bar, recent-jobs history list, Cancel button during render
 
+### ✅ Real text rendering
+- `crates/openflow-gpu/src/text.rs` rasterizes real glyphs with the pure-Rust
+  `ab_glyph` crate — no system APIs, no bundled font assets
+- Font discovery: `OPENFLOW_FONT` env var → bundled `resources/Inter.ttf` →
+  Segoe UI / Arial / Tahoma / Verdana → DejaVu Sans; graceful fallback to the
+  old placeholder bars when no font is found
+- Multi-line centred layout with manual advance + kerning; coverage masks are
+  cached (32 entries, keyed by text + pixel size) and tinted per layer color
+- Text respects position/scale/rotation/opacity keyframes, composition
+  resolution scaling, and export resolution (rasterized at effective size)
+- New Text layers seed `Text` / 96 px / white so Add Layer immediately renders
+  real text
+- Properties panel gains a Text section (content textarea, font size, color)
+  with optimistic updates and debounced saves
+
 ### ⏳ Not yet real
 - Full-motion playback still uses per-frame ffmpeg extraction — fine for
   scrubbing but slow for sustained playback until streaming decoder lands;

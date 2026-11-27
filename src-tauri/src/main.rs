@@ -220,6 +220,14 @@ fn add_layer(spec: NewLayerSpec, state: State<AppState>) -> Result<Layer, String
         .unwrap_or(project.composition.duration)
         .min(project.composition.duration);
 
+    // Seed text layers so they render real glyphs immediately instead of
+    // the empty-content placeholder bars.
+    if matches!(layer.layer_type, LayerType::Text) {
+        layer.text_content = Some("Text".to_string());
+        layer.font_size = Some(96.0);
+        layer.color = Some("#ffffff".to_string());
+    }
+
     let layer = project.add_layer(layer);
     project.touch();
     Ok(layer)

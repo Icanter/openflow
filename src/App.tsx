@@ -770,6 +770,31 @@ function App() {
     }
   }, [refresh]);
 
+  // Optimistic layer field updates. Text typing debounces the backend call
+  // so each keystroke doesn't round-trip the whole project.
+  const layerSaveTimer = useRef<number | null>(null);
+  const updateLayerField = useCallback((layer: Layer, patch: Partial<Layer>, debounce = false) => {
+    const updated = { ...layer, ...patch };
+    setLayers(prev => prev.map(l => (l.id === layer.id ? updated : l)));
+    const send = () => {
+      layerSaveTimer.current = null;
+      invoke("update_layer", { layer: updated })
+        .then(() => {
+          // Skip the refresh if the user kept typing; the newer save will
+          // refresh once it lands, avoiding a stale overwrite mid-edit.
+          if (layerSaveTimer.current === null) return refresh();
+          return undefined;
+        })
+        .catch(console.error);
+    };
+    if (debounce) {
+      if (layerSaveTimer.current !== null) window.clearTimeout(layerSaveTimer.current);
+      layerSaveTimer.current = window.setTimeout(send, 400);
+    } else {
+      void send();
+    }
+  }, [refresh]);
+
   const addKeyframe = useCallback(async (property: AnimProperty) => {
     if (!selectedLayerId || !transform) return;
     const time = currentFrame / fps;
@@ -1367,6 +1392,46 @@ function App() {
                     onRemove={time => removeKeyframe(selectedLayer, "opacity", time)}
                   />
                 </div>
+
+                {selectedLayer.layerType === "Text" && (
+                  <div className="prop-section">
+                    <div className="prop-section-title">Text</div>
+                    <div className="prop-field">
+                      <label className="prop-label">Content</label>
+                      <textarea
+                        className="text-content-input"
+                        rows={2}
+                        value={selectedLayer.textContent ?? ""}
+                        placeholder="Type text…"
+                        onChange={e => updateLayerField(selectedLayer, { textContent: e.target.value }, true)}
+                      />
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Font Size</span>
+                      <input
+                        type="number"
+                        className="prop-number-input"
+                        min={4}
+                        max={2000}
+                        value={selectedLayer.fontSize ?? 72}
+                        onChange={e =>
+                          updateLayerField(selectedLayer, {
+                            fontSize: parseFloat(e.target.value) || 72,
+                          }, true)
+                        }
+                      />
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Color</span>
+                      <input
+                        type="color"
+                        className="prop-color-input"
+                        value={selectedLayer.color ?? "#ffffff"}
+                        onChange={e => updateLayerField(selectedLayer, { color: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <div className="prop-section">
                   <div className="prop-section-title">Layer</div>

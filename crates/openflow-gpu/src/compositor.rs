@@ -203,32 +203,72 @@ fn draw_layer(
             );
         }
         LayerType::Text => {
-            // Panel behind text
-            fill_rotated_rect(
-                buf,
-                w,
-                h,
-                cx,
-                cy,
-                half_w,
-                half_h,
-                angle,
-                (to_u8(fill.0), to_u8(fill.1), to_u8(fill.2)),
-                (alpha as f64 * 0.22) as u8,
-            );
-            // Text-like bars in the centre
-            draw_text_bars(
-                buf,
-                w,
-                h,
-                cx,
-                cy,
-                half_w,
-                half_h,
-                angle,
-                (to_u8(text_color.0), to_u8(text_color.1), to_u8(text_color.2)),
-                alpha,
-            );
+            // Render real glyphs when a system font is available. Text is
+            // rasterized at the layer's effective on-screen size (font size
+            // scaled by layer scale and output resolution) so exported
+            // frames stay sharp at any composition size.
+            let content = layer.text_content.as_deref().unwrap_or("");
+            let base_px = layer.font_size.unwrap_or(72.0).max(4.0);
+            let resolution = h as f64 / comp_h;
+            let px = (base_px * sy * resolution) as f32;
+            let drew_text = match crate::text::layout_mask(content, px) {
+                Some(mask) => {
+                    let rgba = crate::text::tint(
+                        &mask,
+                        to_u8(text_color.0),
+                        to_u8(text_color.1),
+                        to_u8(text_color.2),
+                    );
+                    // The mask is rasterized at the scaled height, so only
+                    // the X/Y scale ratio still needs applying.
+                    let stretch_x = sx / sy.max(0.0001);
+                    draw_rgba_block(
+                        buf,
+                        w,
+                        h,
+                        cx,
+                        cy,
+                        mask.width as f64 * stretch_x / 2.0,
+                        mask.height as f64 / 2.0,
+                        angle,
+                        alpha,
+                        mask.width,
+                        mask.height,
+                        &rgba,
+                    );
+                    true
+                }
+                None => false,
+            };
+
+            if !drew_text {
+                // Fallback placeholder when no font is available (or the
+                // layer has no text yet): panel + three text bars.
+                fill_rotated_rect(
+                    buf,
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    half_w,
+                    half_h,
+                    angle,
+                    (to_u8(fill.0), to_u8(fill.1), to_u8(fill.2)),
+                    (alpha as f64 * 0.22) as u8,
+                );
+                draw_text_bars(
+                    buf,
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    half_w,
+                    half_h,
+                    angle,
+                    (to_u8(text_color.0), to_u8(text_color.1), to_u8(text_color.2)),
+                    alpha,
+                );
+            }
         }
         LayerType::Video | LayerType::Image => {
             let is_video = matches!(layer.layer_type, LayerType::Video);
@@ -489,7 +529,29 @@ fn draw_image_block(
     alpha: u8,
     image: &openflow_media::DecodedImage,
 ) {
-    if alpha == 0 || hw <= 0.0 || hh <= 0.0 || image.width == 0 || image.height == 0 {
+    draw_rgba_block(
+        buf, w, h, cx, cy, hw, hh, angle, alpha, image.width, image.height, &image.rgba,
+    );
+}
+
+/// Draw an RGBA8 buffer scaled into a rotated destination rectangle.
+/// Used for both decoded footage and rasterized text masks.
+#[allow(clippy::too_many_arguments)]
+fn draw_rgba_block(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: f64,
+    cy: f64,
+    hw: f64,
+    hh: f64,
+    angle: f64,
+    alpha: u8,
+    iw: u32,
+    ih: u32,
+    rgba: &[u8],
+) {
+    if alpha == 0 || hw <= 0.0 || hh <= 0.0 || iw == 0 || ih == 0 {
         return;
     }
 
@@ -509,7 +571,7 @@ fn draw_image_block(
             let v = (y as f64 + 0.5 - top) / (2.0 * hh);
             for x in x0..=x1 {
                 let u = (x as f64 + 0.5 - left) / (2.0 * hw);
-                let (r, g, b, a) = sample_bilinear(image, u, v);
+                let (r, g, b, a) = sample_bilinear(rgba, iw, ih, u, v);
                 let out_a = ((a as u32 * alpha as u32) / 255) as u8;
                 blend_pixel(buf, (row + x) * 4, r, g, b, out_a);
             }
@@ -539,7 +601,7 @@ fn draw_image_block(
             }
             let u = (lx + hw) / (2.0 * hw);
             let v = (ly + hh) / (2.0 * hh);
-            let (r, g, b, a) = sample_bilinear(image, u, v);
+            let (r, g, b, a) = sample_bilinear(rgba, iw, ih, u, v);
             let out_a = ((a as u32 * alpha as u32) / 255) as u8;
             blend_pixel(buf, (row + x) * 4, r, g, b, out_a);
         }
@@ -547,13 +609,15 @@ fn draw_image_block(
 }
 
 fn sample_bilinear(
-    image: &openflow_media::DecodedImage,
+    rgba: &[u8],
+    iw: u32,
+    ih: u32,
     u: f64,
     v: f64,
 ) -> (u8, u8, u8, u8) {
-    let iw = image.width as usize;
-    let ih = image.height as usize;
-    if iw == 0 || ih == 0 {
+    let iw = iw as usize;
+    let ih = ih as usize;
+    if iw == 0 || ih == 0 || rgba.len() < iw * ih * 4 {
         return (0, 0, 0, 0);
     }
 
@@ -569,10 +633,10 @@ fn sample_bilinear(
     let sample = |x: usize, y: usize| -> [f64; 4] {
         let o = (y * iw + x) * 4;
         [
-            image.rgba[o] as f64,
-            image.rgba[o + 1] as f64,
-            image.rgba[o + 2] as f64,
-            image.rgba[o + 3] as f64,
+            rgba[o] as f64,
+            rgba[o + 1] as f64,
+            rgba[o + 2] as f64,
+            rgba[o + 3] as f64,
         ]
     };
     let mix = |p: [f64; 4], q: [f64; 4], t: f64| -> [f64; 4] {
