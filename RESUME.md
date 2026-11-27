@@ -45,19 +45,22 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
 
 ### ✅ Software preview compositor (current)
 - `crates/openflow-gpu/src/compositor.rs` renders project state to a real PNG
-  frame at any timecode: gradient background, shapes, text placeholders, media
-  placeholders (video play glyph / image frame glyph), dashed null/audio bounds
+  frame at any timecode: gradient background, shapes, real text glyphs,
+  decoded image/video footage, dashed null/audio bounds
 - Layers respect position/scale/rotation/opacity keyframes (via
   `openflow_core::animation::evaluate_keyframe`) and are alpha-composited
+- Imported media is sampled bilinearly (rotation included) from the decoder's
+  RGBA buffers; video frames come from the cached 640 px preview path or the
+  HQ path for export
 - Effect passes: Gaussian blur, chromatic aberration, brightness/contrast,
   color balance, levels, noise, sharpen, pixelate, glow, bloom, distort,
   lens flare (others are safe no-ops)
 - Pure-Rust PNG encoder (IHDR/IDAT/IEND + CRC32, flate2 zlib)
 - Tauri command `render_frame_command(time_seconds, max_width)` returns a
   `data:image/png` URL; the viewer requests 960 px-wide previews with a
-  40 ms trailing throttle and stale-response dropping, cached per frame
+  40 ms trailing throttle, stale-response dropping, and RAF back-pressure
 - Type-checked locally via a linker-free scratch harness (no MSVC on the dev
-  machine); real build validated by CI
+  machine); real build validated by CI (run #32 green, commit `883ba75`)
 
 ### ✅ Media import & video decode
 - Tauri dialog plugin opens a native picker from the project panel `+` button
