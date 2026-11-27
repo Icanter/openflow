@@ -198,13 +198,33 @@ pub fn decode_image(path: &Path) -> Result<Arc<DecodedImage>> {
 
 /// Extract a single video frame at `time` seconds and return it as RGBA8.
 /// Frames are downscaled to `VIDEO_PREVIEW_WIDTH` (or `max_width` if smaller)
-/// and cached, so scrubbing does not re-run ffmpeg for a frame we already have.
+/// and cached, so scrubbing does not re-run decode work for a frame we already
+/// have. Media Foundation is tried first; ffmpeg remains the fallback for
+/// containers or codecs the OS cannot handle.
 pub fn decode_video_frame(
     path: &Path,
     time: f64,
     max_width: u32,
 ) -> Result<Arc<DecodedImage>> {
-    let plan = plan_frame(path, time, max_width.min(VIDEO_PREVIEW_WIDTH).max(1))?;
+    let target_width = max_width.min(VIDEO_PREVIEW_WIDTH).max(1);
+    let key = VideoCacheKey {
+        path: path.to_path_buf(),
+        time_ms: (time * 1000.0).round() as i64,
+        width: target_width,
+    };
+
+    if let Some(frame) = video_cache_get(&key) {
+        return Ok(frame);
+    }
+
+    #[cfg(windows)]
+    if let Ok(image) = crate::mf::decode_frame(path, time, target_width) {
+        let frame = Arc::new(image);
+        video_cache_insert(key, frame.clone());
+        return Ok(frame);
+    }
+
+    let plan = plan_frame(path, time, target_width)?;
     let key = VideoCacheKey {
         path: path.to_path_buf(),
         time_ms: (plan.time * 1000.0).round() as i64,
@@ -216,19 +236,7 @@ pub fn decode_video_frame(
     }
 
     let frame = extract_video_frame(path, &plan)?;
-
-    if let Ok(mut cache) = VIDEO_CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    {
-        if cache.len() >= VIDEO_CACHE_LIMIT {
-            if let Some(key) = cache.keys().next().cloned() {
-                cache.remove(&key);
-            }
-        }
-        cache.insert(key, frame.clone());
-    }
-
+    video_cache_insert(key, frame.clone());
     Ok(frame)
 }
 
@@ -240,8 +248,29 @@ pub fn decode_video_frame_hq(
     time: f64,
     max_width: u32,
 ) -> Result<Arc<DecodedImage>> {
-    let plan = plan_frame(path, time, max_width.min(VIDEO_HQ_MAX_DIM).max(1))?;
+    let target_width = max_width.min(VIDEO_HQ_MAX_DIM).max(1);
+
+    #[cfg(windows)]
+    if let Ok(image) = crate::mf::decode_frame(path, time, target_width) {
+        return Ok(Arc::new(image));
+    }
+
+    let plan = plan_frame(path, time, target_width)?;
     extract_video_frame(path, &plan)
+}
+
+fn video_cache_insert(key: VideoCacheKey, frame: Arc<DecodedImage>) {
+    if let Ok(mut cache) = VIDEO_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        if cache.len() >= VIDEO_CACHE_LIMIT {
+            if let Some(oldest) = cache.keys().next().cloned() {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(key, frame);
+    }
 }
 
 struct FramePlan {

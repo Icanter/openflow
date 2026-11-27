@@ -39,6 +39,17 @@ jobs:
           Copy-Item $exe.FullName "src-tauri/resources/ffmpeg.exe" -Force
           $size = (Get-Item "src-tauri/resources/ffmpeg.exe").Length / 1MB
           Write-Host ("Bundled ffmpeg.exe: {0:N1} MB" -f $size)
+      - name: Verify H.264 encoder
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          # The LGPL build has no libx264; the app encodes through libopenh264.
+          # Fail the build early instead of shipping an export that cannot start.
+          $encoders = & "src-tauri/resources/ffmpeg.exe" -hide_banner -encoders 2>&1 | Out-String
+          if ($encoders -notmatch "libopenh264") {
+            throw "Bundled ffmpeg is missing the libopenh264 encoder"
+          }
+          Write-Host "libopenh264 encoder is available"
       - name: Build frontend
         run: npm run build
       - name: Build Tauri app (MSI + NSIS)
