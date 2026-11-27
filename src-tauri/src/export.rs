@@ -54,7 +54,7 @@ impl Drop for ActiveGuard {
 
 fn clone_project(state: &State<'_, AppState>) -> Result<openflow_core::Project, String> {
     let guard = state.project.lock().map_err(|e| e.to_string())?;
-    guard.as_ref().ok_or("No project loaded")?.clone()
+    Ok(guard.as_ref().ok_or("No project loaded")?.clone())
 }
 
 fn normalize_output(raw: &str, extension: &str) -> Result<PathBuf, String> {
