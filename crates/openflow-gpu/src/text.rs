@@ -137,7 +137,7 @@ fn rasterize(text: &str, px: f32) -> Option<TextMask> {
         }
         width
     };
-    let widths: Vec<f32> = lines.iter().map(|line| measure(line)).collect();
+    let widths: Vec<f32> = lines.iter().map(|line| measure(*line)).collect();
     let max_width = widths.iter().cloned().fold(0.0_f32, f32::max);
     if max_width <= 0.0 {
         return None;
