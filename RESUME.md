@@ -69,14 +69,32 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   duration/resolution/fps for videos by parsing `ffmpeg -i` output
 - `decode_image` decodes PNG/JPEG/WebP/BMP/GIF/TIFF to RGBA8 with a 2048 px
   downscale cap and an mtime-aware 32-entry in-memory cache
-- `decode_video_frame` extracts a single frame at any timecode through the
-  bundled ffmpeg (accurate seek, RGBA pipe), downscales to 640 px, and caches
-  40 frames so scrubbing does not re-spawn ffmpeg for the same frame
+- `decode_video_frame` decodes through the Media Foundation SourceReader first
+  (one MTA worker, 6-session cache, forward read/seek) and falls back to the
+  bundled ffmpeg only when MF rejects the file; preview frames are downscaled
+  to 640 px and 40 frames are cached so scrubbing does not re-decode
 - Imported media becomes Image/Video layers fitted to the composition; the
   software compositor samples frames bilinearly with rotation support
 - ffmpeg is bundled as a Tauri resource (`src-tauri/resources/ffmpeg.exe`);
   CI downloads the LGPL static build. Local dev can set `OPENFLOW_FFMPEG` or
   place the exe at `src-tauri/resources/ffmpeg.exe` (also falls back to `PATH`)
+
+### ✅ Native media pipeline
+- `mf.rs`: Media Foundation SourceReader decodes H.264/HEVC MP4/MOV/MKV on a
+  dedicated MTA worker with a 6-session cache, forward read/seek and a 30 s
+  timeout; RGB32 output is pinned bottom-up (negative stride)
+- `mf_encode.rs` + `encoder.rs`: in-process H.264 export through the MF sink
+  writer (High profile, bottom-up BGRA) with an ffmpeg/libopenh264 fallback;
+  validated by CI run #35 (commit `0250565`)
+- `isobmff.rs`: focused ISO-BMFF demuxer for MP4/MOV covering H.264
+  (`avc1`/`avc3`) and HEVC (`hvc1`/`hev1`) with
+  stts/ctts/stss/stsc/stsz/stz2/stco/co64 sample tables, raw avcC/hvcC
+  parsing, decode-order sample access and keyframe seeking
+- `mkv.rs`: Matroska demuxer (EBML, SimpleBlock/BlockGroup, Xiph/EBML/fixed
+  lacing, Cues with a cluster-index fallback) exposing codec private data and
+  decode-order frames
+- The two demuxers are the foundation for the guaranteed-HEVC software
+  decoder that will replace ffmpeg entirely
 
 ### ✅ Video export / render queue
 - `crates/openflow-media/src/encoder.rs`: `VideoEncoder` streams raw RGBA8 into
@@ -117,10 +135,10 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   with optimistic updates and debounced saves
 
 ### ⏳ Not yet real
-- Full-motion playback still uses per-frame ffmpeg extraction — fine for
-  scrubbing but slow for sustained playback until streaming decoder lands;
-  RAF back-pressure (commit `945e42b`) prevents frame-queue buildup during
-  video playback: the compositor advances only when idle
+- Full-motion playback still decodes per requested frame (now through MF with
+  an ffmpeg fallback) rather than a streaming ring buffer; RAF back-pressure
+  (commit `945e42b`) prevents frame-queue buildup during video playback: the
+  compositor advances only when idle
 - `openflow-ml` ONNX inference is stubbed
 - GPU/wgpu renderer is still a scaffold (software path is used for preview
   and export)
@@ -143,14 +161,14 @@ it automatically; for local builds put a static `ffmpeg.exe` there (or set
 
 ## Next Steps (suggested order)
 
-1. **Export/render queue** — compose frames and encode to MP4 via the bundled
-   ffmpeg; the sidecar plumbing already exists
-2. **GPU preview rendering** — port the proven software passes to wgpu/WGSL for
-   real-time playback once footage decode exists
-3. **ML effects** — convert TFLite models from the APK to ONNX (`scripts/convert_models.py`),
-   run depth/roto inference and feed results into the effect pipeline
-4. **Streaming video decoder** — persistent ffmpeg process / ring buffer instead
-   of per-frame extraction for smooth playback
+1. **Guaranteed HEVC decode** — H.264 through the MF MFT and HEVC through the
+   MF MFT or bundled libde265 (LGPL, loaded from `libde265.dll` beside the
+   exe), plus YUV→RGBA conversion fed by the `isobmff`/`mkv` demuxers
+2. **Audio playback** — symphonia for AAC/MP3 decode plus a mixing pass
+3. **Remove ffmpeg** — delete the sidecar and `resources/ffmpeg.exe`, build
+   libde265 in CI and bundle it as a Tauri resource
+4. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
+5. **ML effects** — convert TFLite models from the APK to ONNX
 
 ## Architecture Decisions
 
