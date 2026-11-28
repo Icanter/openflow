@@ -213,9 +213,13 @@ impl Session {
             height = target_height;
         }
 
-        let stride = unsafe { output.GetUINT32(&MF_MT_DEFAULT_STRIDE) }
-            .map(|value| value as i32)
-            .unwrap_or((width as i32) * 4);
+        // Positive stride means top-down, negative bottom-up. RGB32's default
+        // is bottom-up, so assume a negative stride when the source reader does
+        // not report one; `copy_buffer` handles either sign.
+        let stride = match unsafe { output.GetUINT32(&MF_MT_DEFAULT_STRIDE) } {
+            Ok(0) | Err(_) => -((width as i32) * 4),
+            Ok(value) => value as i32,
+        };
         let fps = unsafe { output.GetUINT64(&MF_MT_FRAME_RATE) }
             .ok()
             .map(unpack_rate)

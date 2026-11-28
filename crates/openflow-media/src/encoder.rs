@@ -5,30 +5,32 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Stdio};
 use std::thread::JoinHandle;
 
-/// Streaming H.264/MP4 encoder backed by a bundled ffmpeg process.
+/// Streaming H.264/MP4 encoder.
 ///
-/// Frames are written to ffmpeg's stdin as raw RGBA8 so the compositor never
-/// has to round-trip through PNG or write intermediate files. ffmpeg muxes the
-/// result into an MP4 with a fast-start index so it plays while downloading.
+/// On Windows the preferred backend is the Media Foundation sink writer, which
+/// encodes in-process with the H.264 encoder built into the OS. If Media
+/// Foundation cannot open the output (unsupported resolution, missing encoder),
+/// the encoder falls back to the bundled ffmpeg process using `libopenh264`
+/// (BSD), which is present in the LGPL ffmpeg build.
 ///
-/// The shipped ffmpeg is the LGPL build, which does not contain the GPL
-/// `libx264` encoder. We therefore encode through `libopenh264` (BSD), which
-/// is present in both the LGPL and GPL variants. openh264 is rate-controlled
-/// rather than CRF-controlled, so the old CRF knob is mapped to a target
-/// bitrate based on resolution and frame rate.
+/// Frames are always RGBA8. The ffmpeg backend pipes them straight to stdin;
+/// the Media Foundation backend converts them to bottom-up BGRA in memory.
 pub struct VideoEncoder {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stderr: Option<JoinHandle<String>>,
+    backend: Backend,
     frame_len: usize,
     frames_written: u64,
-    finished: bool,
+}
+
+enum Backend {
+    Ffmpeg(FfmpegEncoder),
+    #[cfg(windows)]
+    MediaFoundation(crate::mf_encode::MfVideoEncoder),
 }
 
 impl VideoEncoder {
-    /// Spawn ffmpeg and prepare it to receive `width * height * 4` bytes per
-    /// frame at `fps`. `crf` is a quality hint (lower is better); `preset` is
-    /// accepted for API compatibility but has no openh264 equivalent.
+    /// Prepare an encoder that receives `width * height * 4` bytes per frame at
+    /// `fps`. `crf` is a quality hint (lower is better); `preset` is accepted
+    /// for API compatibility but has no effect on either backend.
     pub fn create(
         path: &Path,
         width: u32,
@@ -40,7 +42,91 @@ impl VideoEncoder {
         let width = width.max(2);
         let height = height.max(2);
         let fps = fps.max(1.0);
+        let frame_len = width as usize * height as usize * 4;
         let bitrate = target_bitrate(width, height, fps, crf);
+
+        // H.264 requires even dimensions. Odd project sizes keep the ffmpeg
+        // path, which pads with `scale=trunc(iw/2)*2:trunc(ih/2)*2`.
+        #[cfg(windows)]
+        if width % 2 == 0 && height % 2 == 0 {
+            match crate::mf_encode::MfVideoEncoder::create(path, width, height, fps, bitrate) {
+                Ok(encoder) => {
+                    return Ok(Self {
+                        backend: Backend::MediaFoundation(encoder),
+                        frame_len,
+                        frames_written: 0,
+                    });
+                }
+                Err(error) => {
+                    eprintln!("Media Foundation encoder unavailable ({error}); using ffmpeg");
+                }
+            }
+        }
+
+        let encoder = FfmpegEncoder::create(path, width, height, fps, bitrate)?;
+        Ok(Self {
+            backend: Backend::Ffmpeg(encoder),
+            frame_len,
+            frames_written: 0,
+        })
+    }
+
+    /// Write one RGBA8 frame. Must match the dimensions passed to `create`.
+    pub fn write_frame(&mut self, rgba: &[u8]) -> Result<()> {
+        if rgba.len() != self.frame_len {
+            return Err(anyhow!(
+                "expected {} bytes per frame, got {}",
+                self.frame_len,
+                rgba.len()
+            ));
+        }
+        match &mut self.backend {
+            Backend::Ffmpeg(encoder) => encoder.write_frame(rgba)?,
+            #[cfg(windows)]
+            Backend::MediaFoundation(encoder) => encoder.write_frame(rgba)?,
+        }
+        self.frames_written += 1;
+        Ok(())
+    }
+
+    /// Close the stream, finish the file, and surface any encoder error.
+    /// Returns the number of frames written.
+    pub fn finish(mut self) -> Result<u64> {
+        match &mut self.backend {
+            Backend::Ffmpeg(encoder) => encoder.finish()?,
+            #[cfg(windows)]
+            Backend::MediaFoundation(encoder) => encoder.finish()?,
+        }
+        Ok(self.frames_written)
+    }
+
+    /// Stop immediately (used for cancellation). The caller is responsible for
+    /// deleting the partial output file.
+    pub fn abort(mut self) {
+        match &mut self.backend {
+            Backend::Ffmpeg(encoder) => encoder.kill(),
+            #[cfg(windows)]
+            Backend::MediaFoundation(_) => {}
+        }
+    }
+}
+
+struct FfmpegEncoder {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stderr: Option<JoinHandle<String>>,
+    frame_len: usize,
+    finished: bool,
+}
+
+impl FfmpegEncoder {
+    fn create(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: f64,
+        bitrate: u64,
+    ) -> Result<Self> {
         let gop = (fps * 2.0).round().clamp(1.0, 600.0) as u32;
 
         let mut child = ffmpeg_command()
@@ -83,13 +169,11 @@ impl VideoEncoder {
             stdin,
             stderr,
             frame_len: width as usize * height as usize * 4,
-            frames_written: 0,
             finished: false,
         })
     }
 
-    /// Write one RGBA8 frame. Must match the dimensions passed to `create`.
-    pub fn write_frame(&mut self, rgba: &[u8]) -> Result<()> {
+    fn write_frame(&mut self, rgba: &[u8]) -> Result<()> {
         if rgba.len() != self.frame_len {
             return Err(anyhow!(
                 "expected {} bytes per frame, got {}",
@@ -104,13 +188,10 @@ impl VideoEncoder {
         stdin
             .write_all(rgba)
             .context("failed to write frame to ffmpeg")?;
-        self.frames_written += 1;
         Ok(())
     }
 
-    /// Close the pipe, wait for ffmpeg to finish the file, and surface any
-    /// encoder error. Returns the number of frames written.
-    pub fn finish(mut self) -> Result<u64> {
+    fn finish(&mut self) -> Result<()> {
         drop(self.stdin.take());
         let status = self.child.wait().context("failed to wait for ffmpeg")?;
         let stderr = self.take_stderr();
@@ -122,13 +203,7 @@ impl VideoEncoder {
                 stderr.trim()
             ));
         }
-        Ok(self.frames_written)
-    }
-
-    /// Kill the encoder immediately (used for cancellation). The caller is
-    /// responsible for deleting the partial output file.
-    pub fn abort(mut self) {
-        self.kill();
+        Ok(())
     }
 
     fn kill(&mut self) {
@@ -150,16 +225,16 @@ impl VideoEncoder {
     }
 }
 
-impl Drop for VideoEncoder {
+impl Drop for FfmpegEncoder {
     fn drop(&mut self) {
         self.kill();
     }
 }
 
-/// Map the old x264 CRF scale onto an openh264 target bitrate.
+/// Map the old x264 CRF scale onto a target bitrate.
 ///
 /// `crf` 18-28 is the useful range in the UI. Lower values spend more bits;
-/// the cap keeps openh264 from being asked for absurd rates on 4K output.
+/// the cap keeps the encoder from being asked for absurd rates on 4K output.
 fn target_bitrate(width: u32, height: u32, fps: f64, crf: u8) -> u64 {
     let bits_per_pixel = (0.30 - crf as f64 * 0.008).clamp(0.02, 0.30);
     let bits_per_second = width as f64 * height as f64 * fps * bits_per_pixel;
@@ -172,7 +247,7 @@ mod tests {
 
     #[test]
     fn rejects_wrong_frame_size() {
-        // Only exercises the dimension math, not a running ffmpeg process.
+        // Only exercises the dimension math, not a running encoder process.
         let frame_len = 4usize * 3 * 4;
         assert_eq!(frame_len, 48);
     }
