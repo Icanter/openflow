@@ -27,7 +27,7 @@ pub struct MediaInfo {
     pub fps: f64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
@@ -224,6 +224,13 @@ pub fn decode_video_frame(
         return Ok(frame);
     }
 
+    #[cfg(windows)]
+    if let Ok(image) = crate::native::decode_frame(path, time, target_width) {
+        let frame = Arc::new(image);
+        video_cache_insert(key, frame.clone());
+        return Ok(frame);
+    }
+
     let plan = plan_frame(path, time, target_width)?;
     let key = VideoCacheKey {
         path: path.to_path_buf(),
@@ -252,6 +259,11 @@ pub fn decode_video_frame_hq(
 
     #[cfg(windows)]
     if let Ok(image) = crate::mf::decode_frame(path, time, target_width) {
+        return Ok(Arc::new(image));
+    }
+
+    #[cfg(windows)]
+    if let Ok(image) = crate::native::decode_frame(path, time, target_width) {
         return Ok(Arc::new(image));
     }
 
@@ -362,6 +374,17 @@ fn probe_video(path: &Path) -> Result<MediaInfo> {
         if let Some(info) = cache.get(path) {
             return Ok(info.clone());
         }
+    }
+
+    #[cfg(windows)]
+    if let Some(info) = crate::native::probe(path) {
+        if let Ok(mut cache) = PROBE_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+        {
+            cache.insert(path.to_path_buf(), info.clone());
+        }
+        return Ok(info);
     }
 
     let output = ffmpeg_command()

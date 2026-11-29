@@ -14,6 +14,9 @@ src-tauri/gen/
 # Bundled ffmpeg binary (downloaded in CI, not committed)
 src-tauri/resources/ffmpeg.exe
 
+# Bundled libde265 DLL (built in CI, not committed)
+src-tauri/resources/libde265.dll
+
 # Python
 __pycache__/
 *.pyc

@@ -93,8 +93,21 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
 - `mkv.rs`: Matroska demuxer (EBML, SimpleBlock/BlockGroup, Xiph/EBML/fixed
   lacing, Cues with a cluster-index fallback) exposing codec private data and
   decode-order frames
-- The two demuxers are the foundation for the guaranteed-HEVC software
-  decoder that will replace ffmpeg entirely
+- `yuv.rs`: planar YUV→RGBA8 conversion with BT.601/BT.709/BT.2020,
+  limited/full range, 8/10/12-bit samples and a box-filter downscale that
+  converts directly at preview size
+- `de265.rs`: libde265 loaded at runtime from `OPENFLOW_LIBDE265`, the exe
+  folder or `resources/libde265.dll`; feeds NAL units with presentation
+  timestamps so reordered HEVC frames match the requested time; 4 worker
+  threads per decoder
+- `native.rs`: software HEVC sessions over `isobmff`/`mkv` with keyframe
+  seeking, forward decode, a 3-session cache and a 60 s timeout. The decoder
+  order is now Media Foundation → bundled libde265 → ffmpeg; metadata probing
+  also uses the native demuxers before ffmpeg
+- CI builds libde265 v1.1.3 with a static MSVC runtime and bundles
+  `resources/libde265.dll` plus the LGPL license text as Tauri resources
+- The two demuxers plus libde265 are the guaranteed-HEVC path that lets
+  ffmpeg be removed once audio decode lands
 
 ### ✅ Video export / render queue
 - `crates/openflow-media/src/encoder.rs`: `VideoEncoder` streams raw RGBA8 into
@@ -159,16 +172,18 @@ Rust stable toolchain is required (`rustup default stable`).
 it automatically; for local builds put a static `ffmpeg.exe` there (or set
 `OPENFLOW_FFMPEG`). Without it, videos still import but render placeholders.
 
+**libde265:** the guaranteed HEVC decoder is `src-tauri/resources/libde265.dll`.
+CI builds it automatically. For local dev set `OPENFLOW_LIBDE265` to the DLL
+path or place it at `src-tauri/resources/libde265.dll`; without it, HEVC falls
+back to Media Foundation (and then ffmpeg).
+
 ## Next Steps (suggested order)
 
-1. **Guaranteed HEVC decode** — H.264 through the MF MFT and HEVC through the
-   MF MFT or bundled libde265 (LGPL, loaded from `libde265.dll` beside the
-   exe), plus YUV→RGBA conversion fed by the `isobmff`/`mkv` demuxers
-2. **Audio playback** — symphonia for AAC/MP3 decode plus a mixing pass
-3. **Remove ffmpeg** — delete the sidecar and `resources/ffmpeg.exe`, build
-   libde265 in CI and bundle it as a Tauri resource
-4. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
-5. **ML effects** — convert TFLite models from the APK to ONNX
+1. **Audio playback** — symphonia for AAC/MP3 decode plus a mixing pass
+2. **Remove ffmpeg** — delete the sidecar and `resources/ffmpeg.exe`, keep the
+   libde265 DLL as the only bundled codec, and shrink the installer to ~25 MB
+3. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
+4. **ML effects** — convert TFLite models from the APK to ONNX
 
 ## Architecture Decisions
 

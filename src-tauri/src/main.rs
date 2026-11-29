@@ -721,6 +721,29 @@ fn main() {
             if let Some(path) = candidates.into_iter().find(|path| path.exists()) {
                 openflow_media::set_ffmpeg_path(path);
             }
+
+            let mut libde265: Vec<std::path::PathBuf> = Vec::new();
+            if let Ok(path) = std::env::var("OPENFLOW_LIBDE265") {
+                libde265.push(std::path::PathBuf::from(path));
+            }
+            if let Ok(dir) = app.path().resource_dir() {
+                libde265.push(dir.join("resources").join("libde265.dll"));
+                libde265.push(dir.join("libde265.dll"));
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    libde265.push(dir.join("resources").join("libde265.dll"));
+                    libde265.push(dir.join("libde265.dll"));
+                }
+            }
+            libde265.push(
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("resources")
+                    .join("libde265.dll"),
+            );
+            if let Some(path) = libde265.into_iter().find(|path| path.exists()) {
+                openflow_media::de265::set_library_path(path);
+            }
             Ok(())
         })
         .manage(AppState {

@@ -37,7 +37,9 @@
       "icons/icon.ico"
     ],
     "resources": [
-      "resources/ffmpeg.exe"
+      "resources/ffmpeg.exe",
+      "resources/libde265.dll",
+      "resources/libde265-LICENSE.txt"
     ]
   }
 }
