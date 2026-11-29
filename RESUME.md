@@ -12,7 +12,9 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
 
 ### ✅ Working
 - Rust workspace: `openflow-core`, `openflow-gpu`, `openflow-ml`, `openflow-media`, `src-tauri`
-- Tauri 2.0 app builds and produces installers (MSI ~3.6 MB, NSIS ~2.4 MB)
+- Tauri 2.0 app builds and produces installers (currently ~50 MB each because
+  the bundled `ffmpeg.exe` is 132 MB uncompressed; removing ffmpeg is the last
+  step of the native-media plan). The bundled `libde265.dll` is only 0.5 MB
 - After Effects–style UI: project panel, viewer canvas, transport bar, timeline,
   effect controls, effects & presets panel
 - **Project creation modal**: on splash screen, click "New Project" to pick a preset
@@ -60,7 +62,7 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   `data:image/png` URL; the viewer requests 960 px-wide previews with a
   40 ms trailing throttle, stale-response dropping, and RAF back-pressure
 - Type-checked locally via a linker-free scratch harness (no MSVC on the dev
-  machine); real build validated by CI (run #32 green, commit `883ba75`)
+  machine); real build validated by CI (run #37 green, commit `1975929`)
 
 ### ✅ Media import & video decode
 - Tauri dialog plugin opens a native picker from the project panel `+` button
