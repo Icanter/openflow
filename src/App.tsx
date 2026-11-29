@@ -90,9 +90,9 @@ interface KeyframePatch {
 type ExportQuality = "high" | "balanced" | "web";
 
 const EXPORT_QUALITY: Record<ExportQuality, { crf: number; preset: string; label: string }> = {
-  high: { crf: 16, preset: "slow", label: "High — CRF 16" },
-  balanced: { crf: 20, preset: "medium", label: "Balanced — CRF 20" },
-  web: { crf: 26, preset: "veryfast", label: "Web — CRF 26" },
+  high: { crf: 16, preset: "slow", label: "High quality" },
+  balanced: { crf: 20, preset: "medium", label: "Balanced" },
+  web: { crf: 26, preset: "veryfast", label: "Smaller file" },
 };
 
 interface ExportProgress {
@@ -1560,10 +1560,10 @@ function App() {
                       key={key}
                       className={`quality-btn ${exportQuality === key ? "active" : ""}`}
                       onClick={() => setExportQuality(key)}
-                      title={`${q.label}: CRF ${q.crf}, preset ${q.preset}`}
+                      title={`${q.label}: H.264 encoded by Windows Media Foundation`}
                     >
                       <span className="quality-label">{q.label}</span>
-                      <span className="quality-meta">CRF {q.crf} · {q.preset}</span>
+                      <span className="quality-meta">H.264 · MP4</span>
                     </button>
                   ))}
                 </div>

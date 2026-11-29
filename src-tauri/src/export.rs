@@ -123,7 +123,8 @@ pub async fn choose_export_path(
     }
 }
 
-/// Render the whole composition to an H.264 MP4 through the bundled ffmpeg.
+/// Render the whole composition to an H.264 MP4 with the in-process Media
+/// Foundation encoder.
 ///
 /// Rendering and encoding both happen off the UI thread. Progress is emitted
 /// as `export-progress` events and the render can be stopped with

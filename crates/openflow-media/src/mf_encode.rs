@@ -1,7 +1,7 @@
 //! In-process H.264/MP4 encoding through Windows Media Foundation.
 //!
-//! Media Foundation ships with Windows, so exports no longer need a bundled
-//! ffmpeg process. The sink writer accepts RGBA frames (converted to bottom-up
+//! Media Foundation ships with Windows, so exports no longer need an external
+//! encoder process. The sink writer accepts RGBA frames (converted to bottom-up
 //! BGRA here), inserts the OS colour converter, and encodes with the built-in
 //! H.264 encoder MFT.
 //!
@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 use windows::core::{GUID, HSTRING};
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncH264VProfile_High, IMFAttributes, IMFByteStream, IMFMediaType, IMFSample, IMFSinkWriter,
+    eAVEncH264VProfile_High, IMFAttributes, IMFByteStream, IMFMediaType, IMFSinkWriter,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
     MFMediaType_Video, MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32,
     MFVideoInterlace_Progressive, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
@@ -25,8 +25,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 /// Streaming H.264/MP4 encoder backed by the Windows Media Foundation sink
-/// writer. The public surface mirrors the ffmpeg encoder so the export job can
-/// use either backend.
+/// writer.
 pub struct MfVideoEncoder {
     writer: IMFSinkWriter,
     stream: u32,
@@ -40,8 +39,7 @@ pub struct MfVideoEncoder {
 impl MfVideoEncoder {
     /// Open an MP4 sink writer and configure an RGB32 input feeding the H.264
     /// encoder. Returns an error when Media Foundation is unavailable or the
-    /// requested resolution/codec is unsupported; the caller then falls back to
-    /// ffmpeg.
+    /// requested resolution/codec is unsupported.
     pub fn create(path: &Path, width: u32, height: u32, fps: f64, bitrate: u64) -> Result<Self> {
         ensure_com();
         ensure_platform()?;

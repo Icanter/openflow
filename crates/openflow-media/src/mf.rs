@@ -1,7 +1,7 @@
 //! In-process video decoding through Windows Media Foundation.
 //!
 //! Media Foundation ships with Windows, so MP4/MOV (and, on Windows 10+, MKV)
-//! footage can be decoded without spawning an ffmpeg process. All COM objects
+//! footage can be decoded without an external process. All COM objects
 //! live on one worker thread: `IMFSourceReader` is apartment-bound, and keeping
 //! it off the caller's thread means the rest of the media crate never needs an
 //! `unsafe impl Send`.
@@ -9,7 +9,7 @@
 //! The source reader is asked for RGB32 frames at the preview size, which lets
 //! Media Foundation's video processor handle colour conversion and scaling.
 //! When that negotiation fails (unusual pixel formats, missing codecs) the
-//! caller falls back to the ffmpeg path in [`crate::decoder`].
+//! caller falls back to the software decoder in [`crate::native`].
 
 use crate::decoder::DecodedImage;
 use anyhow::{anyhow, Result};
@@ -48,7 +48,7 @@ static WORKER: OnceLock<Option<Sender<Request>>> = OnceLock::new();
 /// Decode one frame at `time` (seconds) without spawning a process.
 ///
 /// Returns an error when Media Foundation cannot open the file or negotiate an
-/// RGB output type; callers are expected to fall back to ffmpeg in that case.
+/// RGB output type; callers are expected to fall back to the software decoder.
 pub fn decode_frame(path: &Path, time: f64, max_width: u32) -> Result<DecodedImage> {
     let slot = WORKER.get_or_init(start_worker);
     let Some(sender) = slot else {
@@ -313,8 +313,8 @@ impl Session {
         }
 
         // Past the end of the stream, show the last decoded frame rather than
-        // failing (the caller would otherwise spawn ffmpeg for a frame that
-        // does not exist).
+        // failing (the caller would otherwise run the software decoder for a
+        // frame that does not exist).
         let frame = best
             .or(previous)
             .ok_or_else(|| anyhow!("Media Foundation returned no frame"))?;

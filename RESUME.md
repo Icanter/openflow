@@ -12,9 +12,9 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
 
 ### ✅ Working
 - Rust workspace: `openflow-core`, `openflow-gpu`, `openflow-ml`, `openflow-media`, `src-tauri`
-- Tauri 2.0 app builds and produces installers (currently ~50 MB each because
-  the bundled `ffmpeg.exe` is 132 MB uncompressed; removing ffmpeg is the last
-  step of the native-media plan). The bundled `libde265.dll` is only 0.5 MB
+- Tauri 2.0 app builds and produces installers. ffmpeg is gone: the only bundled
+  codec is `libde265.dll` (0.5 MB), which takes the installers well under the
+  25 MB target (final numbers in the CI artifact)
 - After Effects–style UI: project panel, viewer canvas, transport bar, timeline,
   effect controls, effects & presets panel
 - **Project creation modal**: on splash screen, click "New Project" to pick a preset
@@ -68,26 +68,26 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
 - Tauri dialog plugin opens a native picker from the project panel `+` button
   or the Add Layer menu (`Import Media…`)
 - `openflow-media::probe` reports real dimensions for images and real
-  duration/resolution/fps for videos by parsing `ffmpeg -i` output
+  duration/resolution/fps for videos through the native MP4/MOV/MKV demuxers
 - `decode_image` decodes PNG/JPEG/WebP/BMP/GIF/TIFF to RGBA8 with a 2048 px
   downscale cap and an mtime-aware 32-entry in-memory cache
 - `decode_video_frame` decodes through the Media Foundation SourceReader first
   (one MTA worker, 6-session cache, forward read/seek) and falls back to the
-  bundled ffmpeg only when MF rejects the file; preview frames are downscaled
-  to 640 px and 40 frames are cached so scrubbing does not re-decode
+  bundled software HEVC decoder; preview frames are downscaled to 640 px and
+  40 frames are cached so scrubbing does not re-decode
 - Imported media becomes Image/Video layers fitted to the composition; the
   software compositor samples frames bilinearly with rotation support
-- ffmpeg is bundled as a Tauri resource (`src-tauri/resources/ffmpeg.exe`);
-  CI downloads the LGPL static build. Local dev can set `OPENFLOW_FFMPEG` or
-  place the exe at `src-tauri/resources/ffmpeg.exe` (also falls back to `PATH`)
+- Supported containers are MP4/MOV/MKV with H.264 or HEVC; the picker only
+  offers those, and everything is decoded in-process (no external executables)
 
 ### ✅ Native media pipeline
 - `mf.rs`: Media Foundation SourceReader decodes H.264/HEVC MP4/MOV/MKV on a
   dedicated MTA worker with a 6-session cache, forward read/seek and a 30 s
   timeout; RGB32 output is pinned bottom-up (negative stride)
 - `mf_encode.rs` + `encoder.rs`: in-process H.264 export through the MF sink
-  writer (High profile, bottom-up BGRA) with an ffmpeg/libopenh264 fallback;
-  validated by CI run #35 (commit `0250565`)
+  writer (High profile, bottom-up BGRA); odd dimensions are cropped to even
+  instead of falling back to an external encoder; validated by CI run #35
+  (commit `0250565`)
 - `isobmff.rs`: focused ISO-BMFF demuxer for MP4/MOV covering H.264
   (`avc1`/`avc3`) and HEVC (`hvc1`/`hev1`) with
   stts/ctts/stss/stsc/stsz/stz2/stco/co64 sample tables, raw avcC/hvcC
@@ -103,20 +103,20 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   timestamps so reordered HEVC frames match the requested time; 4 worker
   threads per decoder
 - `native.rs`: software HEVC sessions over `isobmff`/`mkv` with keyframe
-  seeking, forward decode, a 3-session cache and a 60 s timeout. The decoder
-  order is now Media Foundation → bundled libde265 → ffmpeg; metadata probing
-  also uses the native demuxers before ffmpeg
+  seeking, forward decode, a 3-session cache and a 60 s timeout. Decode order
+  is Media Foundation → bundled libde265; metadata probing uses the native
+  demuxers directly
 - CI builds libde265 v1.1.3 with a static MSVC runtime and bundles
   `resources/libde265.dll` plus the LGPL license text as Tauri resources
-- The two demuxers plus libde265 are the guaranteed-HEVC path that lets
-  ffmpeg be removed once audio decode lands
+- No external media executable is bundled or downloaded any more: the
+  installer carries only `libde265.dll` (0.5 MB)
 
 ### ✅ Video export / render queue
 - `crates/openflow-media/src/encoder.rs`: `VideoEncoder` streams raw RGBA8 into
-  a spawned ffmpeg process (libx264 + fast-start MP4 mux). Constructor takes
-  `(path, width, height, fps, crf, preset)`; `write_frame()` writes one plane;
-  `finish()` waits and returns frame count; `abort()` kills the child.
-  Drop impl is cancel-safe.
+  the Media Foundation sink writer (H.264 + MP4). Constructor takes
+  `(path, width, height, fps, crf, preset)`; `write_frame()` writes one frame;
+  `finish()` finalizes and returns the frame count; `abort()` drops the partial
+  file. Drop impl is cancel-safe.
 - `decode_video_frame_hq()` in decoder: uncached HQ path up to 2048 px wide,
   reused by the exporter so output resolution is independent of the preview
   cache width
@@ -130,9 +130,9 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   `export_frame`, `cancel_export`; progress emitted as `export-progress`
   events with `{frame, total, phase, width, height, output}` payload
 - Frontend: Export button (⬇) in Project panel header; modal with output path
-  input, quality presets (High CRF 16/slow · Balanced CRF 20/medium · Web
-  CRF 26/veryfast), resolution scale slider (0.1–2.0×), animated progress
-  bar, recent-jobs history list, Cancel button during render
+  input, quality presets (High quality · Balanced · Smaller file), resolution
+  scale slider (0.1–2.0×), animated progress bar, recent-jobs history list,
+  Cancel button during render
 
 ### ✅ Real text rendering
 - `crates/openflow-gpu/src/text.rs` rasterizes real glyphs with the pure-Rust
@@ -150,10 +150,11 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   with optimistic updates and debounced saves
 
 ### ⏳ Not yet real
-- Full-motion playback still decodes per requested frame (now through MF with
-  an ffmpeg fallback) rather than a streaming ring buffer; RAF back-pressure
-  (commit `945e42b`) prevents frame-queue buildup during video playback: the
-  compositor advances only when idle
+- Full-motion playback still decodes per requested frame (now through MF or the
+  bundled software HEVC decoder) rather than a streaming ring buffer; RAF
+  back-pressure (commit `945e42b`) prevents frame-queue buildup during video
+  playback: the compositor advances only when idle
+- Audio playback is not implemented; Audio layers render as dashed bounds
 - `openflow-ml` ONNX inference is stubbed
 - GPU/wgpu renderer is still a scaffold (software path is used for preview
   and export)
@@ -170,22 +171,17 @@ npm run tauri build    # release installers (target/release/bundle/...)
 
 Rust stable toolchain is required (`rustup default stable`).
 
-**ffmpeg:** release builds bundle `src-tauri/resources/ffmpeg.exe`. CI downloads
-it automatically; for local builds put a static `ffmpeg.exe` there (or set
-`OPENFLOW_FFMPEG`). Without it, videos still import but render placeholders.
-
 **libde265:** the guaranteed HEVC decoder is `src-tauri/resources/libde265.dll`.
 CI builds it automatically. For local dev set `OPENFLOW_LIBDE265` to the DLL
 path or place it at `src-tauri/resources/libde265.dll`; without it, HEVC falls
-back to Media Foundation (and then ffmpeg).
+back to Media Foundation (and then reports a decode error).
 
 ## Next Steps (suggested order)
 
-1. **Audio playback** — symphonia for AAC/MP3 decode plus a mixing pass
-2. **Remove ffmpeg** — delete the sidecar and `resources/ffmpeg.exe`, keep the
-   libde265 DLL as the only bundled codec, and shrink the installer to ~25 MB
-3. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
-4. **ML effects** — convert TFLite models from the APK to ONNX
+1. **Audio playback** — symphonia for AAC/MP3 decode plus a mixing pass, then
+   wire Audio layers into the transport
+2. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
+3. **ML effects** — convert TFLite models from the APK to ONNX
 
 ## Architecture Decisions
 

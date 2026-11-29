@@ -609,8 +609,8 @@ async fn render_frame_command(
         guard.as_ref().ok_or("No project loaded")?.clone()
     };
 
-    // Rasterizing (and possibly spawning ffmpeg for video layers) is blocking,
-    // so run it off the UI thread.
+    // Rasterizing (including video decode) is blocking, so run it off the UI
+    // thread.
     tokio::task::spawn_blocking(move || {
         render_frame_scaled(&project, time_seconds, max_width).map_err(|e| e.to_string())
     })
@@ -633,11 +633,11 @@ async fn import_media(
             "Media files",
             &[
                 "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "mp4", "mov", "mkv",
-                "webm", "avi", "m4v", "wmv",
+                "m4v",
             ],
         )
         .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"])
-        .add_filter("Videos", &["mp4", "mov", "mkv", "webm", "avi", "m4v", "wmv"])
+        .add_filter("Videos", &["mp4", "mov", "mkv", "m4v"])
         .pick_file(move |picked| {
             let _ = tx.send(picked);
         });
@@ -696,32 +696,6 @@ fn main() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-            if let Ok(path) = std::env::var("OPENFLOW_FFMPEG") {
-                candidates.push(std::path::PathBuf::from(path));
-            }
-            if let Ok(dir) = app.path().resource_dir() {
-                candidates.push(dir.join("resources").join("ffmpeg.exe"));
-                candidates.push(dir.join("ffmpeg.exe"));
-            }
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(dir) = exe.parent() {
-                    candidates.push(dir.join("resources").join("ffmpeg.exe"));
-                    candidates.push(dir.join("ffmpeg.exe"));
-                }
-            }
-            candidates.push(
-                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("resources")
-                    .join("ffmpeg.exe"),
-            );
-            if let Ok(cwd) = std::env::current_dir() {
-                candidates.push(cwd.join("src-tauri").join("resources").join("ffmpeg.exe"));
-            }
-            if let Some(path) = candidates.into_iter().find(|path| path.exists()) {
-                openflow_media::set_ffmpeg_path(path);
-            }
-
             let mut libde265: Vec<std::path::PathBuf> = Vec::new();
             if let Ok(path) = std::env::var("OPENFLOW_LIBDE265") {
                 libde265.push(std::path::PathBuf::from(path));

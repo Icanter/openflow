@@ -6,7 +6,7 @@ Layer-based video editor — Rust backend (Tauri 2.0) + Web frontend, built via 
 - **Rust core** (`crates/openflow-core`): timeline, layers, keyframes, project I/O
 - **GPU** (`crates/openflow-gpu`): wgpu compute shaders (WGSL)
 - **ML** (`crates/openflow-ml`): ONNX inference (depth/roto) — models converted from reference APK
-- **Media** (`crates/openflow-media`): FFmpeg decode/encode
+- **Media** (`crates/openflow-media`): native H.264/HEVC decode (Media Foundation + bundled libde265) and in-process H.264 export; no external executables
 - **Frontend** (`src/`): React + TypeScript + Vite
 - **Backend** (`src-tauri/`): Tauri 2.0 commands
 
