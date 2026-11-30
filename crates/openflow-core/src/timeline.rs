@@ -1,5 +1,3 @@
-use crate::types::*;
-
 pub struct Timeline {
     pub current_time: f64,
     pub playing: bool,

@@ -115,8 +115,8 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
 - `crates/openflow-media/src/encoder.rs`: `VideoEncoder` streams raw RGBA8 into
   the Media Foundation sink writer (H.264 + MP4). Constructor takes
   `(path, width, height, fps, crf, preset)`; `write_frame()` writes one frame;
-  `finish()` finalizes and returns the frame count; `abort()` drops the partial
-  file. Drop impl is cancel-safe.
+  `finish()` finalizes and returns the frame count; `abort()` releases the
+  writer so the caller can delete the partial file. Drop impl is cancel-safe.
 - `decode_video_frame_hq()` in decoder: uncached HQ path up to 2048 px wide,
   reused by the exporter so output resolution is independent of the preview
   cache width
