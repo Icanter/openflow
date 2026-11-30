@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::Sample;
 
 /// One decoded clip positioned on the timeline.
 struct Clip {
@@ -183,7 +182,7 @@ fn fill<T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>>(
     let out_channels = out_channels.max(1);
     let Ok(mut state) = shared.try_lock() else {
         for sample in data.iter_mut() {
-            *sample = T::from_sample(0.0f32);
+            *sample = <T as cpal::Sample>::from_sample(0.0f32);
         }
         return;
     };
@@ -215,7 +214,7 @@ fn fill<T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>>(
                     1 => right,
                     _ => (left + right) * 0.5,
                 };
-                *sample = T::from_sample(value);
+                *sample = <T as cpal::Sample>::from_sample(value);
             }
         }
     }
