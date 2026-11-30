@@ -111,13 +111,6 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
 - No external media executable is bundled or downloaded any more: the
   installer carries only `libde265.dll` (0.5 MB)
 
-### ✅ Audio playback
-- `crates/openflow-media/src/audio.rs`: symphonia decoder (`decode_audio_file`,
-  `probe_audio_duration`, `is_audio_path`); returns interleaved `f32` and caps
-  each file at 300 s
-- `src-tauri/src/audio.rs`: cpal output thread + timeline mixer; commands
-  `audio_sync`, `audio_play`, `audio_pause`, `audio_seek`, `audio_position`
-
 ### ✅ Video export / render queue
 - `crates/openflow-media/src/encoder.rs`: `VideoEncoder` streams raw RGBA8 into
   the Media Foundation sink writer (H.264 + MP4). Constructor takes
