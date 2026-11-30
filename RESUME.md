@@ -111,6 +111,13 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
 - No external media executable is bundled or downloaded any more: the
   installer carries only `libde265.dll` (0.5 MB)
 
+### ✅ Audio playback
+- `crates/openflow-media/src/audio.rs`: symphonia decoder (`decode_audio_file`,
+  `probe_audio_duration`, `is_audio_path`); returns interleaved `f32` and caps
+  each file at 300 s
+- `src-tauri/src/audio.rs`: cpal output thread + timeline mixer; commands
+  `audio_sync`, `audio_play`, `audio_pause`, `audio_seek`, `audio_position`
+
 ### ✅ Video export / render queue
 - `crates/openflow-media/src/encoder.rs`: `VideoEncoder` streams raw RGBA8 into
   the Media Foundation sink writer (H.264 + MP4). Constructor takes
@@ -149,12 +156,28 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
 - Properties panel gains a Text section (content textarea, font size, color)
   with optimistic updates and debounced saves
 
+### ✅ Audio playback
+- `crates/openflow-media/src/audio.rs` decodes the first audio track of a
+  media file with the pure-Rust `symphonia` crate (AAC, MP3, Vorbis, FLAC, ALAC,
+  ADPCM, PCM inside MP4/MOV/MKV plus MP3/WAV/M4A/AAC/FLAC/OGG/MKA files)
+- `src-tauri/src/audio.rs` mixes decoded clips on a dedicated `cpal` thread
+  (WASAPI on Windows); a `cpal::Stream` is not `Send`, so it never leaves that
+  thread and the handle stored in Tauri state is just an `mpsc::Sender`
+- Audio layers and the audio track of Video layers are mixed; the mixer wraps
+  at composition duration and follows play/pause/seek from the transport
+- Import now accepts audio files and creates an Audio layer sized from the
+  container's `n_frames`/sample rate
+- Decoding is capped at 300 s per file and runs on `spawn_blocking` so the UI
+  stays responsive; only the first audio track is used
+
 ### ⏳ Not yet real
 - Full-motion playback still decodes per requested frame (now through MF or the
   bundled software HEVC decoder) rather than a streaming ring buffer; RAF
   back-pressure (commit `945e42b`) prevents frame-queue buildup during video
   playback: the compositor advances only when idle
-- Audio playback is not implemented; Audio layers render as dashed bounds
+- Audio uses its own device clock, so heavy video decode can drift the preview
+  picture from the sound; a future pass can drive the playhead from
+  `audio_position`
 - `openflow-ml` ONNX inference is stubbed
 - GPU/wgpu renderer is still a scaffold (software path is used for preview
   and export)
@@ -178,8 +201,8 @@ back to Media Foundation (and then reports a decode error).
 
 ## Next Steps (suggested order)
 
-1. **Audio playback** — symphonia for AAC/MP3 decode plus a mixing pass, then
-   wire Audio layers into the transport
+1. **Audio/video clock sync** — drive the preview playhead from
+   `audio_position` so long comps stay in sync under heavy decode
 2. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
 3. **ML effects** — convert TFLite models from the APK to ONNX
 

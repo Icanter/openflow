@@ -11,6 +11,7 @@ use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
+mod audio;
 mod export;
 
 // ─── App State ───────────────────────────────────────────────────────────────
@@ -633,11 +634,12 @@ async fn import_media(
             "Media files",
             &[
                 "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "mp4", "mov", "mkv",
-                "m4v",
+                "m4v", "mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "mka",
             ],
         )
         .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"])
         .add_filter("Videos", &["mp4", "mov", "mkv", "m4v"])
+        .add_filter("Audio", &["mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "mka"])
         .pick_file(move |picked| {
             let _ = tx.send(picked);
         });
@@ -656,33 +658,46 @@ async fn import_media(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Imported Media".to_string());
     let is_video = openflow_media::is_video_path(&path);
+    let is_audio = openflow_media::audio::is_audio_path(&path);
     let layer_type = if is_video {
         LayerType::Video
+    } else if is_audio {
+        LayerType::Audio
     } else {
         LayerType::Image
     };
     let mut layer = Layer::new(&name, layer_type);
     layer.media_path = Some(path.to_string_lossy().to_string());
 
-    let info = openflow_media::probe(&path).unwrap_or(openflow_media::MediaInfo {
-        width: 1920,
-        height: 1080,
-        duration: 5.0,
-        fps: 30.0,
-    });
-
     let comp_w = project.composition.width.max(1) as f64;
     let comp_h = project.composition.height.max(1) as f64;
-    let fit = (comp_w / info.width.max(1) as f64).min(comp_h / info.height.max(1) as f64);
-    layer.width = info.width.max(1) as f64 * fit;
-    layer.height = info.height.max(1) as f64 * fit;
-    layer.x = comp_w / 2.0;
-    layer.y = comp_h / 2.0;
-    layer.duration = if is_video {
-        info.duration.clamp(0.1, project.composition.duration.max(0.1))
+
+    if is_audio {
+        let duration = openflow_media::audio::probe_audio_duration(&path).unwrap_or(5.0);
+        layer.width = comp_w * 0.6;
+        layer.height = 40.0;
+        layer.x = comp_w / 2.0;
+        layer.y = comp_h / 2.0;
+        layer.duration = duration.clamp(0.1, project.composition.duration.max(0.1));
     } else {
-        project.composition.duration
-    };
+        let info = openflow_media::probe(&path).unwrap_or(openflow_media::MediaInfo {
+            width: 1920,
+            height: 1080,
+            duration: 5.0,
+            fps: 30.0,
+        });
+
+        let fit = (comp_w / info.width.max(1) as f64).min(comp_h / info.height.max(1) as f64);
+        layer.width = info.width.max(1) as f64 * fit;
+        layer.height = info.height.max(1) as f64 * fit;
+        layer.x = comp_w / 2.0;
+        layer.y = comp_h / 2.0;
+        layer.duration = if is_video {
+            info.duration.clamp(0.1, project.composition.duration.max(0.1))
+        } else {
+            project.composition.duration
+        };
+    }
 
     project.add_layer(layer.clone());
     project.touch();
@@ -725,6 +740,7 @@ fn main() {
             timeline: Mutex::new(Timeline::new()),
         })
         .manage(export::ExportState::default())
+        .manage(audio::AudioState::default())
         .invoke_handler(tauri::generate_handler![
             new_project,
             get_project,
@@ -751,6 +767,11 @@ fn main() {
             export::export_video,
             export::export_frame,
             export::cancel_export,
+            audio::audio_sync,
+            audio::audio_play,
+            audio::audio_pause,
+            audio::audio_seek,
+            audio::audio_position,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

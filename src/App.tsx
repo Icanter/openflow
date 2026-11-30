@@ -60,6 +60,12 @@ interface Project {
   layers: Layer[];
   effects: ActiveEffect[];
 }
+interface AudioClipSpec {
+  path: string;
+  start: number;
+  duration: number;
+  gain: number;
+}
 interface EvaluatedTransform {
   x: number; y: number;
   scaleX: number; scaleY: number;
@@ -330,6 +336,8 @@ function App() {
   const _canvasRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef(0);
   const playingRef = useRef(false);
+  // Signature of the clips currently decoded by the Rust audio engine.
+  const audioSigRef = useRef("");
   // Preview frame cache + request bookkeeping. Declared early so project
   // mutations can invalidate cached/in-flight frames.
   const frameCacheRef = useRef(new Map<number, string>());
@@ -350,6 +358,28 @@ function App() {
   frameRef.current = currentFrame;
   playingRef.current = playing;
 
+  // Audio layers, plus the audio track of video layers, feed the preview mixer.
+  const buildAudioClips = useCallback((): AudioClipSpec[] => {
+    const clips: AudioClipSpec[] = [];
+    for (const layer of layers) {
+      if (!layer.enabled || !layer.mediaPath) continue;
+      if (layer.layerType !== "Audio" && layer.layerType !== "Video") continue;
+      clips.push({
+        path: layer.mediaPath,
+        start: layer.startTime,
+        duration: layer.duration,
+        gain: 1,
+      });
+    }
+    return clips;
+  }, [layers]);
+
+  // Keep the mixer paused whenever the transport is not playing (project load,
+  // modal close, etc.). Starting playback is handled in `togglePlay`.
+  useEffect(() => {
+    if (!playing) invoke("audio_pause").catch(() => {});
+  }, [playing]);
+
   const flashStatus = useCallback((message: string) => {
     setStatus(message);
     window.setTimeout(() => setStatus(""), 2200);
@@ -363,6 +393,7 @@ function App() {
     frameCacheRef.current.clear();
     lastFrameRef.current = -1;
     previewSeqRef.current += 1;
+    audioSigRef.current = "";
   }, []);
 
   const refresh = useCallback(async () => {
@@ -431,19 +462,32 @@ function App() {
     try {
       setPlaying(next);
       await invoke("set_playing", { playing: next });
-      if (!next) {
+      if (next) {
+        const clips = buildAudioClips();
+        const sig = JSON.stringify(clips);
+        if (sig !== audioSigRef.current) {
+          await invoke("audio_sync", { clips });
+          audioSigRef.current = sig;
+        }
+        await invoke("audio_play", {
+          from: frameRef.current / fps,
+          duration: project.composition.duration,
+        });
+      } else {
+        await invoke("audio_pause");
         await invoke("seek", { time: frameRef.current / fps });
       }
     } catch (e) {
       console.error(e);
     }
-  }, [project, fps]);
+  }, [project, fps, buildAudioClips]);
 
   const pauseBackend = useCallback(() => {
     if (playingRef.current) {
       setPlaying(false);
       invoke("set_playing", { playing: false }).catch(console.error);
     }
+    invoke("audio_pause").catch(() => {});
     // Cancel any in-flight render so scrubbing is instant.
     renderingRef.current = false;
     if (pendingRenderRef.current !== null) {
@@ -458,6 +502,7 @@ function App() {
     if (frameRef.current === clamped) return;
     setCurrentFrame(clamped);
     invoke("seek", { time: clamped / fps }).catch(console.error);
+    invoke("audio_seek", { time: clamped / fps }).catch(() => {});
   }, [durationFrames, fps, pauseBackend]);
 
   const stepFrame = useCallback((dir: -1 | 1) => {

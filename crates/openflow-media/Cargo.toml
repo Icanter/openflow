@@ -8,6 +8,19 @@ openflow-core = { path = "../openflow-core" }
 anyhow.workspace = true
 image.workspace = true
 serde.workspace = true
+symphonia = { version = "0.5", features = [
+    "aac",
+    "adpcm",
+    "alac",
+    "flac",
+    "isomp4",
+    "mkv",
+    "mp3",
+    "ogg",
+    "pcm",
+    "vorbis",
+    "wav",
+] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
