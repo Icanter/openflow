@@ -362,7 +362,7 @@ function App() {
   const buildAudioClips = useCallback((): AudioClipSpec[] => {
     const clips: AudioClipSpec[] = [];
     for (const layer of layers) {
-      if (!layer.enabled || !layer.mediaPath) continue;
+      if (!layer.visible || !layer.enabled || !layer.mediaPath) continue;
       if (layer.layerType !== "Audio" && layer.layerType !== "Video") continue;
       clips.push({
         path: layer.mediaPath,

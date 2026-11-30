@@ -174,7 +174,7 @@ fn build_stream(shared: Arc<Mutex<MixState>>) -> Result<cpal::Stream, String> {
     Ok(stream)
 }
 
-fn fill<T: cpal::SizedSample + cpal::FromSample<f32>>(
+fn fill<T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>>(
     data: &mut [T],
     shared: &Arc<Mutex<MixState>>,
     out_channels: usize,
