@@ -469,6 +469,8 @@ function App() {
           await invoke("audio_sync", { clips });
           audioSigRef.current = sig;
         }
+        // The user may have paused or scrubbed while clips decoded.
+        if (!playingRef.current) return;
         await invoke("audio_play", {
           from: frameRef.current / fps,
           duration: project.composition.duration,
