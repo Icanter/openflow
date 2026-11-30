@@ -281,7 +281,9 @@ fn decode_clips(specs: Vec<AudioClipSpec>) -> Vec<Clip> {
             continue;
         }
         let path = std::path::PathBuf::from(&spec.path);
-        let max_seconds = (spec.start + spec.duration).max(0.1);
+        // A layer always plays its source from time 0, so only `duration`
+        // seconds are needed regardless of where it sits on the timeline.
+        let max_seconds = spec.duration.max(0.1);
         match openflow_media::audio::decode_audio_file(&path, max_seconds) {
             Ok(audio) if !audio.samples.is_empty() => clips.push(Clip {
                 samples: audio.samples,
