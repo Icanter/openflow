@@ -210,3 +210,139 @@ back to Media Foundation (and then reports a decode error).
 
 Do NOT copy KeyFlow's exact layout XMLs, drawables, icons, fonts, or shader source
 verbatim. Feature-level inspiration with original implementation is fine.
+
+## Handoff for the next agent (updated 2026-11-30)
+
+### Verified state
+- `main` is at `9acc8d9`. CI run `46335433161` for that commit is **success**
+  (frontend build, libde265 build, MSI + NSIS all green). Older green runs:
+  `46333470501` (`22c2fad`, audio preview), `46331767465` (`db0e7fd`),
+  `46219281580` (`eafd304`, ffmpeg-free build).
+- Exact installer sizes from the ffmpeg-free artifact (`46219281580`, artifact
+  id `15292354974`): `OPENFLOW_0.1.0_x64_en-US.msi` **4.93 MB** and
+  `OPENFLOW_0.1.0_x64-setup.exe` **3.38 MB** (zip 8.08 MB). Far under 25 MB.
+- Audio preview (symphonia decode + cpal/WASAPI playback, `audio_sync` /
+  `audio_play` / `audio_pause` / `audio_seek` / `audio_position`) is merged and
+  compiles in CI. `tsc --noEmit` and `vite build` also pass locally.
+- **No feature work is in progress on the remote.** Two background agents were
+  asked to implement audio export and source in/out trimming, but both failed
+  immediately with "Free usage limit reached" before changing or pushing any
+  code. No branches or pull requests exist for those tasks.
+- The local `D:\Opencode\openflow` checkout is not present in the current
+  environment. Clone the repo first (or edit files through the GitHub API).
+  Do not assume any uncommitted local work exists anywhere.
+
+### Local constraints
+- The dev machine has Rust but **no MSVC C++ linker (`link.exe`) and no
+  rustfmt**: `cargo check/build/test` cannot run locally for environmental
+  reasons. CI is the only Rust validator. Do not spend time trying to fix the
+  local toolchain; the user does not want local installs.
+- Node tooling works locally: `npm install`, `npx tsc --noEmit`, `npx vite
+  build`. Always run these before pushing.
+- CI builds libde265 v1.1.3 from source and bundles `libde265.dll` plus its LGPL
+  license. Never commit binaries or add an external media executable.
+
+### Task 1 (do first): audio in exported MP4
+Exports are currently video-only. `src-tauri/src/export.rs` creates a video
+sink writer through `VideoEncoder::create` in
+`crates/openflow-media/src/encoder.rs`, wrapping `MfVideoEncoder` in
+`crates/openflow-media/src/mf_encode.rs`. Suggested implementation:
+1. New `crates/openflow-media/src/mix.rs` with a pure offline mixer mirroring
+   `src-tauri/src/audio.rs::mix` / `read_frame` (`MixClip { samples, channels,
+   sample_rate, start, end, gain }`, `mix_at`, `render_block`). Do not refactor
+   the preview mixer; keep the change surface small.
+2. In `export.rs`, build `MixClip`s from `project.layers` (keep `visible &&
+   enabled` Video/Audio layers with a `media_path`; decode with
+   `decode_audio_file(&path, layer.duration)`; `start = layer.start_time`,
+   `end = start + duration`, gain 1.0). Skip layers that fail to decode.
+3. Extend `MfVideoEncoder::create` with `create_with_audio(..., Option<AudioSpec>)`
+   with `AudioSpec { sample_rate: 48000, channels: 2 }`. Add an AAC stream:
+   input PCM (`MFAudioFormat_PCM`, 16-bit, 48 kHz, stereo, block alignment 4,
+   `MF_MT_ALL_SAMPLES_INDEPENDENT`), output AAC via
+   `MFTranscodeGetAudioOutputAvailableTypes(&MFAudioFormat_AAC, ...)`, falling
+   back to hand-built AAC attributes. Write ~1024-frame blocks with 100-ns
+   sample times, interleaved with video frames. `finish()` finalizes both
+   streams; `abort()` releases both. Verify every constant name against
+   docs.rs for `windows` 0.62.2 (e.g. it is `MF_MT_AUDIO_SAMPLES_PER_SECOND`,
+   not `MF_MT_AUDIO_SAMPLE_RATE`) before compiling.
+4. Add `include_audio: Option<bool>` (default `true`) to `export_video` and an
+   "Include audio" checkbox to the export modal in `src/App.tsx`. If audio
+   setup fails, log and fall back to a valid video-only MP4; never fail the
+   whole export because of audio.
+
+### Task 2: source in/out trimming
+Every clip currently plays its source from 0:00. `Layer` has `start_time` and
+`duration` but no media offset. Suggested implementation:
+1. `crates/openflow-core/src/types.rs`: add `#[serde(default)] pub
+   media_offset: f64` and `#[serde(default)] pub media_duration: Option<f64>`
+   to `Layer`; init to `0.0` / `None` so old project JSON still loads.
+2. `crates/openflow-gpu/src/compositor.rs`: video decode at
+   `elapsed + layer.media_offset` (export inherits this automatically).
+3. `crates/openflow-media/src/audio.rs`: add `decode_audio_file_range(path,
+   start_seconds, max_seconds)` using symphonia `SeekMode::Accurate`, with a
+   decode-from-zero-and-slice fallback; keep `decode_audio_file` as the
+   `start = 0` wrapper.
+4. `src-tauri/src/audio.rs`: `Clip` gains `offset`, `read_frame` reads at
+   `(time - clip.start) + offset`; `AudioClipSpec.offset` is `#[serde(default)]`.
+5. `src-tauri/src/main.rs`: set `media_duration` on import; add
+   `set_layer_trim(layer_id, offset, duration)` (clamp to source length) and
+   register it in `generate_handler!`.
+6. `src/App.tsx`: add `mediaOffset` / `mediaDuration` to the `Layer` interface,
+   pass `offset` from `buildAudioClips`, and add "Source In" / "Source Out"
+   numeric fields to the properties panel for Video/Audio layers.
+
+### Task 3: make the "every machine" guarantee true for H.264
+HEVC has a bundled libde265 fallback, but H.264 relies entirely on Media
+Foundation (including H.264-in-MKV). Consider a small, permissively licensed
+software H.264 decoder DLL (for example OpenH264, BSD-2-Clause) loaded the same
+way as libde265. Keep the installer under 25 MB and keep decode order
+MF first, bundled decoder second.
+
+### Task 4: audio/video sync
+`audio_position` reports the mixer's device-clock position, but the RAF
+playhead is back-pressured by decode and can drift. Drive the playhead from
+`audio_position` while playing, keeping the existing sequence/back-pressure
+guard for stale renders.
+
+### Other known gaps
+- MKV audio codecs Opus, AC-3, E-AC-3 and DTS are not supported by the enabled
+  symphonia features; those files preview silently.
+- Preview decode is per requested frame (no ring buffer), capped at 640 px.
+- Five effect presets are no-ops: Curves, Depth of Field, Tilt Shift, Fish Eye,
+  Warp. `shape_type`, `blend_mode` and `locked` are ignored by the renderer.
+- No undo/redo, drag-and-drop import, autosave/recovery, multi-select,
+  grouping, pre-comps, masks, transitions, copy/paste, waveforms, per-layer
+  volume/mute, or audio scrubbing.
+- `openflow-ml` ONNX inference and the wgpu renderer are scaffolds.
+- CI builds but never runs `cargo test`; there is no code signing.
+
+### Build, push and CI recipe
+Pushing `main` triggers CI automatically. Pushing a feature branch does **not**
+(the workflow triggers on push to `main` and PRs to `main`), so dispatch the
+workflow for the branch or open a PR. Use a PAT in `$env:GH_TOKEN` with repo and
+actions scopes; never commit the token.
+
+```powershell
+$h = @{
+  'User-Agent' = 'openflow'
+  'Authorization' = "Bearer $env:GH_TOKEN"
+}
+# clone if needed
+git clone https://github.com/Icanter/openflow.git D:\Opencode\openflow
+cd D:\Opencode\openflow
+git checkout -b feat/my-change
+# ... edit, then validate the frontend ...
+npx tsc --noEmit
+git add -A
+git -c user.name="openflow" -c user.email="openflow@local" commit -m "feat: my change"
+git -c credential.helper= push "https://x-access-token:$env:GH_TOKEN@github.com/Icanter/openflow.git" HEAD:refs/heads/feat/my-change
+Invoke-RestMethod -Method Post `
+  -Uri 'https://api.github.com/repos/Icanter/openflow/actions/workflows/build.yml/dispatches' `
+  -Headers $h -ContentType 'application/json' -Body '{"ref":"feat/my-change"}'
+# poll: GET /actions/runs?branch=feat/my-change&per_page=1
+# logs: GET /actions/runs/<run_id>/jobs then GET /actions/jobs/<job_id>/logs
+```
+If dispatch returns 403/404, open a PR instead (`head: feat/my-change`,
+`base: main`); subsequent pushes to that branch then trigger CI. Builds take
+15-25 minutes. Artifact download from GitHub can be slow in this environment;
+allow ~25 minutes or read sizes from the API/`curl.exe` with a long timeout.
