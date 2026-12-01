@@ -474,6 +474,16 @@ body {
   border-radius: 4px; color: #ccc; padding: 3px 6px; font-size: 11px;
   outline: none; font-variant-numeric: tabular-nums;
 }
+
+/* Audio volume row in the properties panel */
+.prop-slider-row { padding: 0 6px 6px; }
+.prop-toggle {
+  min-width: 58px; padding: 3px 10px; font-size: 11px;
+  background: #1e1e1e; border: 1px solid #3e3e42; border-radius: 4px;
+  color: #999; cursor: pointer;
+}
+.prop-toggle:hover { border-color: #555; color: #ccc; }
+.prop-toggle.on { border-color: #00d4aa; color: #00d4aa; }
 .prop-number-input:focus { border-color: #00d4aa; }
 .prop-color-input {
   width: 48px; height: 20px; padding: 1px 2px; background: #1e1e1e;

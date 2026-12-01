@@ -803,6 +803,7 @@ fn main() {
             audio::audio_sync,
             audio::audio_play,
             audio::audio_pause,
+            audio::audio_gains,
             audio::audio_seek,
             audio::audio_position,
         ])

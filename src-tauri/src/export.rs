@@ -104,6 +104,11 @@ fn build_mix_clips(project: &Project) -> Vec<MixClip> {
         if !matches!(&layer.layer_type, LayerType::Video | LayerType::Audio) {
             continue;
         }
+        // Muted or zero-volume layers contribute nothing; skip the decode.
+        let gain = layer.effective_gain();
+        if gain <= 0.0 {
+            continue;
+        }
         let Some(raw) = layer.media_path.as_deref() else {
             continue;
         };
@@ -119,7 +124,7 @@ fn build_mix_clips(project: &Project) -> Vec<MixClip> {
                 sample_rate: audio.sample_rate.max(1) as f64,
                 start,
                 end: start + layer.duration,
-                gain: 1.0,
+                gain: gain as f32,
             }),
             Ok(_) => {}
             Err(err) => eprintln!(

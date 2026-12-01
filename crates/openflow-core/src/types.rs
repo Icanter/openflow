@@ -4,6 +4,10 @@ use uuid::Uuid;
 pub type LayerId = Uuid;
 pub type EffectId = String;
 
+fn default_volume() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Point {
     pub x: f64,
@@ -87,6 +91,12 @@ pub struct Layer {
     /// Full length of the source media in seconds, when known.
     #[serde(default)]
     pub media_duration: Option<f64>,
+    /// Playback gain for this layer's audio, where `1.0` is unity.
+    #[serde(default = "default_volume")]
+    pub volume: f64,
+    /// Silences this layer's audio without changing its stored volume.
+    #[serde(default)]
+    pub muted: bool,
     pub text_content: Option<String>,
     pub font_size: Option<f64>,
     pub color: Option<String>,
@@ -116,6 +126,8 @@ impl Layer {
             media_path: None,
             media_offset: 0.0,
             media_duration: None,
+            volume: default_volume(),
+            muted: false,
             text_content: None,
             font_size: None,
             color: None,
@@ -136,6 +148,15 @@ impl Layer {
     pub fn source_time_at(&self, timeline_time: f64) -> f64 {
         let local = (timeline_time - self.start_time).clamp(0.0, self.duration.max(0.0));
         self.media_offset.max(0.0) + local
+    }
+
+    /// Audio gain after muting, clamped to a sane mixer range.
+    pub fn effective_gain(&self) -> f64 {
+        if self.muted {
+            0.0
+        } else {
+            self.volume.clamp(0.0, 4.0)
+        }
     }
 
     /// Clamp a requested source in/out window to the known source length.
@@ -285,6 +306,19 @@ mod tests {
     }
 
     #[test]
+    fn muted_layers_are_silent_and_volume_is_clamped() {
+        let mut layer = video_layer();
+        assert_eq!(layer.effective_gain(), 1.0);
+        layer.volume = 2.5;
+        assert_eq!(layer.effective_gain(), 2.5);
+        layer.muted = true;
+        assert_eq!(layer.effective_gain(), 0.0);
+        layer.muted = false;
+        layer.volume = 99.0;
+        assert_eq!(layer.effective_gain(), 4.0);
+    }
+
+    #[test]
     fn old_layer_json_defaults_trim_fields() {
         let mut layer = video_layer();
         layer.media_offset = 0.0;
@@ -294,8 +328,12 @@ mod tests {
         let mut old = json.as_object().unwrap().clone();
         old.remove("mediaOffset");
         old.remove("mediaDuration");
+        old.remove("volume");
+        old.remove("muted");
         let parsed: Layer = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
         assert_eq!(parsed.media_offset, 0.0);
         assert_eq!(parsed.media_duration, None);
+        assert_eq!(parsed.volume, 1.0);
+        assert!(!parsed.muted);
     }
 }

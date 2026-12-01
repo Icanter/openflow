@@ -34,6 +34,8 @@ interface Layer {
   mediaPath?: string | null;
   mediaOffset?: number | null;
   mediaDuration?: number | null;
+  volume?: number | null;
+  muted?: boolean | null;
   textContent?: string | null;
   fontSize?: number | null;
   color?: string | null;
@@ -373,21 +375,44 @@ function App() {
   playingRef.current = playing;
 
   // Audio layers, plus the audio track of video layers, feed the preview mixer.
-  const buildAudioClips = useCallback((): AudioClipSpec[] => {
+  // Muted layers still produce a clip (with zero gain) so the gain list stays
+  // aligned with the last audio_sync order.
+  const buildAudioClips = useCallback((override?: {
+    id: string;
+    volume?: number;
+    muted?: boolean;
+  }): AudioClipSpec[] => {
     const clips: AudioClipSpec[] = [];
     for (const layer of layers) {
       if (!layer.visible || !layer.enabled || !layer.mediaPath) continue;
       if (layer.layerType !== "Audio" && layer.layerType !== "Video") continue;
+      const volume = override?.id === layer.id && override.volume !== undefined
+        ? override.volume
+        : layer.volume ?? 1;
+      const muted = override?.id === layer.id && override.muted !== undefined
+        ? override.muted
+        : layer.muted ?? false;
       clips.push({
         path: layer.mediaPath,
         start: layer.startTime,
         duration: layer.duration,
         offset: layer.mediaOffset ?? 0,
-        gain: 1,
+        gain: muted ? 0 : Math.max(0, Math.min(4, volume)),
       });
     }
     return clips;
   }, [layers]);
+
+  // Apply volume/mute changes to the running mixer without re-decoding.
+  const sendAudioGains = useCallback((override?: {
+    id: string;
+    volume?: number;
+    muted?: boolean;
+  }) => {
+    if (!playingRef.current) return;
+    const gains = buildAudioClips(override).map(clip => clip.gain);
+    invoke("audio_gains", { gains }).catch(() => {});
+  }, [buildAudioClips]);
 
   // Keep the mixer paused whenever the transport is not playing (project load,
   // modal close, etc.). Starting playback is handled in `togglePlay`.
@@ -479,10 +504,14 @@ function App() {
       await invoke("set_playing", { playing: next });
       if (next) {
         const clips = buildAudioClips();
-        const sig = JSON.stringify(clips);
+        // Gain is deliberately excluded: a volume change must not force a
+        // re-decode of every clip.
+        const sig = JSON.stringify(clips.map(c => [c.path, c.start, c.duration, c.offset]));
         if (sig !== audioSigRef.current) {
           await invoke("audio_sync", { clips });
           audioSigRef.current = sig;
+        } else {
+          await invoke("audio_gains", { gains: clips.map(c => c.gain) });
         }
         // The user may have paused or scrubbed while clips decoded.
         if (!playingRef.current) return;
@@ -679,6 +708,46 @@ function App() {
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
+  }, [playing, fps, durationFrames]);
+
+  // Drift correction — the audio mixer runs on the output device clock, which
+  // is the real time source. The RAF clock above stays smooth, but if decode
+  // makes it fall behind, snap the playhead back to the mixer's position.
+  useEffect(() => {
+    if (!playing) return;
+    // The mixer starts after its clips finish decoding, so its position can
+    // sit still for a while. Anchor to the first reading and only correct once
+    // the clock has actually moved; that way a slow decode or a machine with
+    // no output device cannot drag the playhead back to zero.
+    let baseline: number | null = null;
+    const correct = async () => {
+      try {
+        const position = await invoke<number>("audio_position");
+        if (!playingRef.current) return;
+        if (baseline === null) {
+          baseline = position;
+          return;
+        }
+        // A large backward jump is a loop or a scrub, not drift.
+        if (position < baseline - 0.5) {
+          baseline = position;
+          return;
+        }
+        if (position - baseline < 0.2) return;
+        const target =
+          ((position * fps) % durationFrames + durationFrames) % durationFrames;
+        const current = frameRef.current;
+        let diff = Math.abs(target - current);
+        diff = Math.min(diff, durationFrames - diff);
+        if (diff > fps * 0.15) {
+          setCurrentFrame(Math.round(target) % durationFrames);
+        }
+      } catch {
+        /* no audio position available; the wall clock is all we have */
+      }
+    };
+    const timer = window.setInterval(() => { void correct(); }, 500);
+    return () => window.clearInterval(timer);
   }, [playing, fps, durationFrames]);
 
   // Space bar toggles playback, arrows step frames
@@ -1417,7 +1486,22 @@ function App() {
                         <IconLock />
                       </button>
                       <span className="track-icon-btn dim"><IconSolo /></span>
-                      <span className="track-icon-btn dim"><IconAudio /></span>
+                      {layer.layerType === "Video" || layer.layerType === "Audio" ? (
+                        <button
+                          className={`track-icon-btn ${layer.muted ? "off" : "on"}`}
+                          title={layer.muted ? "Unmute layer" : "Mute layer"}
+                          onClick={e => {
+                            e.stopPropagation();
+                            const muted = !layer.muted;
+                            updateLayerField(layer, { muted });
+                            sendAudioGains({ id: layer.id, muted });
+                          }}
+                        >
+                          <IconAudio />
+                        </button>
+                      ) : (
+                        <span className="track-icon-btn dim"><IconAudio /></span>
+                      )}
                       <span className="track-label">{layer.name}</span>
                       <span className="track-type-tag">{layer.layerType}</span>
                     </div>
@@ -1553,6 +1637,46 @@ function App() {
                         value={selectedLayer.color ?? "#ffffff"}
                         onChange={e => updateLayerField(selectedLayer, { color: e.target.value })}
                       />
+                    </div>
+                  </div>
+                )}
+
+                {(selectedLayer.layerType === "Video" || selectedLayer.layerType === "Audio") && (
+                  <div className="prop-section">
+                    <div className="prop-section-title">Audio</div>
+                    <div className="prop-row">
+                      <span className="prop-label">Volume</span>
+                      <span className="prop-value">
+                        {Math.round((selectedLayer.volume ?? 1) * 100)}%
+                      </span>
+                    </div>
+                    <div className="prop-slider-row">
+                      <input
+                        type="range"
+                        className="export-slider"
+                        min={0}
+                        max={2}
+                        step={0.01}
+                        value={selectedLayer.volume ?? 1}
+                        onChange={e => {
+                          const volume = Number(e.target.value);
+                          updateLayerField(selectedLayer, { volume }, true);
+                          sendAudioGains({ id: selectedLayer.id, volume });
+                        }}
+                      />
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Mute</span>
+                      <button
+                        className={`prop-toggle ${selectedLayer.muted ? "on" : ""}`}
+                        onClick={() => {
+                          const muted = !selectedLayer.muted;
+                          updateLayerField(selectedLayer, { muted });
+                          sendAudioGains({ id: selectedLayer.id, muted });
+                        }}
+                      >
+                        {selectedLayer.muted ? "Muted" : "On"}
+                      </button>
                     </div>
                   </div>
                 )}

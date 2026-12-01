@@ -162,15 +162,20 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   container's `n_frames`/sample rate
 - Decoding is capped at 300 s per file and runs on `spawn_blocking` so the UI
   stays responsive; only the first audio track is used
+- **Sync**: the preview clock is anchored to `audio_position` (the output
+  device clock). The RAF playhead stays smooth for normal playback; a
+  drift-correction poll snaps it back only when it falls more than ~150 ms
+  behind, and it is skipped while the mixer is still decoding, when the clock
+  is stalled, or right after a loop/scrub.
+- **Mixer controls**: `Layer.volume` (0–2 in the UI, clamped 0–4 in the mixer)
+  and `Layer.muted`. `audio_gains` updates the live mixer in place, so moving
+  the slider does not re-decode clips; export applies the same gain.
 
 ### ⏳ Not yet real
 - Full-motion playback still decodes per requested frame (now through MF or the
   bundled software HEVC decoder) rather than a streaming ring buffer; RAF
   back-pressure (commit `945e42b`) prevents frame-queue buildup during video
   playback: the compositor advances only when idle
-- Audio uses its own device clock, so heavy video decode can drift the preview
-  picture from the sound; a future pass can drive the playhead from
-  `audio_position`
 - `openflow-ml` ONNX inference is stubbed
 - GPU/wgpu renderer is still a scaffold (software path is used for preview
   and export)
@@ -196,13 +201,15 @@ back to Media Foundation (and then reports a decode error).
 
 1. **H.264 software fallback** — bundle a small permissive H.264 decoder DLL so
    H.264-in-MKV works even where Media Foundation refuses (parity with libde265)
-2. **Audio/video clock sync** — drive the preview playhead from
-   `audio_position` so long comps stay in sync under heavy decode
-3. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
-4. **ML effects** — convert TFLite models from the APK to ONNX
+2. **Missing effect passes** — implement Curves, Depth of Field, Tilt Shift,
+   Fish Eye and Warp, which are currently no-ops in the compositor
+3. **Editor basics** — undo/redo, drag-and-drop import, autosave/recovery
+4. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
+5. **ML effects** — convert TFLite models from the APK to ONNX
 
-Done recently: audio export (AAC muxed into the MP4) and source in/out
-trimming — see the handoff section below for details.
+Done recently: audio export (AAC muxed into the MP4), source in/out trimming,
+audio-clock preview sync, and per-layer volume/mute — see the handoff section
+below for details.
 
 ## Architecture Decisions
 
@@ -282,11 +289,14 @@ software H.264 decoder DLL (for example OpenH264, BSD-2-Clause) loaded the same
 way as libde265. Keep the installer under 25 MB and keep decode order
 MF first, bundled decoder second.
 
-### Task 4: audio/video sync
-`audio_position` reports the mixer's device-clock position, but the RAF
-playhead is back-pressured by decode and can drift. Drive the playhead from
-`audio_position` while playing, keeping the existing sequence/back-pressure
-guard for stale renders.
+### Task 4: audio/video sync — DONE (2026-12-01)
+`audio_position` is now the reference clock. A 500 ms poll compares the mixer
+position with the RAF playhead and re-seats the frame only when it drifts more
+than `fps * 0.15`; the poll anchors to the first reading and ignores a stalled
+clock, so a slow clip decode or a machine without an output device does not
+rewind playback. Per-layer `volume` / `muted` were added in the same pass and
+feed both the live mixer (`audio_gains`) and export. Not verified on real
+hardware yet (CI only builds).
 
 ### Other known gaps
 - MKV audio codecs Opus, AC-3, E-AC-3 and DTS are not supported by the enabled
@@ -295,8 +305,8 @@ guard for stale renders.
 - Five effect presets are no-ops: Curves, Depth of Field, Tilt Shift, Fish Eye,
   Warp. `shape_type`, `blend_mode` and `locked` are ignored by the renderer.
 - No undo/redo, drag-and-drop import, autosave/recovery, multi-select,
-  grouping, pre-comps, masks, transitions, copy/paste, waveforms, per-layer
-  volume/mute, or audio scrubbing.
+  grouping, pre-comps, masks, transitions, copy/paste, waveforms, or audio
+  scrubbing. Volume/mute exist per layer but there is no solo or master bus.
 - `openflow-ml` ONNX inference and the wgpu renderer are scaffolds.
 - CI builds but never runs `cargo test`; there is no code signing.
 

@@ -41,6 +41,8 @@ impl Default for MixState {
 
 enum Command {
     Sync(Vec<Clip>),
+    /// Update the gain of each clip in order, without re-decoding.
+    Gains(Vec<f32>),
     Play { from: f64, duration: f64 },
     Pause,
     Seek(f64),
@@ -63,6 +65,10 @@ impl AudioEngine {
 
     fn sync(&self, clips: Vec<Clip>) {
         let _ = self.tx.send(Command::Sync(clips));
+    }
+
+    fn gains(&self, gains: Vec<f32>) {
+        let _ = self.tx.send(Command::Gains(gains));
     }
 
     fn play(&self, from: f64, duration: f64) {
@@ -119,6 +125,15 @@ fn audio_thread(rx: Receiver<Command>) {
         };
         match command {
             Command::Sync(clips) => state.clips = clips,
+            Command::Gains(gains) => {
+                // The frontend sends one gain per clip in sync order; ignore a
+                // stale list rather than misaligning gains with clips.
+                if gains.len() == state.clips.len() {
+                    for (clip, gain) in state.clips.iter_mut().zip(gains) {
+                        clip.gain = gain.clamp(0.0, 4.0);
+                    }
+                }
+            }
             Command::Play { from, duration } => {
                 state.position = from.max(0.0);
                 state.duration = duration.max(0.0);
@@ -338,6 +353,19 @@ pub fn audio_play(
 #[tauri::command]
 pub fn audio_pause(state: tauri::State<'_, AudioState>) -> Result<(), String> {
     state.0.lock().map_err(|err| err.to_string())?.pause();
+    Ok(())
+}
+
+/// Update per-clip gains without re-decoding, so volume/mute changes apply
+/// immediately during playback. `gains` follows the order of the last
+/// `audio_sync` call.
+#[tauri::command]
+pub fn audio_gains(gains: Vec<f32>, state: tauri::State<'_, AudioState>) -> Result<(), String> {
+    state
+        .0
+        .lock()
+        .map_err(|err| err.to_string())?
+        .gains(gains);
     Ok(())
 }
 
