@@ -1,5 +1,18 @@
 use anyhow::{anyhow, Result};
 
+/// Audio layout requested for the muxed AAC track.
+#[cfg(windows)]
+pub use crate::mf_encode::AudioSpec;
+
+/// Audio layout requested for the muxed AAC track (unused off Windows, where
+/// there is no Media Foundation encoder).
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Copy)]
+pub struct AudioSpec {
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
 /// Streaming H.264/MP4 encoder.
 ///
 /// Encoding goes through the Media Foundation sink writer, which uses the
@@ -32,7 +45,21 @@ impl VideoEncoder {
         height: u32,
         fps: f64,
         crf: u8,
-        _preset: &str,
+        preset: &str,
+    ) -> Result<Self> {
+        Self::create_with_audio(path, width, height, fps, crf, preset, None)
+    }
+
+    /// Same as [`Self::create`], optionally muxing an AAC audio track fed by
+    /// [`Self::write_audio`].
+    pub fn create_with_audio(
+        path: &std::path::Path,
+        width: u32,
+        height: u32,
+        fps: f64,
+        crf: u8,
+        preset: &str,
+        audio: Option<AudioSpec>,
     ) -> Result<Self> {
         let input_width = width.max(2);
         let input_height = height.max(2);
@@ -44,12 +71,13 @@ impl VideoEncoder {
 
         #[cfg(windows)]
         {
-            let inner = crate::mf_encode::MfVideoEncoder::create(
+            let inner = crate::mf_encode::MfVideoEncoder::create_with_audio(
                 path,
                 encoded_width,
                 encoded_height,
                 fps,
                 bitrate,
+                audio,
             )
             .map_err(|error| anyhow!("H.264 encoder unavailable: {error}"))?;
 
@@ -67,7 +95,7 @@ impl VideoEncoder {
 
         #[cfg(not(windows))]
         {
-            let _ = (path, fps, bitrate);
+            let _ = (path, fps, bitrate, audio);
             Err(anyhow!("H.264 export requires Windows Media Foundation"))
         }
     }
@@ -104,6 +132,20 @@ impl VideoEncoder {
         let _ = rgba;
 
         self.frames_written += 1;
+        Ok(())
+    }
+
+    /// Write one block of interleaved stereo `f32` audio. Ignored when the
+    /// encoder has no audio stream.
+    pub fn write_audio(&mut self, interleaved: &[f32]) -> Result<()> {
+        #[cfg(windows)]
+        {
+            self.inner.write_audio(interleaved)?;
+        }
+
+        #[cfg(not(windows))]
+        let _ = interleaved;
+
         Ok(())
     }
 
