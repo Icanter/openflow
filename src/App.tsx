@@ -32,6 +32,8 @@ interface Layer {
   width: number; height: number;
   rotationZ: number;
   mediaPath?: string | null;
+  mediaOffset?: number | null;
+  mediaDuration?: number | null;
   textContent?: string | null;
   fontSize?: number | null;
   color?: string | null;
@@ -64,6 +66,7 @@ interface AudioClipSpec {
   path: string;
   start: number;
   duration: number;
+  offset: number;
   gain: number;
 }
 interface EvaluatedTransform {
@@ -320,6 +323,13 @@ function App() {
   const [newProjHeight, setNewProjHeight] = useState("1080");
   const [newProjFps, setNewProjFps] = useState("30");
   const [newProjDuration, setNewProjDuration] = useState("10");
+  // Draft text for the source in/out inputs, so a half-typed number is not
+  // clamped and rounded back before the user finishes typing.
+  const [trimDraft, setTrimDraft] = useState<{
+    layerId: string;
+    field: "in" | "out";
+    value: string;
+  } | null>(null);
 
   // ── Export / render queue ──────────────────────────────────────────────────
   const [exportOpen, setExportOpen] = useState(false);
@@ -354,6 +364,9 @@ function App() {
   const duration = project?.composition.duration ?? 10;
   const durationFrames = Math.max(1, Math.round(duration * fps));
   const selectedLayer = layers.find(l => l.id === selectedLayerId) ?? null;
+  // Source trim window shown in the properties panel.
+  const sourceIn = selectedLayer?.mediaOffset ?? 0;
+  const sourceOut = sourceIn + (selectedLayer?.duration ?? 0);
 
   frameRef.current = currentFrame;
   playingRef.current = playing;
@@ -368,6 +381,7 @@ function App() {
         path: layer.mediaPath,
         start: layer.startTime,
         duration: layer.duration,
+        offset: layer.mediaOffset ?? 0,
         gain: 1,
       });
     }
@@ -841,6 +855,67 @@ function App() {
       void send();
     }
   }, [refresh]);
+
+  // ── Source trimming ────────────────────────────────────────────────────────
+  // Move the source in/out window of a media layer. The backend clamps the
+  // request to the source length and returns the updated layer.
+  const setLayerTrim = useCallback(async (layer: Layer, offset: number, duration: number) => {
+    try {
+      const updated = await invoke<Layer>("set_layer_trim", {
+        layerId: layer.id,
+        offset,
+        duration,
+      });
+      setLayers(prev => prev.map(l => (l.id === updated.id ? updated : l)));
+      // Trimmed layers need fresh preview frames and re-decoded audio.
+      frameCacheRef.current.clear();
+      lastFrameRef.current = -1;
+      previewSeqRef.current += 1;
+      audioSigRef.current = "";
+      await refresh();
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not trim layer");
+    }
+  }, [refresh, flashStatus]);
+
+  // Changing the source in point keeps the current out point where possible.
+  const trimSourceIn = useCallback((layer: Layer, value: number) => {
+    if (!Number.isFinite(value)) return;
+    const sourceLength = layer.mediaDuration ?? null;
+    const currentOut = (layer.mediaOffset ?? 0) + layer.duration;
+    let offset = Math.max(0, value);
+    if (sourceLength !== null) offset = Math.min(offset, Math.max(0, sourceLength - 0.05));
+    let out = Math.max(currentOut, offset + 0.05);
+    if (sourceLength !== null) out = Math.min(out, sourceLength);
+    void setLayerTrim(layer, offset, Math.max(0.05, out - offset));
+  }, [setLayerTrim]);
+
+  const trimSourceOut = useCallback((layer: Layer, value: number) => {
+    if (!Number.isFinite(value)) return;
+    const sourceLength = layer.mediaDuration ?? null;
+    const offset = layer.mediaOffset ?? 0;
+    let out = Math.max(0, value);
+    if (sourceLength !== null) out = Math.min(out, sourceLength);
+    out = Math.max(out, offset + 0.05);
+    void setLayerTrim(layer, offset, out - offset);
+  }, [setLayerTrim]);
+
+  const trimFieldValue = (layerId: string, field: "in" | "out", current: number): string => {
+    if (trimDraft && trimDraft.layerId === layerId && trimDraft.field === field) {
+      return trimDraft.value;
+    }
+    return round(current, 2);
+  };
+
+  const commitTrimDraft = (layer: Layer, field: "in" | "out") => {
+    const draft = trimDraft;
+    setTrimDraft(null);
+    if (!draft || draft.layerId !== layer.id || draft.field !== field) return;
+    const value = parseFloat(draft.value);
+    if (field === "in") trimSourceIn(layer, value);
+    else trimSourceOut(layer, value);
+  };
 
   const addKeyframe = useCallback(async (property: AnimProperty) => {
     if (!selectedLayerId || !transform) return;
@@ -1498,6 +1573,62 @@ function App() {
                     <span className="prop-label">Duration</span>
                     <span className="prop-value">{round(selectedLayer.duration, 2)}s</span>
                   </div>
+                  {(selectedLayer.layerType === "Video" || selectedLayer.layerType === "Audio") && (
+                    <>
+                      <div className="prop-row">
+                        <span className="prop-label">Source In</span>
+                        <input
+                          type="number"
+                          className="prop-number-input"
+                          min={0}
+                          step={0.05}
+                          max={selectedLayer.mediaDuration ?? undefined}
+                          value={trimFieldValue(selectedLayer.id, "in", sourceIn)}
+                          onChange={e =>
+                            setTrimDraft({
+                              layerId: selectedLayer.id,
+                              field: "in",
+                              value: e.target.value,
+                            })
+                          }
+                          onBlur={() => commitTrimDraft(selectedLayer, "in")}
+                          onKeyDown={e => {
+                            if (e.key === "Enter") e.currentTarget.blur();
+                          }}
+                        />
+                      </div>
+                      <div className="prop-row">
+                        <span className="prop-label">Source Out</span>
+                        <input
+                          type="number"
+                          className="prop-number-input"
+                          min={0}
+                          step={0.05}
+                          max={selectedLayer.mediaDuration ?? undefined}
+                          value={trimFieldValue(selectedLayer.id, "out", sourceOut)}
+                          onChange={e =>
+                            setTrimDraft({
+                              layerId: selectedLayer.id,
+                              field: "out",
+                              value: e.target.value,
+                            })
+                          }
+                          onBlur={() => commitTrimDraft(selectedLayer, "out")}
+                          onKeyDown={e => {
+                            if (e.key === "Enter") e.currentTarget.blur();
+                          }}
+                        />
+                      </div>
+                      <div className="prop-row">
+                        <span className="prop-label">Source Length</span>
+                        <span className="prop-value">
+                          {selectedLayer.mediaDuration != null
+                            ? `${round(selectedLayer.mediaDuration, 2)}s`
+                            : "unknown"}
+                        </span>
+                      </div>
+                    </>
+                  )}
                   <div className="prop-row">
                     <span className="prop-label">Keyframes</span>
                     <span className="prop-value">{keyframeTimes(selectedLayer).length}</span>
