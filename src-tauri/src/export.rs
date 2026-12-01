@@ -1,7 +1,7 @@
 use crate::AppState;
 use openflow_core::{LayerType, Project};
 use openflow_gpu::compositor::{render_frame_png, render_frame_rgba};
-use openflow_media::audio::decode_audio_file;
+use openflow_media::audio::decode_audio_file_range;
 use openflow_media::encoder::{AudioSpec, VideoEncoder};
 use openflow_media::mix::{render_block, MixClip};
 use serde::Serialize;
@@ -109,9 +109,10 @@ fn build_mix_clips(project: &Project) -> Vec<MixClip> {
         };
         let path = PathBuf::from(raw);
         let start = layer.start_time.max(0.0);
-        // A layer always plays its source from time 0, so only `duration`
-        // seconds are needed regardless of where it sits on the timeline.
-        match decode_audio_file(&path, layer.duration) {
+        // Only the trimmed source window is needed; the decoded buffer starts
+        // at the layer's source in point, matching the preview mixer.
+        let offset = layer.media_offset.max(0.0);
+        match decode_audio_file_range(&path, offset, layer.duration) {
             Ok(audio) if !audio.samples.is_empty() => clips.push(MixClip {
                 samples: audio.samples,
                 channels: audio.channels.max(1),

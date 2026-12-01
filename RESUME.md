@@ -194,10 +194,15 @@ back to Media Foundation (and then reports a decode error).
 
 ## Next Steps (suggested order)
 
-1. **Audio/video clock sync** — drive the preview playhead from
+1. **H.264 software fallback** — bundle a small permissive H.264 decoder DLL so
+   H.264-in-MKV works even where Media Foundation refuses (parity with libde265)
+2. **Audio/video clock sync** — drive the preview playhead from
    `audio_position` so long comps stay in sync under heavy decode
-2. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
-3. **ML effects** — convert TFLite models from the APK to ONNX
+3. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
+4. **ML effects** — convert TFLite models from the APK to ONNX
+
+Done recently: audio export (AAC muxed into the MP4) and source in/out
+trimming — see the handoff section below for details.
 
 ## Architecture Decisions
 
@@ -211,26 +216,28 @@ back to Media Foundation (and then reports a decode error).
 Do NOT copy KeyFlow's exact layout XMLs, drawables, icons, fonts, or shader source
 verbatim. Feature-level inspiration with original implementation is fine.
 
-## Handoff for the next agent (updated 2026-11-30)
+## Handoff for the next agent (updated 2026-12-01)
 
 ### Verified state
-- `main` is at `9acc8d9`. CI run `46335433161` for that commit is **success**
-  (frontend build, libde265 build, MSI + NSIS all green). Older green runs:
-  `46333470501` (`22c2fad`, audio preview), `46331767465` (`db0e7fd`),
-  `46219281580` (`eafd304`, ffmpeg-free build).
+- `main` now contains **audio export** and **source in/out trimming**. CI is
+  green on both branches: `feat/source-trim` run `46572316560` (`aeac4be`) and
+  `feat/audio-export` run `46573149874` (`e5ea4e3`). The merge commit on `main`
+  is the authoritative build; check the newest `main` run.
+- Earlier green runs: `46428063145` (`768d2d8`, docs), `46335433161`
+  (`9acc8d9`), `46333470501` (`22c2fad`, audio preview), `46331767465`
+  (`db0e7fd`), `46219281580` (`eafd304`, ffmpeg-free build).
 - Exact installer sizes from the ffmpeg-free artifact (`46219281580`, artifact
   id `15292354974`): `OPENFLOW_0.1.0_x64_en-US.msi` **4.93 MB** and
   `OPENFLOW_0.1.0_x64-setup.exe` **3.38 MB** (zip 8.08 MB). Far under 25 MB.
+  The audio-export branch produced a 9.48 MB artifact zip, still well under the
+  target.
 - Audio preview (symphonia decode + cpal/WASAPI playback, `audio_sync` /
   `audio_play` / `audio_pause` / `audio_seek` / `audio_position`) is merged and
   compiles in CI. `tsc --noEmit` and `vite build` also pass locally.
-- **No feature work is in progress on the remote.** Two background agents were
-  asked to implement audio export and source in/out trimming, but both failed
-  immediately with "Free usage limit reached" before changing or pushing any
-  code. No branches or pull requests exist for those tasks.
-- The local `D:\Opencode\openflow` checkout is not present in the current
-  environment. Clone the repo first (or edit files through the GitHub API).
-  Do not assume any uncommitted local work exists anywhere.
+- **No other feature work is in progress on the remote.** The only branches are
+  `feat/source-trim` and `feat/audio-export`, both already merged into `main`.
+- The repo is cloned at `D:\Opencode\openflow` again (fresh clone on
+  2026-12-01); `npm install` has been run.
 
 ### Local constraints
 - The dev machine has Rust but **no MSVC C++ linker (`link.exe`) and no
@@ -242,56 +249,33 @@ verbatim. Feature-level inspiration with original implementation is fine.
 - CI builds libde265 v1.1.3 from source and bundles `libde265.dll` plus its LGPL
   license. Never commit binaries or add an external media executable.
 
-### Task 1 (do first): audio in exported MP4
-Exports are currently video-only. `src-tauri/src/export.rs` creates a video
-sink writer through `VideoEncoder::create` in
-`crates/openflow-media/src/encoder.rs`, wrapping `MfVideoEncoder` in
-`crates/openflow-media/src/mf_encode.rs`. Suggested implementation:
-1. New `crates/openflow-media/src/mix.rs` with a pure offline mixer mirroring
-   `src-tauri/src/audio.rs::mix` / `read_frame` (`MixClip { samples, channels,
-   sample_rate, start, end, gain }`, `mix_at`, `render_block`). Do not refactor
-   the preview mixer; keep the change surface small.
-2. In `export.rs`, build `MixClip`s from `project.layers` (keep `visible &&
-   enabled` Video/Audio layers with a `media_path`; decode with
-   `decode_audio_file(&path, layer.duration)`; `start = layer.start_time`,
-   `end = start + duration`, gain 1.0). Skip layers that fail to decode.
-3. Extend `MfVideoEncoder::create` with `create_with_audio(..., Option<AudioSpec>)`
-   with `AudioSpec { sample_rate: 48000, channels: 2 }`. Add an AAC stream:
-   input PCM (`MFAudioFormat_PCM`, 16-bit, 48 kHz, stereo, block alignment 4,
-   `MF_MT_ALL_SAMPLES_INDEPENDENT`), output AAC via
-   `MFTranscodeGetAudioOutputAvailableTypes(&MFAudioFormat_AAC, ...)`, falling
-   back to hand-built AAC attributes. Write ~1024-frame blocks with 100-ns
-   sample times, interleaved with video frames. `finish()` finalizes both
-   streams; `abort()` releases both. Verify every constant name against
-   docs.rs for `windows` 0.62.2 (e.g. it is `MF_MT_AUDIO_SAMPLES_PER_SECOND`,
-   not `MF_MT_AUDIO_SAMPLE_RATE`) before compiling.
-4. Add `include_audio: Option<bool>` (default `true`) to `export_video` and an
-   "Include audio" checkbox to the export modal in `src/App.tsx`. If audio
-   setup fails, log and fall back to a valid video-only MP4; never fail the
-   whole export because of audio.
+### Task 1: audio in exported MP4 — DONE (2026-12-01)
+- `crates/openflow-media/src/mix.rs`: offline `MixClip` / `mix_at` /
+  `render_block`, mirroring the preview mixer's resampling and channel rules.
+- `mf_encode.rs`: `create_with_audio` adds an AAC stream (48 kHz stereo, 16-bit
+  PCM input; output type from `MFTranscodeGetAudioOutputAvailableTypes` with a
+  hand-built fallback) and `write_audio` stamps contiguous 100-ns sample times.
+- `export.rs`: `build_mix_clips` decodes every audible Video/Audio layer from
+  its `media_offset` for `duration` seconds; audio is rendered per video frame
+  and flushed in 1024-frame chunks. `include_audio` defaults to `true` and any
+  audio failure degrades to a valid video-only MP4.
+- UI: "Include audio (AAC stereo)" checkbox in the export modal.
+- Not yet verified at runtime (CI builds only); no per-layer volume/mute/gain.
 
-### Task 2: source in/out trimming
-Every clip currently plays its source from 0:00. `Layer` has `start_time` and
-`duration` but no media offset. Suggested implementation:
-1. `crates/openflow-core/src/types.rs`: add `#[serde(default)] pub
-   media_offset: f64` and `#[serde(default)] pub media_duration: Option<f64>`
-   to `Layer`; init to `0.0` / `None` so old project JSON still loads.
-2. `crates/openflow-gpu/src/compositor.rs`: video decode at
-   `elapsed + layer.media_offset` (export inherits this automatically).
-3. `crates/openflow-media/src/audio.rs`: add `decode_audio_file_range(path,
-   start_seconds, max_seconds)` using symphonia `SeekMode::Accurate`, with a
-   decode-from-zero-and-slice fallback; keep `decode_audio_file` as the
-   `start = 0` wrapper.
-4. `src-tauri/src/audio.rs`: `Clip` gains `offset`, `read_frame` reads at
-   `(time - clip.start) + offset`; `AudioClipSpec.offset` is `#[serde(default)]`.
-5. `src-tauri/src/main.rs`: set `media_duration` on import; add
-   `set_layer_trim(layer_id, offset, duration)` (clamp to source length) and
-   register it in `generate_handler!`.
-6. `src/App.tsx`: add `mediaOffset` / `mediaDuration` to the `Layer` interface,
-   pass `offset` from `buildAudioClips`, and add "Source In" / "Source Out"
-   numeric fields to the properties panel for Video/Audio layers.
+### Task 2: source in/out trimming — DONE (2026-12-01)
+- `Layer` gained `mediaOffset` / `mediaDuration` (serde-defaulted) plus
+  `Layer::source_time_at` and `Layer::clamp_trim` with unit tests.
+- The compositor decodes video at `elapsed + media_offset`; preview audio uses
+  `decode_audio_file_range` (symphonia accurate seek, pre-roll frames dropped,
+  decode-from-zero-and-slice fallback); export audio decodes from the same
+  offset.
+- `set_layer_trim` clamps the window to the known source length; import records
+  it, and the properties panel shows Source In / Source Out / Source Length for
+  Video and Audio layers.
+- Limits: seek accuracy depends on the container; the 300 s per-file decode
+  window still applies.
 
-### Task 3: make the "every machine" guarantee true for H.264
+### Task 3 (next): make the "every machine" guarantee true for H.264
 HEVC has a bundled libde265 fallback, but H.264 relies entirely on Media
 Foundation (including H.264-in-MKV). Consider a small, permissively licensed
 software H.264 decoder DLL (for example OpenH264, BSD-2-Clause) loaded the same
