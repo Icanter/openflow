@@ -353,7 +353,7 @@ fn aac_output_type(spec: AudioSpec) -> Result<IMFMediaType> {
 }
 
 fn find_audio_type(types: &IMFCollection, spec: AudioSpec) -> Option<IMFMediaType> {
-    let count = unsafe { types.GetCount() }.ok()?;
+    let count = unsafe { types.GetElementCount() }.ok()?;
     for index in 0..count {
         let Ok(element) = (unsafe { types.GetElement(index) }) else {
             continue;
