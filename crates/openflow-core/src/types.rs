@@ -81,6 +81,12 @@ pub struct Layer {
     pub width: f64, pub height: f64,
     pub rotation_z: f64,
     pub media_path: Option<String>,
+    /// Seconds into the source media where this clip starts playing.
+    #[serde(default)]
+    pub media_offset: f64,
+    /// Full length of the source media in seconds, when known.
+    #[serde(default)]
+    pub media_duration: Option<f64>,
     pub text_content: Option<String>,
     pub font_size: Option<f64>,
     pub color: Option<String>,
@@ -108,6 +114,8 @@ impl Layer {
             height: 1080.0,
             rotation_z: 0.0,
             media_path: None,
+            media_offset: 0.0,
+            media_duration: None,
             text_content: None,
             font_size: None,
             color: None,
@@ -119,6 +127,38 @@ impl Layer {
     /// Frames covered by this layer at the given fps.
     pub fn frame_span(&self, fps: f64) -> (f64, f64) {
         (self.start_time * fps, (self.start_time + self.duration) * fps)
+    }
+
+    /// Source time played by this layer at `timeline_time`.
+    ///
+    /// The local playhead is clamped to the layer's on-timeline window so
+    /// callers never read before the source in point or past its out point.
+    pub fn source_time_at(&self, timeline_time: f64) -> f64 {
+        let local = (timeline_time - self.start_time).clamp(0.0, self.duration.max(0.0));
+        self.media_offset.max(0.0) + local
+    }
+
+    /// Clamp a requested source in/out window to the known source length.
+    ///
+    /// The offset never goes negative and the returned duration always stays
+    /// positive. When `source_duration` is `None` the request is only
+    /// normalised, because the source length is unknown.
+    pub fn clamp_trim(
+        offset: f64,
+        duration: f64,
+        source_duration: Option<f64>,
+    ) -> (f64, f64) {
+        const MIN_DURATION: f64 = 0.05;
+        let offset = offset.max(0.0);
+        let duration = duration.max(MIN_DURATION);
+        match source_duration.filter(|seconds| *seconds > 0.0) {
+            Some(source) => {
+                let offset = offset.min((source - MIN_DURATION).max(0.0));
+                let duration = duration.min((source - offset).max(MIN_DURATION));
+                (offset, duration)
+            }
+            None => (offset, duration),
+        }
     }
 }
 
@@ -202,5 +242,60 @@ impl Project {
     pub fn touch(&mut self) {
         self.updated_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn video_layer() -> Layer {
+        let mut layer = Layer::new("Clip", LayerType::Video);
+        layer.start_time = 1.0;
+        layer.duration = 5.0;
+        layer.media_offset = 2.0;
+        layer
+    }
+
+    #[test]
+    fn source_time_includes_media_offset() {
+        let layer = video_layer();
+        // Before the layer starts the local playhead is clamped to zero.
+        assert_eq!(layer.source_time_at(0.0), 2.0);
+        // At the layer in point the source starts at its in point.
+        assert_eq!(layer.source_time_at(1.0), 2.0);
+        assert_eq!(layer.source_time_at(3.5), 4.5);
+        // Past the layer out point the source stops at the out point.
+        assert_eq!(layer.source_time_at(10.0), 7.0);
+    }
+
+    #[test]
+    fn clamp_trim_respects_source_length() {
+        // Negative offsets are pulled back to zero.
+        assert_eq!(Layer::clamp_trim(-1.0, 2.0, None), (0.0, 2.0));
+        // Unknown source length leaves the window alone.
+        assert_eq!(Layer::clamp_trim(3.0, 4.0, None), (3.0, 4.0));
+        // Source length limits offset + duration.
+        assert_eq!(Layer::clamp_trim(3.0, 4.0, Some(6.0)), (3.0, 3.0));
+        let (offset, duration) = Layer::clamp_trim(9.0, 2.0, Some(6.0));
+        assert!((offset - 5.95).abs() < 1e-9);
+        assert!((duration - 0.05).abs() < 1e-9);
+        // The duration never collapses to zero or below.
+        assert_eq!(Layer::clamp_trim(0.0, -2.0, Some(6.0)), (0.0, 0.05));
+    }
+
+    #[test]
+    fn old_layer_json_defaults_trim_fields() {
+        let mut layer = video_layer();
+        layer.media_offset = 0.0;
+        layer.media_duration = None;
+        let json = serde_json::to_value(&layer).unwrap();
+        // Remove the new fields to mimic a project written by an older build.
+        let mut old = json.as_object().unwrap().clone();
+        old.remove("mediaOffset");
+        old.remove("mediaDuration");
+        let parsed: Layer = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
+        assert_eq!(parsed.media_offset, 0.0);
+        assert_eq!(parsed.media_duration, None);
     }
 }
