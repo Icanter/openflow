@@ -1,6 +1,9 @@
 use crate::AppState;
+use openflow_core::{LayerType, Project};
 use openflow_gpu::compositor::{render_frame_png, render_frame_rgba};
-use openflow_media::encoder::VideoEncoder;
+use openflow_media::audio::decode_audio_file;
+use openflow_media::encoder::{AudioSpec, VideoEncoder};
+use openflow_media::mix::{render_block, MixClip};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +14,14 @@ use tauri_plugin_dialog::DialogExt;
 /// Error returned when the user cancels a render. The frontend matches on the
 /// word "cancel" to tell cancellation apart from a real failure.
 const CANCELLED: &str = "Export cancelled";
+
+/// Audio is always muxed as 48 kHz stereo AAC.
+const EXPORT_AUDIO_RATE: u32 = 48_000;
+const EXPORT_AUDIO_CHANNELS: usize = 2;
+
+/// Frames per audio write. The AAC encoder works on 1024-frame blocks, and the
+/// sink writer buffers any remainder until finalization.
+const AUDIO_CHUNK_FRAMES: usize = 1024;
 
 const X264_PRESETS: &[&str] = &[
     "ultrafast",
@@ -79,6 +90,46 @@ fn ensure_output_folder(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Decode the audio of every audible Video/Audio layer into timeline clips.
+///
+/// This mirrors the preview mixer's rules: hidden or disabled layers are
+/// skipped, and a layer whose media has no decodable audio is logged and
+/// dropped instead of failing the export.
+fn build_mix_clips(project: &Project) -> Vec<MixClip> {
+    let mut clips = Vec::new();
+    for layer in &project.layers {
+        if !layer.visible || !layer.enabled || layer.duration <= 0.0 {
+            continue;
+        }
+        if !matches!(&layer.layer_type, LayerType::Video | LayerType::Audio) {
+            continue;
+        }
+        let Some(raw) = layer.media_path.as_deref() else {
+            continue;
+        };
+        let path = PathBuf::from(raw);
+        let start = layer.start_time.max(0.0);
+        // A layer always plays its source from time 0, so only `duration`
+        // seconds are needed regardless of where it sits on the timeline.
+        match decode_audio_file(&path, layer.duration) {
+            Ok(audio) if !audio.samples.is_empty() => clips.push(MixClip {
+                samples: audio.samples,
+                channels: audio.channels.max(1),
+                sample_rate: audio.sample_rate.max(1) as f64,
+                start,
+                end: start + layer.duration,
+                gain: 1.0,
+            }),
+            Ok(_) => {}
+            Err(err) => eprintln!(
+                "export: could not decode audio for layer '{}': {err}",
+                layer.name
+            ),
+        }
+    }
+    clips
+}
+
 /// Open a native save dialog for a video or frame export and return the chosen
 /// path. Returns `None` when the user cancels the dialog.
 #[tauri::command]
@@ -135,6 +186,7 @@ pub async fn export_video(
     scale: Option<f64>,
     crf: Option<u8>,
     preset: Option<String>,
+    include_audio: Option<bool>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     export_state: State<'_, ExportState>,
@@ -175,6 +227,25 @@ pub async fn export_video(
         let mut last_width = target_width;
         let mut last_height = 0u32;
 
+        // Decode the timeline audio once before rendering. An empty list means
+        // there is nothing to mux and the file stays video-only.
+        let mix_clips = if include_audio.unwrap_or(true) {
+            build_mix_clips(&project)
+        } else {
+            Vec::new()
+        };
+        let audio_spec = if mix_clips.is_empty() {
+            None
+        } else {
+            Some(AudioSpec {
+                sample_rate: EXPORT_AUDIO_RATE,
+                channels: EXPORT_AUDIO_CHANNELS as u16,
+            })
+        };
+        let mut audio_active = audio_spec.is_some();
+        let mut audio_pending: Vec<f32> = Vec::new();
+        let chunk_samples = AUDIO_CHUNK_FRAMES * EXPORT_AUDIO_CHANNELS;
+
         let mut run = || -> Result<String, String> {
             for frame in 0..total {
                 if cancel.load(Ordering::SeqCst) {
@@ -188,22 +259,64 @@ pub async fn export_video(
                 last_height = rendered.height;
 
                 if encoder.is_none() {
-                    encoder = Some(
-                        VideoEncoder::create(
-                            &output,
-                            rendered.width,
-                            rendered.height,
-                            fps,
-                            crf,
-                            &preset,
-                        )
-                        .map_err(|e| e.to_string())?,
-                    );
+                    let width = rendered.width;
+                    let height = rendered.height;
+                    encoder = Some(if audio_active {
+                        match VideoEncoder::create_with_audio(
+                            &output, width, height, fps, crf, &preset, audio_spec,
+                        ) {
+                            Ok(encoder) => encoder,
+                            Err(err) => {
+                                // Audio setup must never lose the render: retry
+                                // as a plain video-only sink writer.
+                                eprintln!(
+                                    "export: audio muxing unavailable, writing video only: {err}"
+                                );
+                                audio_active = false;
+                                audio_pending.clear();
+                                VideoEncoder::create(&output, width, height, fps, crf, &preset)
+                                    .map_err(|e| e.to_string())?
+                            }
+                        }
+                    } else {
+                        VideoEncoder::create(&output, width, height, fps, crf, &preset)
+                            .map_err(|e| e.to_string())?
+                    });
                 }
                 if let Some(encoder) = encoder.as_mut() {
                     encoder
                         .write_frame(&rendered.rgba)
                         .map_err(|e| e.to_string())?;
+
+                    if audio_active {
+                        // Cover exactly this frame's slice of the timeline.
+                        let start_sample =
+                            (time * EXPORT_AUDIO_RATE as f64).round() as u64;
+                        let end_sample =
+                            (((frame + 1) as f64 / fps) * EXPORT_AUDIO_RATE as f64).round() as u64;
+                        let wanted = end_sample.saturating_sub(start_sample) as usize;
+                        if wanted > 0 {
+                            let block = render_block(
+                                &mix_clips,
+                                start_sample as f64 / EXPORT_AUDIO_RATE as f64,
+                                wanted,
+                                EXPORT_AUDIO_RATE,
+                            );
+                            audio_pending.extend_from_slice(&block);
+                            while audio_pending.len() >= chunk_samples {
+                                let chunk: Vec<f32> =
+                                    audio_pending.drain(..chunk_samples).collect();
+                                if let Err(err) = encoder.write_audio(&chunk) {
+                                    eprintln!(
+                                        "export: audio write failed, continuing without audio: {err}"
+                                    );
+                                    audio_active = false;
+                                    audio_pending.clear();
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if frame % emit_every == 0 || frame + 1 == total {
@@ -221,9 +334,18 @@ pub async fn export_video(
                 }
             }
 
-            let encoder = encoder
+            let mut encoder = encoder
                 .take()
                 .ok_or_else(|| "No frames were rendered".to_string())?;
+
+            // Flush the final partial AAC block before finalizing.
+            if audio_active && !audio_pending.is_empty() {
+                let chunk: Vec<f32> = std::mem::take(&mut audio_pending);
+                if let Err(err) = encoder.write_audio(&chunk) {
+                    eprintln!("export: final audio block failed: {err}");
+                }
+            }
+
             encoder.finish().map_err(|e| e.to_string())?;
 
             let _ = app_handle.emit(

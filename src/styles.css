@@ -752,6 +752,12 @@ button.tree-item.selected { background: #16352b; color: #d8fff5; }
 }
 .export-path-input:hover { border-color: #555; }
 .export-slider { width: 100%; accent-color: #00d4aa; }
+.export-field > label.export-checkbox {
+  display: flex; flex-direction: row; align-items: center; gap: 8px;
+  cursor: pointer; font-size: 12px; color: #ccc; text-transform: none;
+  letter-spacing: normal;
+}
+.export-checkbox input { accent-color: #00d4aa; }
 
 /* Quality preset buttons */
 .quality-options { display: flex; gap: 8px; }

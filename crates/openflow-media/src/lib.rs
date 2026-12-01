@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod decoder;
 pub mod encoder;
+pub mod mix;
 
 pub mod isobmff;
 pub mod mkv;

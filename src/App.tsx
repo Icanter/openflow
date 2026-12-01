@@ -336,6 +336,7 @@ function App() {
   const [exportPath, setExportPath] = useState("");
   const [exportScale, setExportScale] = useState(1);
   const [exportQuality, setExportQuality] = useState<ExportQuality>("balanced");
+  const [exportAudio, setExportAudio] = useState(true);
   const [exportRunning, setExportRunning] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [exportError, setExportError] = useState("");
@@ -597,6 +598,7 @@ function App() {
         scale: exportScale,
         crf: quality.crf,
         preset: quality.preset,
+        includeAudio: exportAudio,
       });
       setExportJobs(jobs => [
         { id: ++exportJobIdRef.current, path: output, width, height, frames, status: "done" as ExportJob["status"] },
@@ -626,7 +628,7 @@ function App() {
     } finally {
       setExportRunning(false);
     }
-  }, [project, exportRunning, exportPath, exportQuality, exportScale, flashStatus, pauseBackend]);
+  }, [project, exportRunning, exportPath, exportQuality, exportScale, exportAudio, flashStatus, pauseBackend]);
 
   const cancelExport = useCallback(() => {
     invoke("cancel_export").catch(console.error);
@@ -1758,6 +1760,17 @@ function App() {
                   onChange={e => setExportScale(Number(e.target.value))}
                   className="export-slider"
                 />
+              </div>
+
+              <div className="export-field">
+                <label className="export-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={exportAudio}
+                    onChange={e => setExportAudio(e.target.checked)}
+                  />
+                  Include audio (AAC stereo)
+                </label>
               </div>
 
               {exportProgress && (

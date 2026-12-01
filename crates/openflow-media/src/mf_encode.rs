@@ -13,22 +13,39 @@ use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use windows::core::{GUID, HSTRING};
+use windows::core::{GUID, HSTRING, Interface};
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncH264VProfile_High, IMFAttributes, IMFByteStream, IMFMediaType, IMFSinkWriter,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
-    MFMediaType_Video, MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32,
-    MFVideoInterlace_Progressive, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MFSTARTUP_FULL, MF_VERSION,
+    eAVEncH264VProfile_High, IMFAttributes, IMFByteStream, IMFCollection, IMFMediaType,
+    IMFSinkWriter, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFStartup,
+    MFTranscodeGetAudioOutputAvailableTypes, MFVideoFormat_H264, MFVideoFormat_RGB32,
+    MFVideoInterlace_Progressive, MFT_ENUM_FLAG_ALL, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
+    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MFSTARTUP_FULL, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
+/// Audio format requested for the muxed track. Export always asks for
+/// 48 kHz stereo, the AAC encoder's preferred layout.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioSpec {
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
 /// Streaming H.264/MP4 encoder backed by the Windows Media Foundation sink
-/// writer.
+/// writer. When an [`AudioSpec`] is supplied the writer also carries an AAC
+/// track fed by interleaved 16-bit PCM.
 pub struct MfVideoEncoder {
     writer: IMFSinkWriter,
     stream: u32,
+    audio_stream: Option<u32>,
+    audio_rate: u32,
+    audio_channels: u16,
+    audio_frames: u64,
     width: u32,
     height: u32,
     fps: f64,
@@ -41,6 +58,22 @@ impl MfVideoEncoder {
     /// encoder. Returns an error when Media Foundation is unavailable or the
     /// requested resolution/codec is unsupported.
     pub fn create(path: &Path, width: u32, height: u32, fps: f64, bitrate: u64) -> Result<Self> {
+        Self::create_with_audio(path, width, height, fps, bitrate, None)
+    }
+
+    /// Same as [`Self::create`], optionally adding an AAC audio stream.
+    ///
+    /// The audio input is interleaved 16-bit PCM at `audio.sample_rate`; the
+    /// sink writer inserts the Media Foundation AAC encoder and muxes both
+    /// tracks into the MP4.
+    pub fn create_with_audio(
+        path: &Path,
+        width: u32,
+        height: u32,
+        fps: f64,
+        bitrate: u64,
+        audio: Option<AudioSpec>,
+    ) -> Result<Self> {
         ensure_com();
         ensure_platform()?;
 
@@ -74,6 +107,13 @@ impl MfVideoEncoder {
         })?;
         let stream = win("AddStream", unsafe { writer.AddStream(&output) })?;
 
+        let mut audio_stream = None;
+        let mut audio_input: Option<IMFMediaType> = None;
+        if let Some(spec) = audio {
+            audio_stream = Some(add_audio_stream(&writer, spec)?);
+            audio_input = Some(pcm_input_type(spec)?);
+        }
+
         let input = create_media_type()?;
         set_guid(&input, &MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         set_guid(&input, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
@@ -98,11 +138,26 @@ impl MfVideoEncoder {
         win("SetInputMediaType", unsafe {
             writer.SetInputMediaType(stream, &input, None::<&IMFAttributes>)
         })?;
+
+        if let (Some(audio_stream), Some(pcm)) = (audio_stream, audio_input.as_ref()) {
+            win("SetInputMediaType (audio)", unsafe {
+                writer.SetInputMediaType(audio_stream, pcm, None::<&IMFAttributes>)
+            })?;
+        }
+
         win("BeginWriting", unsafe { writer.BeginWriting() })?;
+
+        let (audio_rate, audio_channels) = audio
+            .map(|spec| (spec.sample_rate, spec.channels))
+            .unwrap_or((48_000, 2));
 
         Ok(Self {
             writer,
             stream,
+            audio_stream,
+            audio_rate,
+            audio_channels,
+            audio_frames: 0,
             width,
             height,
             fps,
@@ -152,6 +207,66 @@ impl MfVideoEncoder {
         })?;
 
         self.frame_index += 1;
+        Ok(())
+    }
+
+    /// Write one block of interleaved stereo `f32` audio in `[-1.0, 1.0]`.
+    ///
+    /// Samples are converted to 16-bit PCM and timestamped from the running
+    /// frame counter, so blocks stay contiguous in the muxed track. A no-op
+    /// when the encoder was created without audio.
+    pub fn write_audio(&mut self, interleaved: &[f32]) -> Result<()> {
+        let Some(stream) = self.audio_stream else {
+            return Ok(());
+        };
+        let channels = self.audio_channels.max(1) as usize;
+        let frames = interleaved.len() / channels;
+        if frames == 0 {
+            return Ok(());
+        }
+
+        let byte_len = frames * channels * 2;
+        let buffer = win("MFCreateMemoryBuffer", unsafe {
+            MFCreateMemoryBuffer(byte_len as u32)
+        })?;
+        let mut data: *mut u8 = std::ptr::null_mut();
+        let mut capacity = 0u32;
+        win("lock audio buffer", unsafe {
+            buffer.Lock(&mut data, Some(&mut capacity), None)
+        })?;
+        if data.is_null() || (capacity as usize) < byte_len {
+            let _ = unsafe { buffer.Unlock() };
+            return Err(anyhow!("Media Foundation audio buffer is too small"));
+        }
+        unsafe {
+            let output = std::slice::from_raw_parts_mut(data, byte_len);
+            for (index, value) in interleaved.iter().take(frames * channels).enumerate() {
+                let scaled = (value.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                let bytes = scaled.to_le_bytes();
+                output[index * 2] = bytes[0];
+                output[index * 2 + 1] = bytes[1];
+            }
+        }
+        let _ = unsafe { buffer.Unlock() };
+
+        win("SetCurrentLength (audio)", unsafe {
+            buffer.SetCurrentLength(byte_len as u32)
+        })?;
+        let sample = win("MFCreateSample (audio)", unsafe { MFCreateSample() })?;
+        win("AddBuffer (audio)", unsafe { sample.AddBuffer(&buffer) })?;
+
+        let rate = self.audio_rate.max(1) as f64;
+        let time = (self.audio_frames as f64 * 10_000_000.0 / rate).round() as i64;
+        let duration = (frames as f64 * 10_000_000.0 / rate).round().max(1.0) as i64;
+        win("SetSampleTime (audio)", unsafe { sample.SetSampleTime(time) })?;
+        win("SetSampleDuration (audio)", unsafe {
+            sample.SetSampleDuration(duration)
+        })?;
+        win("WriteSample (audio)", unsafe {
+            self.writer.WriteSample(stream, &sample)
+        })?;
+
+        self.audio_frames += frames as u64;
         Ok(())
     }
 
@@ -211,6 +326,85 @@ impl Drop for MfVideoEncoder {
 
 fn create_media_type() -> Result<IMFMediaType> {
     win("MFCreateMediaType", unsafe { MFCreateMediaType() })
+}
+
+/// Add the AAC output stream to the sink writer and return its index.
+fn add_audio_stream(writer: &IMFSinkWriter, spec: AudioSpec) -> Result<u32> {
+    let output = aac_output_type(spec)?;
+    win("AddStream (audio)", unsafe { writer.AddStream(&output) })
+}
+
+/// Prefer a real AAC encoder output type so Media Foundation fills in every
+/// attribute the encoder needs; fall back to a hand-built AAC media type when
+/// enumeration fails.
+fn aac_output_type(spec: AudioSpec) -> Result<IMFMediaType> {
+    if let Ok(types) = unsafe {
+        MFTranscodeGetAudioOutputAvailableTypes(
+            &MFAudioFormat_AAC,
+            MFT_ENUM_FLAG_ALL.0 as u32,
+            None::<&IMFAttributes>,
+        )
+    } {
+        if let Some(found) = find_audio_type(&types, spec) {
+            return Ok(found);
+        }
+    }
+    fallback_aac_type(spec)
+}
+
+fn find_audio_type(types: &IMFCollection, spec: AudioSpec) -> Option<IMFMediaType> {
+    let count = unsafe { types.GetElementCount() }.ok()?;
+    for index in 0..count {
+        let Ok(element) = (unsafe { types.GetElement(index) }) else {
+            continue;
+        };
+        let Ok(media_type) = element.cast::<IMFMediaType>() else {
+            continue;
+        };
+        let rate = unsafe { media_type.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND) }.unwrap_or(0);
+        let channels = unsafe { media_type.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS) }.unwrap_or(0);
+        let bits = unsafe { media_type.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE) }.unwrap_or(0);
+        if rate == spec.sample_rate && channels == spec.channels as u32 && bits == 16 {
+            return Some(media_type);
+        }
+    }
+    None
+}
+
+fn fallback_aac_type(spec: AudioSpec) -> Result<IMFMediaType> {
+    let media_type = create_media_type()?;
+    set_guid(&media_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+    set_guid(&media_type, &MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+    set_u32(&media_type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, spec.sample_rate)?;
+    set_u32(&media_type, &MF_MT_AUDIO_NUM_CHANNELS, spec.channels as u32)?;
+    set_u32(&media_type, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+    set_u32(&media_type, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
+    set_u32(
+        &media_type,
+        &MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
+        0x29,
+    )?;
+    Ok(media_type)
+}
+
+/// Interleaved 16-bit PCM at `spec.sample_rate`, matching the sink writer's
+/// audio input requirement.
+fn pcm_input_type(spec: AudioSpec) -> Result<IMFMediaType> {
+    let media_type = create_media_type()?;
+    let block_alignment = spec.channels.max(1) as u32 * 2;
+    set_guid(&media_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+    set_guid(&media_type, &MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+    set_u32(&media_type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, spec.sample_rate)?;
+    set_u32(&media_type, &MF_MT_AUDIO_NUM_CHANNELS, spec.channels as u32)?;
+    set_u32(&media_type, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+    set_u32(&media_type, &MF_MT_AUDIO_BLOCK_ALIGNMENT, block_alignment)?;
+    set_u32(
+        &media_type,
+        &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+        spec.sample_rate.saturating_mul(block_alignment),
+    )?;
+    set_u32(&media_type, &MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+    Ok(media_type)
 }
 
 fn set_guid(media_type: &IMFMediaType, key: &GUID, value: &GUID) -> Result<()> {
