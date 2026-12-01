@@ -247,6 +247,30 @@ fn update_layer(layer: Layer, state: State<AppState>) -> Result<Layer, String> {
 }
 
 #[tauri::command]
+fn set_layer_trim(
+    layer_id: String,
+    offset: f64,
+    duration: f64,
+    state: State<AppState>,
+) -> Result<Layer, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let layer = project
+        .layer_mut(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    if !matches!(layer.layer_type, LayerType::Video | LayerType::Audio) {
+        return Err("Only video and audio layers can be trimmed".to_string());
+    }
+    let (offset, duration) = Layer::clamp_trim(offset, duration, layer.media_duration);
+    layer.media_offset = offset;
+    layer.duration = duration;
+    let layer = layer.clone();
+    project.touch();
+    Ok(layer)
+}
+
+#[tauri::command]
 fn delete_layer(layer_id: String, state: State<AppState>) -> Result<bool, String> {
     let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
@@ -673,14 +697,17 @@ async fn import_media(
     let comp_h = project.composition.height.max(1) as f64;
 
     if is_audio {
-        let duration = openflow_media::audio::probe_audio_duration(&path).unwrap_or(5.0);
+        let source_duration = openflow_media::audio::probe_audio_duration(&path);
+        let duration = source_duration.unwrap_or(5.0);
         layer.width = comp_w * 0.6;
         layer.height = 40.0;
         layer.x = comp_w / 2.0;
         layer.y = comp_h / 2.0;
         layer.duration = duration.clamp(0.1, project.composition.duration.max(0.1));
+        layer.media_duration = source_duration.filter(|seconds| *seconds > 0.0);
     } else {
-        let info = openflow_media::probe(&path).unwrap_or(openflow_media::MediaInfo {
+        let probed = openflow_media::probe(&path);
+        let info = probed.unwrap_or(openflow_media::MediaInfo {
             width: 1920,
             height: 1080,
             duration: 5.0,
@@ -697,6 +724,11 @@ async fn import_media(
         } else {
             project.composition.duration
         };
+        if is_video {
+            // Remember the source length so the trim UI can clamp the out
+            // point instead of running past the end of the file.
+            layer.media_duration = Some(info.duration).filter(|seconds| *seconds > 0.0);
+        }
     }
 
     project.add_layer(layer.clone());
@@ -748,6 +780,7 @@ fn main() {
             load_project,
             add_layer,
             update_layer,
+            set_layer_trim,
             delete_layer,
             add_keyframe,
             remove_keyframe,

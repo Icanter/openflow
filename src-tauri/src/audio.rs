@@ -18,6 +18,8 @@ struct Clip {
     sample_rate: f64,
     start: f64,
     end: f64,
+    /// Seconds into the source where the clip begins playing.
+    offset: f64,
     gain: f32,
 }
 
@@ -232,7 +234,11 @@ fn mix(clips: &[Clip], time: f64) -> (f32, f32) {
             continue;
         }
         let channels = clip.channels.max(1);
-        let source = (time - clip.start) * clip.sample_rate;
+        // The source playhead is the local time plus the in point, but the
+        // decoded buffer already begins at that in point, so map it back into
+        // the trimmed buffer.
+        let source_time = (time - clip.start) + clip.offset;
+        let source = (source_time - clip.offset) * clip.sample_rate;
         let index = source.floor() as usize;
         let frac = (source - index as f64) as f32;
         let total_frames = clip.samples.len() / channels;
@@ -265,6 +271,9 @@ pub struct AudioClipSpec {
     pub path: String,
     pub start: f64,
     pub duration: f64,
+    /// Seconds into the source where playback should begin.
+    #[serde(default)]
+    pub offset: f64,
     #[serde(default = "default_gain")]
     pub gain: f64,
 }
@@ -280,16 +289,17 @@ fn decode_clips(specs: Vec<AudioClipSpec>) -> Vec<Clip> {
             continue;
         }
         let path = std::path::PathBuf::from(&spec.path);
-        // A layer always plays its source from time 0, so only `duration`
-        // seconds are needed regardless of where it sits on the timeline.
+        // Only the trimmed window is needed, starting at the source in point.
+        let offset = spec.offset.max(0.0);
         let max_seconds = spec.duration.max(0.1);
-        match openflow_media::audio::decode_audio_file(&path, max_seconds) {
+        match openflow_media::audio::decode_audio_file_range(&path, offset, max_seconds) {
             Ok(audio) if !audio.samples.is_empty() => clips.push(Clip {
                 samples: audio.samples,
                 channels: audio.channels.max(1),
                 sample_rate: audio.sample_rate.max(1) as f64,
                 start: spec.start.max(0.0),
                 end: spec.start.max(0.0) + spec.duration,
+                offset,
                 gain: spec.gain.clamp(0.0, 4.0) as f32,
             }),
             Ok(_) => {}
