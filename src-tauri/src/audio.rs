@@ -18,8 +18,6 @@ struct Clip {
     sample_rate: f64,
     start: f64,
     end: f64,
-    /// Seconds into the source where the clip begins playing.
-    offset: f64,
     gain: f32,
 }
 
@@ -234,11 +232,9 @@ fn mix(clips: &[Clip], time: f64) -> (f32, f32) {
             continue;
         }
         let channels = clip.channels.max(1);
-        // The source playhead is the local time plus the in point, but the
-        // decoded buffer already begins at that in point, so map it back into
-        // the trimmed buffer.
-        let source_time = (time - clip.start) + clip.offset;
-        let source = (source_time - clip.offset) * clip.sample_rate;
+        // The decoded buffer already begins at the source in point, so the
+        // local timeline position maps straight into it.
+        let source = (time - clip.start) * clip.sample_rate;
         let index = source.floor() as usize;
         let frac = (source - index as f64) as f32;
         let total_frames = clip.samples.len() / channels;
@@ -299,7 +295,6 @@ fn decode_clips(specs: Vec<AudioClipSpec>) -> Vec<Clip> {
                 sample_rate: audio.sample_rate.max(1) as f64,
                 start: spec.start.max(0.0),
                 end: spec.start.max(0.0) + spec.duration,
-                offset,
                 gain: spec.gain.clamp(0.0, 4.0) as f32,
             }),
             Ok(_) => {}
