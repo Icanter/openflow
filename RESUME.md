@@ -226,10 +226,13 @@ verbatim. Feature-level inspiration with original implementation is fine.
 ## Handoff for the next agent (updated 2026-12-01)
 
 ### Verified state
-- `main` now contains **audio export** and **source in/out trimming**. CI is
-  green on both branches: `feat/source-trim` run `46572316560` (`aeac4be`) and
-  `feat/audio-export` run `46573149874` (`e5ea4e3`). The merge commit on `main`
-  is the authoritative build; check the newest `main` run.
+- `main` is at `7c422d6` (2026-12-01): audio export, source in/out trimming,
+  audio-clock preview sync, and per-layer volume/mute. CI run `46579385345` for
+  that commit was **still building at handoff**; check it (and any newer `main`
+  run) first. Earlier merge `5241cf9` was green (run `46575631725`, artifact zip
+  9.06 MB, MSI 5.50 MB, NSIS 3.78 MB).
+- CI is green on both feature branches: `feat/source-trim` run `46572316560`
+  (`aeac4be`) and `feat/audio-export` run `46573149874` (`e5ea4e3`).
 - Earlier green runs: `46428063145` (`768d2d8`, docs), `46335433161`
   (`9acc8d9`), `46333470501` (`22c2fad`, audio preview), `46331767465`
   (`db0e7fd`), `46219281580` (`eafd304`, ffmpeg-free build).
