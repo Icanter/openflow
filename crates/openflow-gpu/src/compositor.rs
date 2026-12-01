@@ -272,12 +272,14 @@ fn draw_layer(
         }
         LayerType::Video | LayerType::Image => {
             let is_video = matches!(layer.layer_type, LayerType::Video);
+            // Video playback starts at the layer's source in point.
+            let source_time = elapsed + layer.media_offset.max(0.0);
             let decoded = layer.media_path.as_deref().map(Path::new).and_then(|p| {
                 if is_video {
                     if media_width > 704 {
-                        openflow_media::decode_video_frame_hq(p, elapsed, media_width).ok()
+                        openflow_media::decode_video_frame_hq(p, source_time, media_width).ok()
                     } else {
-                        openflow_media::decode_video_frame(p, elapsed, 640).ok()
+                        openflow_media::decode_video_frame(p, source_time, 640).ok()
                     }
                 } else if openflow_media::is_image_path(p) {
                     openflow_media::decode_image(p).ok()
