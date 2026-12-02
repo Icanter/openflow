@@ -13,12 +13,31 @@ use uuid::Uuid;
 
 mod audio;
 mod export;
+mod history;
 
 // ─── App State ───────────────────────────────────────────────────────────────
 
 struct AppState {
     project: Mutex<Option<Project>>,
     timeline: Mutex<Timeline>,
+    history: Mutex<history::History>,
+}
+
+/// Remember the current project state so the next edit can be undone.
+///
+/// Call after locking `project` and before mutating it. Errors from a poisoned
+/// history lock are ignored: history is a convenience, not a correctness
+/// requirement.
+fn record_history(state: &AppState, project: &Project) {
+    if let Ok(mut history) = state.history.lock() {
+        history.record(project);
+    }
+}
+
+fn clear_history(state: &AppState) {
+    if let Ok(mut history) = state.history.lock() {
+        history.clear();
+    }
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -170,6 +189,7 @@ fn new_project(
 
     *state.timeline.lock().map_err(|e| e.to_string())? = Timeline::new();
     *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
+    clear_history(&state);
     Ok(project)
 }
 
@@ -196,7 +216,42 @@ fn load_project(path: String, state: State<AppState>) -> Result<Project, String>
     let project: Project = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     *state.timeline.lock().map_err(|e| e.to_string())? = Timeline::new();
     *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
+    clear_history(&state);
     Ok(project)
+}
+
+// ─── History Commands ────────────────────────────────────────────────────────
+
+/// Restore the project as it was before the most recent edit.
+///
+/// Returns `false` when there is nothing left to undo.
+#[tauri::command]
+fn undo(state: State<AppState>) -> Result<bool, String> {
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let mut history = state.history.lock().map_err(|e| e.to_string())?;
+    match history.undo(project) {
+        Some(previous) => {
+            *project = previous;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Re-apply the most recently undone edit.
+#[tauri::command]
+fn redo(state: State<AppState>) -> Result<bool, String> {
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let mut history = state.history.lock().map_err(|e| e.to_string())?;
+    match history.redo(project) {
+        Some(next) => {
+            *project = next;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
 
 // ─── Layer Commands ──────────────────────────────────────────────────────────
@@ -206,6 +261,7 @@ fn add_layer(spec: NewLayerSpec, state: State<AppState>) -> Result<Layer, String
     let layer_type = parse_layer_type(&spec.layer_type)?;
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    record_history(&state, project);
 
     let name = spec
         .name
@@ -238,6 +294,7 @@ fn add_layer(spec: NewLayerSpec, state: State<AppState>) -> Result<Layer, String
 fn update_layer(layer: Layer, state: State<AppState>) -> Result<Layer, String> {
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    record_history(&state, project);
     let slot = project
         .layer_mut(layer.id)
         .ok_or_else(|| format!("Layer {} not found", layer.id))?;
@@ -256,6 +313,7 @@ fn set_layer_trim(
     let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    record_history(&state, project);
     let layer = project
         .layer_mut(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
@@ -275,6 +333,7 @@ fn delete_layer(layer_id: String, state: State<AppState>) -> Result<bool, String
     let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    record_history(&state, project);
     let removed = project.remove_layer(id);
     project.touch();
     Ok(removed)
@@ -296,6 +355,7 @@ fn add_keyframe(
     let easing = parse_easing(easing.as_deref().unwrap_or("linear"));
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    record_history(&state, project);
     let layer = project
         .layer_mut(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
@@ -348,6 +408,7 @@ fn remove_keyframe(
     let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    record_history(&state, project);
     let layer = project
         .layer_mut(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
@@ -385,6 +446,7 @@ fn update_keyframe(
     let target_time = new_time.map(|t| t.max(0.0));
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    record_history(&state, project);
     let layer = project
         .layer_mut(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
@@ -531,6 +593,7 @@ fn apply_effect(
     let project = guard.as_mut().ok_or("No project loaded")?;
     let effect_id = effect_name.to_lowercase().replace(' ', "_").replace('-', "_");
     if !project.effects.iter().any(|e| e.effect_id == effect_id) {
+        record_history(&state, project);
         project.effects.push(ActiveEffect {
             effect_id,
             params: params.unwrap_or_default(),
@@ -550,7 +613,10 @@ fn set_effect_param(
 ) -> Result<Vec<ActiveEffect>, String> {
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
-    if let Some(effect) = project.effects.iter_mut().find(|e| e.effect_id == effect_id) {
+    let index = project.effects.iter().position(|e| e.effect_id == effect_id);
+    if let Some(index) = index {
+        record_history(&state, project);
+        let effect = &mut project.effects[index];
         effect.params.insert(key, serde_json::json!(value));
         project.touch();
     }
@@ -564,7 +630,10 @@ fn toggle_effect(
 ) -> Result<Vec<ActiveEffect>, String> {
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
-    if let Some(effect) = project.effects.iter_mut().find(|e| e.effect_id == effect_id) {
+    let index = project.effects.iter().position(|e| e.effect_id == effect_id);
+    if let Some(index) = index {
+        record_history(&state, project);
+        let effect = &mut project.effects[index];
         effect.enabled = !effect.enabled;
         project.touch();
     }
@@ -578,8 +647,11 @@ fn remove_effect(
 ) -> Result<Vec<ActiveEffect>, String> {
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
-    project.effects.retain(|e| e.effect_id != effect_id);
-    project.touch();
+    if project.effects.iter().any(|e| e.effect_id == effect_id) {
+        record_history(&state, project);
+        project.effects.retain(|e| e.effect_id != effect_id);
+        project.touch();
+    }
     Ok(project.effects.clone())
 }
 
@@ -676,6 +748,7 @@ async fn import_media(
 
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    record_history(&state, project);
 
     let name = path
         .file_name()
@@ -770,6 +843,7 @@ fn main() {
         .manage(AppState {
             project: Mutex::new(None),
             timeline: Mutex::new(Timeline::new()),
+            history: Mutex::new(history::History::default()),
         })
         .manage(export::ExportState::default())
         .manage(audio::AudioState::default())
@@ -778,6 +852,8 @@ fn main() {
             get_project,
             save_project,
             load_project,
+            undo,
+            redo,
             add_layer,
             update_layer,
             set_layer_trim,

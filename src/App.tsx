@@ -184,6 +184,18 @@ const IconAudio = () => (
     <path d="M8 2v8" /><path d="M4 6v4" /><path d="M12 4v8" />
   </svg>
 );
+const IconUndo = () => (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M3 7h6.5a3.5 3.5 0 0 1 0 7H6.5" />
+    <path d="M6 4 3 7l3 3" />
+  </svg>
+);
+const IconRedo = () => (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M13 7H6.5a3.5 3.5 0 0 0 0 7h3" />
+    <path d="m10 4 3 3-3 3" />
+  </svg>
+);
 const IconEffect = () => (
   <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
     <circle cx="8" cy="8" r="2" />
@@ -518,6 +530,29 @@ function App() {
     }
   }, [project, flashStatus]);
 
+  // ── History ────────────────────────────────────────────────────────────────
+  const applyHistory = useCallback(async (direction: "undo" | "redo") => {
+    try {
+      const changed = await invoke<boolean>(direction);
+      if (!changed) {
+        flashStatus(direction === "undo" ? "Nothing to undo" : "Nothing to redo");
+        return;
+      }
+      const p = await refresh();
+      if (p) {
+        // The restored project may no longer contain the selected layer.
+        setSelectedLayerId(prev =>
+          prev && p.layers.some(l => l.id === prev) ? prev : null
+        );
+        const last = Math.max(0, Math.round(p.composition.duration * p.composition.fps) - 1);
+        setCurrentFrame(frame => Math.min(frame, last));
+      }
+      flashStatus(direction === "undo" ? "Undo" : "Redo");
+    } catch (e) {
+      console.error(e);
+    }
+  }, [refresh, flashStatus]);
+
   // ── Playback ───────────────────────────────────────────────────────────────
   const togglePlay = useCallback(async () => {
     if (!project) return;
@@ -773,17 +808,28 @@ function App() {
     return () => window.clearInterval(timer);
   }, [playing, fps, durationFrames]);
 
-  // Space bar toggles playback, arrows step frames
+  // Space bar toggles playback, arrows step frames, Ctrl+Z/Ctrl+Y edit history
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        void applyHistory(e.shiftKey ? "redo" : "undo");
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        void applyHistory("redo");
+        return;
+      }
       if (e.code === "Space") { e.preventDefault(); void togglePlay(); }
       if (e.code === "ArrowRight") { e.preventDefault(); stepFrame(1); }
       if (e.code === "ArrowLeft") { e.preventDefault(); stepFrame(-1); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [togglePlay, stepFrame]);
+  }, [togglePlay, stepFrame, applyHistory]);
 
   // Evaluate selected layer transform from the Rust animation engine
   useEffect(() => {
@@ -1297,6 +1343,9 @@ function App() {
               </span>}
         </div>
         <div className="titlebar-controls">
+          <button className="tb-btn" title="Undo (Ctrl+Z)" onClick={() => { void applyHistory("undo"); }}><IconUndo /></button>
+          <button className="tb-btn" title="Redo (Ctrl+Shift+Z / Ctrl+Y)" onClick={() => { void applyHistory("redo"); }}><IconRedo /></button>
+          <span className="tb-sep" />
           <button className="tb-btn" title="Save (writes openflow-project.ofproj)" onClick={saveProject}>💾</button>
         </div>
       </header>

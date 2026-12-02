@@ -86,6 +86,7 @@ body {
   font-size: 14px; padding: 2px 6px; border-radius: 4px;
 }
 .tb-btn:hover { background: #2d2d2d; color: #fff; }
+.tb-sep { width: 1px; height: 14px; background: #333; margin: 0 2px; }
 
 /* ═══════════════════════════════════════════════════════════════════════════
    MENU BAR
