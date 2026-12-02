@@ -220,6 +220,80 @@ fn load_project(path: String, state: State<AppState>) -> Result<Project, String>
     Ok(project)
 }
 
+// ─── Autosave / Recovery ─────────────────────────────────────────────────────
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AutosaveInfo {
+    path: String,
+    saved_at: u64,
+    project_name: String,
+}
+
+/// Location of the recovery file inside the app's data directory.
+fn autosave_file(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("autosave.ofproj"))
+}
+
+/// Persist the current project to the recovery file.
+///
+/// Writes to a temporary file first so a crash mid-write cannot leave a
+/// half-serialized project behind.
+#[tauri::command]
+fn autosave(app: tauri::AppHandle, state: State<AppState>) -> Result<(), String> {
+    let guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_ref().ok_or("No project loaded")?;
+    let path = autosave_file(&app)?;
+    let json = serde_json::to_string_pretty(project).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("ofproj.tmp");
+    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Describe the recovery file, or `None` when nothing has been autosaved yet.
+#[tauri::command]
+fn autosave_info(app: tauri::AppHandle) -> Option<AutosaveInfo> {
+    let path = autosave_file(&app).ok()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let saved_at = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)?;
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let project: Project = serde_json::from_str(&raw).ok()?;
+    Some(AutosaveInfo {
+        path: path.to_string_lossy().to_string(),
+        saved_at,
+        project_name: project.name,
+    })
+}
+
+/// Load the recovery file and make it the active project.
+#[tauri::command]
+fn restore_autosave(app: tauri::AppHandle, state: State<AppState>) -> Result<Project, String> {
+    let path = autosave_file(&app)?;
+    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let project: Project = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    *state.timeline.lock().map_err(|e| e.to_string())? = Timeline::new();
+    *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
+    clear_history(&state);
+    Ok(project)
+}
+
+/// Delete the recovery file once its contents are no longer needed.
+#[tauri::command]
+fn clear_autosave(app: tauri::AppHandle) -> Result<(), String> {
+    let path = autosave_file(&app)?;
+    if path.exists() {
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 // ─── History Commands ────────────────────────────────────────────────────────
 
 /// Restore the project as it was before the most recent edit.
@@ -921,6 +995,10 @@ fn main() {
             get_project,
             save_project,
             load_project,
+            autosave,
+            autosave_info,
+            restore_autosave,
+            clear_autosave,
             undo,
             redo,
             add_layer,

@@ -65,6 +65,11 @@ interface Project {
   layers: Layer[];
   effects: ActiveEffect[];
 }
+interface AutosaveInfo {
+  path: string;
+  savedAt: number;
+  projectName: string;
+}
 interface AudioClipSpec {
   path: string;
   start: number;
@@ -353,6 +358,7 @@ function App() {
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [status, setStatus] = useState("");
   const [dragActive, setDragActive] = useState(false);
+  const [autosave, setAutosave] = useState<AutosaveInfo | null>(null);
   const [busy, setBusy] = useState(false);
   // New-project creation modal state
   const [showNewProjectModal, setShowNewProjectModal] = useState(false);
@@ -479,6 +485,47 @@ function App() {
     return p;
   }, [applyProject]);
 
+  // Look for a recovery file left behind by a previous session.
+  useEffect(() => {
+    invoke<AutosaveInfo | null>("autosave_info")
+      .then(info => { if (info) setAutosave(info); })
+      .catch(console.error);
+  }, []);
+
+  const restoreAutosave = useCallback(async () => {
+    setBusy(true);
+    try {
+      const p = await invoke<Project>("restore_autosave");
+      applyProject(p);
+      setAutosave(null);
+      setCurrentFrame(0);
+      setSelectedLayerId(p.layers[0]?.id ?? null);
+      flashStatus(`Recovered ${p.name}`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not recover the autosave");
+    } finally {
+      setBusy(false);
+    }
+  }, [applyProject, flashStatus]);
+
+  // Persist an autosave shortly after the project stops changing.
+  const autosaveTimer = useRef<number | null>(null);
+  useEffect(() => {
+    if (!project) return;
+    if (autosaveTimer.current !== null) window.clearTimeout(autosaveTimer.current);
+    autosaveTimer.current = window.setTimeout(() => {
+      autosaveTimer.current = null;
+      invoke("autosave").catch(console.error);
+    }, 2500);
+    return () => {
+      if (autosaveTimer.current !== null) {
+        window.clearTimeout(autosaveTimer.current);
+        autosaveTimer.current = null;
+      }
+    };
+  }, [project]);
+
   // Preset definitions: label, resolution, default fps options
   const PRESETS: { key: ProjPreset; label: string; w: number; h: number }[] = [
     { key: "1080p", label: "1080p HD", w: 1920, h: 1080 },
@@ -513,6 +560,9 @@ function App() {
       setPlaying(false);
       setSelectedLayerId(p.layers.length > 1 ? p.layers[1].id : p.layers[0]?.id ?? null);
       setShowNewProjectModal(false);
+      // A fresh project supersedes any previous recovery file.
+      setAutosave(null);
+      invoke("clear_autosave").catch(() => {});
     } catch (e) {
       console.error(e);
       flashStatus("Could not create project");
@@ -1276,6 +1326,16 @@ function App() {
           </div>
           <p className="splash-sub">Professional Motion Compositing &amp; VFX Editor</p>
           <div className="splash-actions">
+            {autosave && (
+              <button
+                className="btn-secondary"
+                onClick={restoreAutosave}
+                disabled={busy}
+                title={`Autosaved ${new Date(autosave.savedAt).toLocaleString()}`}
+              >
+                ↺ Restore “{autosave.projectName}”
+              </button>
+            )}
             <button className="btn-primary" onClick={() => setShowNewProjectModal(true)} disabled={busy}>
               ✦ New Project
             </button>
