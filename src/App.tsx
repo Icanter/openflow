@@ -7,6 +7,7 @@ import type {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 // ─── Backend Types (mirror openflow-core serde output) ───────────────────────
 interface Point { x: number; y: number }
@@ -351,6 +352,7 @@ function App() {
   const [projectFilter, setProjectFilter] = useState("");
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [status, setStatus] = useState("");
+  const [dragActive, setDragActive] = useState(false);
   const [busy, setBusy] = useState(false);
   // New-project creation modal state
   const [showNewProjectModal, setShowNewProjectModal] = useState(false);
@@ -948,6 +950,51 @@ function App() {
     }
   }, [refresh, flashStatus]);
 
+  // Drag-and-drop import. Tauri intercepts OS file drops, so the HTML5 drop
+  // events never fire; enter/over only toggle the drop hint.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    getCurrentWebview()
+      .onDragDropEvent(event => {
+        if (event.payload.type === "drop") {
+          setDragActive(false);
+          const paths = event.payload.paths;
+          if (!paths.length) return;
+          void (async () => {
+            try {
+              const added = await invoke<Layer[]>("import_media_path", { paths });
+              if (!added.length) {
+                flashStatus("No supported media in that drop");
+                return;
+              }
+              await refresh();
+              setSelectedLayerId(added[added.length - 1].id);
+              flashStatus(
+                added.length === 1
+                  ? `Imported ${added[0].name}`
+                  : `Imported ${added.length} files`
+              );
+            } catch (e) {
+              console.error(e);
+              flashStatus("Import failed");
+            }
+          })();
+        } else {
+          setDragActive(event.payload.type === "enter" || event.payload.type === "over");
+        }
+      })
+      .then(fn => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(console.error);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [refresh, flashStatus]);
+
   const deleteSelectedLayer = useCallback(async () => {
     if (!selectedLayerId) return;
     try {
@@ -1330,6 +1377,15 @@ function App() {
   // ── Editor ─────────────────────────────────────────────────────────────────
   return (
     <div className="app dark">
+      {dragActive && (
+        <div className="drop-overlay">
+          <div className="drop-hint">
+            <span className="drop-icon">⬇</span>
+            <strong>Drop to import</strong>
+            <span>Video, image or audio</span>
+          </div>
+        </div>
+      )}
       <header className="titlebar">
         <div className="titlebar-left">
           <span className="logo">OPENFLOW</span>

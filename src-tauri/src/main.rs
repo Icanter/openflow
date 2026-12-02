@@ -750,12 +750,22 @@ async fn import_media(
     let project = guard.as_mut().ok_or("No project loaded")?;
     record_history(&state, project);
 
+    let layer = layer_from_path(project, &path);
+    project.add_layer(layer.clone());
+    project.touch();
+    Ok(Some(layer))
+}
+
+/// Build an image/video/audio layer for a media file, sized to the composition.
+///
+/// Shared by the dialog picker and drag-and-drop so both paths behave the same.
+fn layer_from_path(project: &Project, path: &std::path::Path) -> Layer {
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Imported Media".to_string());
-    let is_video = openflow_media::is_video_path(&path);
-    let is_audio = openflow_media::audio::is_audio_path(&path);
+    let is_video = openflow_media::is_video_path(path);
+    let is_audio = openflow_media::audio::is_audio_path(path);
     let layer_type = if is_video {
         LayerType::Video
     } else if is_audio {
@@ -770,7 +780,7 @@ async fn import_media(
     let comp_h = project.composition.height.max(1) as f64;
 
     if is_audio {
-        let source_duration = openflow_media::audio::probe_audio_duration(&path);
+        let source_duration = openflow_media::audio::probe_audio_duration(path);
         let duration = source_duration.unwrap_or(5.0);
         layer.width = comp_w * 0.6;
         layer.height = 40.0;
@@ -779,7 +789,7 @@ async fn import_media(
         layer.duration = duration.clamp(0.1, project.composition.duration.max(0.1));
         layer.media_duration = source_duration.filter(|seconds| *seconds > 0.0);
     } else {
-        let probed = openflow_media::probe(&path);
+        let probed = openflow_media::probe(path);
         let info = probed.unwrap_or(openflow_media::MediaInfo {
             width: 1920,
             height: 1080,
@@ -804,9 +814,68 @@ async fn import_media(
         }
     }
 
-    project.add_layer(layer.clone());
+    layer
+}
+
+/// Extensions accepted by the importer. Drag-and-drop uses this to ignore
+/// unrelated files instead of creating broken layers for them.
+fn is_supported_media(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "bmp"
+            | "gif"
+            | "tif"
+            | "tiff"
+            | "mp4"
+            | "mov"
+            | "mkv"
+            | "m4v"
+            | "mp3"
+            | "wav"
+            | "m4a"
+            | "aac"
+            | "flac"
+            | "ogg"
+            | "oga"
+            | "mka"
+    )
+}
+
+/// Import files dropped onto the window. Unknown extensions are skipped and
+/// the accepted layers are returned in drop order.
+#[tauri::command]
+async fn import_media_path(
+    paths: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<Layer>, String> {
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+
+    let candidates: Vec<std::path::PathBuf> = paths
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file() && is_supported_media(p))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    record_history(&state, project);
+    let mut added = Vec::with_capacity(candidates.len());
+    for path in candidates {
+        let layer = layer_from_path(project, &path);
+        project.add_layer(layer.clone());
+        added.push(layer);
+    }
     project.touch();
-    Ok(Some(layer))
+    Ok(added)
 }
 
 // ─── Entry Point ─────────────────────────────────────────────────────────────
@@ -872,6 +941,7 @@ fn main() {
             get_timeline,
             render_frame_command,
             import_media,
+            import_media_path,
             export::choose_export_path,
             export::export_video,
             export::export_frame,
