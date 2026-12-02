@@ -255,6 +255,29 @@ const EFFECT_PARAMS: Record<string, EffectParam[]> = {
     { key: "intensity", label: "Intensity", min: 0, max: 2, step: 0.01, default: 0.6 },
     { key: "radius", label: "Radius", min: 0, max: 1, step: 0.01, default: 0.35 },
   ],
+  curves: [
+    { key: "shadows", label: "Shadows", min: -1, max: 1, step: 0.01, default: 0 },
+    { key: "midtones", label: "Midtones", min: -1, max: 1, step: 0.01, default: 0 },
+    { key: "highlights", label: "Highlights", min: -1, max: 1, step: 0.01, default: 0 },
+  ],
+  depth_of_field: [
+    { key: "amount", label: "Blur", min: 0, max: 64, step: 0.5, default: 8 },
+    { key: "focus_x", label: "Focus X", min: 0, max: 1, step: 0.01, default: 0.5 },
+    { key: "focus_y", label: "Focus Y", min: 0, max: 1, step: 0.01, default: 0.5 },
+    { key: "range", label: "Sharp Range", min: 0.05, max: 1, step: 0.01, default: 0.35 },
+  ],
+  tilt_shift: [
+    { key: "amount", label: "Blur", min: 0, max: 64, step: 0.5, default: 10 },
+    { key: "focus", label: "Focus Y", min: 0, max: 1, step: 0.01, default: 0.5 },
+    { key: "band", label: "Sharp Band", min: 0.02, max: 0.5, step: 0.01, default: 0.15 },
+  ],
+  fish_eye: [
+    { key: "strength", label: "Strength", min: -1, max: 1, step: 0.01, default: 0.5 },
+  ],
+  warp: [
+    { key: "amount", label: "Amount", min: -6, max: 6, step: 0.1, default: 2 },
+    { key: "radius", label: "Radius", min: 0.1, max: 1.5, step: 0.01, default: 0.8 },
+  ],
 };
 
 const LAYER_TYPES: { value: string; label: string }[] = [

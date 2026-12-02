@@ -787,6 +787,47 @@ fn apply_effect_pass(buf: &mut [u8], w: usize, h: usize, effect: &ActiveEffect) 
         "lens_flare" => {
             apply_lens_flare(buf, w, h, get("intensity", 0.6), get("radius", 0.35));
         }
+        "curves" => {
+            apply_curves(
+                buf,
+                get("shadows", 0.0),
+                get("midtones", 0.0),
+                get("highlights", 0.0),
+            );
+        }
+        "depth_of_field" => {
+            apply_depth_of_field(
+                buf,
+                w,
+                h,
+                get("focus_x", 0.5),
+                get("focus_y", 0.5),
+                get("amount", 8.0),
+                get("range", 0.35),
+            );
+        }
+        "tilt_shift" => {
+            apply_tilt_shift(
+                buf,
+                w,
+                h,
+                get("focus", 0.5),
+                get("band", 0.15),
+                get("amount", 10.0),
+            );
+        }
+        "fish_eye" => {
+            apply_fish_eye(buf, w, h, get("strength", 0.5));
+        }
+        "warp" => {
+            apply_warp(
+                buf,
+                w,
+                h,
+                get("amount", 2.0),
+                get("radius", 0.8),
+            );
+        }
         // Recognised presets without a software pass yet: stay no-op instead of
         // erroring so the render loop keeps producing frames.
         _ => {}
@@ -1061,6 +1102,211 @@ fn apply_lens_flare(buf: &mut [u8], w: usize, h: usize, intensity: f64, radius: 
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Tonal and lens effects
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Bilinear sample of an RGBA8 buffer at a fractional pixel position.
+///
+/// Coordinates clamp to the image, so a warp that reaches past the edge reuses
+/// the border pixel instead of producing a transparent seam.
+fn sample_pixel_bilinear(src: &[u8], w: usize, h: usize, x: f64, y: f64) -> [f64; 4] {
+    if w == 0 || h == 0 || src.len() < w * h * 4 {
+        return [0.0; 4];
+    }
+    let x = x.clamp(0.0, (w - 1) as f64);
+    let y = y.clamp(0.0, (h - 1) as f64);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - x0 as f64;
+    let fy = y - y0 as f64;
+    let o00 = (y0 * w + x0) * 4;
+    let o10 = (y0 * w + x1) * 4;
+    let o01 = (y1 * w + x0) * 4;
+    let o11 = (y1 * w + x1) * 4;
+    let mut out = [0.0f64; 4];
+    for (c, slot) in out.iter_mut().enumerate() {
+        let top = src[o00 + c] as f64 * (1.0 - fx) + src[o10 + c] as f64 * fx;
+        let bottom = src[o01 + c] as f64 * (1.0 - fx) + src[o11 + c] as f64 * fx;
+        *slot = top * (1.0 - fy) + bottom * fy;
+    }
+    out
+}
+
+fn smoothstep(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Three-way tone curve: lifts or lowers shadows, midtones and highlights.
+fn apply_curves(buf: &mut [u8], shadows: f64, midtones: f64, highlights: f64) {
+    let shadows = shadows.clamp(-1.0, 1.0);
+    let midtones = midtones.clamp(-1.0, 1.0);
+    let highlights = highlights.clamp(-1.0, 1.0);
+    if shadows == 0.0 && midtones == 0.0 && highlights == 0.0 {
+        return;
+    }
+    let mut lut = [0u8; 256];
+    for (index, slot) in lut.iter_mut().enumerate() {
+        let x = index as f64 / 255.0;
+        // Triangular weights peaking at black, 50% grey and white.
+        let ws = (1.0 - x) * (1.0 - x);
+        let wm = 4.0 * x * (1.0 - x);
+        let wh = x * x;
+        let v = x + 0.5 * (shadows * ws + midtones * wm + highlights * wh);
+        *slot = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    for pix in buf.chunks_exact_mut(4) {
+        pix[0] = lut[pix[0] as usize];
+        pix[1] = lut[pix[1] as usize];
+        pix[2] = lut[pix[2] as usize];
+    }
+}
+
+/// Blend a blurred copy back in based on a per-pixel mix factor.
+fn mix_blurred(buf: &mut [u8], w: usize, h: usize, blurred: &[u8], mix: impl Fn(usize, usize) -> f64) {
+    for y in 0..h {
+        for x in 0..w {
+            let t = mix(x, y);
+            if t <= 0.0 {
+                continue;
+            }
+            let o = (y * w + x) * 4;
+            for c in 0..4 {
+                let base = buf[o + c] as f64;
+                let soft = blurred[o + c] as f64;
+                buf[o + c] = (base + (soft - base) * t).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Radial depth-of-field approximation: sharp around `focus`, softer outward.
+///
+/// Without a depth buffer this fakes focus falloff rather than real depth, but
+/// it reads correctly for titles, product shots and background plates.
+fn apply_depth_of_field(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    focus_x: f64,
+    focus_y: f64,
+    amount: f64,
+    range: f64,
+) {
+    let radius = amount.clamp(0.0, 64.0).round() as usize;
+    if radius == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let mut blurred = buf.to_vec();
+    apply_blur_pass(&mut blurred, w, h, radius);
+
+    let cx = focus_x.clamp(0.0, 1.0) * (w - 1) as f64;
+    let cy = focus_y.clamp(0.0, 1.0) * (h - 1) as f64;
+    let range = range.clamp(0.0, 0.95);
+    let scale = (1.0 - range).max(0.05);
+    // Distance to a corner is about half the diagonal, so doubling the
+    // normalised distance makes the ramp reach the corners of a centred frame.
+    let max_d = (w as f64).hypot(h as f64).max(1.0);
+
+    mix_blurred(buf, w, h, &blurred, |x, y| {
+        let dx = x as f64 - cx;
+        let dy = y as f64 - cy;
+        let d = (dx * dx + dy * dy).sqrt() / max_d * 2.0;
+        smoothstep((d - range) / scale)
+    });
+}
+
+/// Miniature-faking tilt shift: a sharp horizontal band, blurred above/below.
+fn apply_tilt_shift(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    focus: f64,
+    band: f64,
+    amount: f64,
+) {
+    let radius = amount.clamp(0.0, 64.0).round() as usize;
+    if radius == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let mut blurred = buf.to_vec();
+    apply_blur_pass(&mut blurred, w, h, radius);
+
+    let focus = focus.clamp(0.0, 1.0) * h.saturating_sub(1) as f64;
+    // `band` is a fraction of the frame height kept sharp either side of focus.
+    let band = band.clamp(0.0, 0.5) * h as f64;
+    let ramp = band.max(1.0);
+
+    mix_blurred(buf, w, h, &blurred, |_, y| {
+        smoothstep(((y as f64 - focus).abs() - band) / ramp)
+    });
+}
+
+/// Barrel/pincushion lens distortion around the frame centre.
+fn apply_fish_eye(buf: &mut [u8], w: usize, h: usize, strength: f64) {
+    let strength = strength.clamp(-1.0, 1.0);
+    if strength == 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let src = buf.to_vec();
+    let cx = (w - 1) as f64 * 0.5;
+    let cy = (h - 1) as f64 * 0.5;
+    let max_r = cx.hypot(cy).max(1.0);
+    // Keeps a full-strength setting readable instead of folding the image in.
+    const K: f64 = 0.75;
+
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let r = (dx * dx + dy * dy).sqrt() / max_r;
+            let factor = if strength > 0.0 {
+                1.0 / (1.0 + strength * K * r * r)
+            } else {
+                1.0 + (-strength) * K * r * r
+            };
+            let sample = sample_pixel_bilinear(&src, w, h, cx + dx * factor, cy + dy * factor);
+            let o = (y * w + x) * 4;
+            for c in 0..4 {
+                buf[o + c] = sample[c].round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Swirl warp inside `radius`, strongest at the centre.
+fn apply_warp(buf: &mut [u8], w: usize, h: usize, amount: f64, radius: f64) {
+    let amount = amount.clamp(-6.0, 6.0);
+    if amount == 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let src = buf.to_vec();
+    let cx = (w - 1) as f64 * 0.5;
+    let cy = (h - 1) as f64 * 0.5;
+    let max_r = (cx.hypot(cy) * radius.clamp(0.1, 1.5)).max(1.0);
+
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let r = (dx * dx + dy * dy).sqrt();
+            let inside = (1.0 - r / max_r).max(0.0);
+            let angle = amount * inside * inside;
+            let (sin, cos) = angle.sin_cos();
+            let sx = cx + dx * cos - dy * sin;
+            let sy = cy + dx * sin + dy * cos;
+            let sample = sample_pixel_bilinear(&src, w, h, sx, sy);
+            let o = (y * w + x) * 4;
+            for c in 0..4 {
+                buf[o + c] = sample[c].round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // PNG encoding (RGBA8, filter 0, zlib/deflate)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1215,5 +1461,40 @@ mod tests {
         assert_eq!(base64_encode(b"f"), "Zg==");
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
+    }
+
+    #[test]
+    fn curves_lift_shadows_without_clipping_white() {
+        let mut buf = vec![0u8, 0, 0, 255, 255, 255, 255, 255];
+        apply_curves(&mut buf, 0.5, 0.0, 0.0);
+        assert!(buf[0] > 0, "black should lift");
+        assert_eq!(buf[4], 255, "white stays white");
+    }
+
+    #[test]
+    fn fish_eye_keeps_the_frame_centre_fixed() {
+        let (w, h) = (9usize, 9usize);
+        let mut buf = vec![0u8; w * h * 4];
+        let centre = ((h / 2) * w + w / 2) * 4;
+        buf[centre] = 200;
+        buf[centre + 1] = 100;
+        buf[centre + 2] = 50;
+        buf[centre + 3] = 255;
+        apply_fish_eye(&mut buf, w, h, 0.6);
+        assert_eq!(buf[centre], 200);
+        assert_eq!(buf[centre + 1], 100);
+        assert_eq!(buf[centre + 2], 50);
+    }
+
+    #[test]
+    fn depth_of_field_leaves_the_focus_point_sharp() {
+        let (w, h) = (17usize, 17usize);
+        let mut buf = vec![0u8; w * h * 4];
+        for (index, pix) in buf.chunks_exact_mut(4).enumerate() {
+            pix[0] = if index == 8 * w + 8 { 255 } else { 0 };
+            pix[3] = 255;
+        }
+        apply_depth_of_field(&mut buf, w, h, 0.5, 0.5, 4.0, 0.5);
+        assert_eq!(buf[(8 * w + 8) * 4], 255);
     }
 }

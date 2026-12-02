@@ -56,7 +56,10 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   HQ path for export
 - Effect passes: Gaussian blur, chromatic aberration, brightness/contrast,
   color balance, levels, noise, sharpen, pixelate, glow, bloom, distort,
-  lens flare (others are safe no-ops)
+  lens flare, curves (shadows/midtones/highlights), depth of field (radial
+  focus falloff), tilt shift (sharp band), fish eye, and swirl warp
+- Warp/fish-eye passes sample bilinearly and clamp to the frame edge, so
+  distortion does not leave transparent seams
 - Pure-Rust PNG encoder (IHDR/IDAT/IEND + CRC32, flate2 zlib)
 - Tauri command `render_frame_command(time_seconds, max_width)` returns a
   `data:image/png` URL; the viewer requests 960 px-wide previews with a
@@ -201,15 +204,15 @@ back to Media Foundation (and then reports a decode error).
 
 1. **H.264 software fallback** — bundle a small permissive H.264 decoder DLL so
    H.264-in-MKV works even where Media Foundation refuses (parity with libde265)
-2. **Missing effect passes** — implement Curves, Depth of Field, Tilt Shift,
-   Fish Eye and Warp, which are currently no-ops in the compositor
-3. **Editor basics** — undo/redo, drag-and-drop import, autosave/recovery
+2. **Editor basics** — undo/redo, drag-and-drop import, autosave/recovery
+3. **Per-layer effects** — today effects are project-wide full-frame passes
 4. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
 5. **ML effects** — convert TFLite models from the APK to ONNX
 
 Done recently: audio export (AAC muxed into the MP4), source in/out trimming,
-audio-clock preview sync, and per-layer volume/mute — see the handoff section
-below for details.
+audio-clock preview sync, per-layer volume/mute, and the five remaining effect
+presets (Curves, Depth of Field, Tilt Shift, Fish Eye, Warp) — see the handoff
+section below for details.
 
 ## Architecture Decisions
 
@@ -223,14 +226,16 @@ below for details.
 Do NOT copy KeyFlow's exact layout XMLs, drawables, icons, fonts, or shader source
 verbatim. Feature-level inspiration with original implementation is fine.
 
-## Handoff for the next agent (updated 2026-12-01)
+## Handoff for the next agent (updated 2026-12-02)
 
 ### Verified state
-- `main` is at `7c422d6` (2026-12-01): audio export, source in/out trimming,
-  audio-clock preview sync, and per-layer volume/mute. CI run `46579385345` for
-  that commit was **still building at handoff**; check it (and any newer `main`
-  run) first. Earlier merge `5241cf9` was green (run `46575631725`, artifact zip
-  9.06 MB, MSI 5.50 MB, NSIS 3.78 MB).
+- `main` is at `d2b2226` (2026-12-02): adds the five remaining effect passes
+  (Curves, Depth of Field, Tilt Shift, Fish Eye, Warp). The CI run for this
+  commit was **not finished at handoff** — check the newest `main` run first. If
+  it is red, the likely spot is the new `compositor.rs` effect functions.
+- Last confirmed green: `beb2144` (run `46579608580`) with audio export, source
+  trimming, audio-clock sync, and volume/mute. Merge `5241cf9` was green (run
+  `46575631725`, artifact zip 9.06 MB, MSI 5.50 MB, NSIS 3.78 MB).
 - CI is green on both feature branches: `feat/source-trim` run `46572316560`
   (`aeac4be`) and `feat/audio-export` run `46573149874` (`e5ea4e3`).
 - Earlier green runs: `46428063145` (`768d2d8`, docs), `46335433161`
@@ -301,15 +306,30 @@ rewind playback. Per-layer `volume` / `muted` were added in the same pass and
 feed both the live mixer (`audio_gains`) and export. Not verified on real
 hardware yet (CI only builds).
 
+### Task 5: missing effect passes — DONE (2026-12-02)
+All five presets that were no-ops now render in the software compositor:
+- **Curves**: shadows/midtones/highlights lift via a 256-entry LUT.
+- **Depth of Field**: radial focus falloff — a blurred copy mixed back by
+  distance from `focus_x/focus_y`; sharp inside `range`.
+- **Tilt Shift**: same mix, keyed to |y − focus| so a sharp band stays in focus.
+- **Fish Eye**: barrel/pincushion radial distortion (bilinear, edges clamped).
+- **Warp**: swirl inside `radius`, strongest at the centre.
+Params are exposed in the effects panel through `EFFECT_PARAMS`; defaults match
+the compositor fallbacks, so newly applied effects are visible immediately.
+
 ### Other known gaps
 - MKV audio codecs Opus, AC-3, E-AC-3 and DTS are not supported by the enabled
-  symphonia features; those files preview silently.
+  symphonia features; those files preview silently. Note: symphonia 0.5 has no
+  Opus decoder at all — a pure-Rust option (`symphonia-opus`) requires a 0.5 →
+  0.6 upgrade, and the alternative is bundling native libopus.
 - Preview decode is per requested frame (no ring buffer), capped at 640 px.
-- Five effect presets are no-ops: Curves, Depth of Field, Tilt Shift, Fish Eye,
-  Warp. `shape_type`, `blend_mode` and `locked` are ignored by the renderer.
+- `shape_type`, `blend_mode` and `locked` are ignored by the renderer.
 - No undo/redo, drag-and-drop import, autosave/recovery, multi-select,
   grouping, pre-comps, masks, transitions, copy/paste, waveforms, or audio
   scrubbing. Volume/mute exist per layer but there is no solo or master bus.
+- Effects are project-wide full-frame passes (not per layer), so an effect
+  cannot be limited to one clip yet. The new depth-of-field is a radial
+  approximation, not true depth-based focus.
 - `openflow-ml` ONNX inference and the wgpu renderer are scaffolds.
 - CI builds but never runs `cargo test`; there is no code signing.
 
