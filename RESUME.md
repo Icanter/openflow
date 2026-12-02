@@ -229,10 +229,12 @@ verbatim. Feature-level inspiration with original implementation is fine.
 ## Handoff for the next agent (updated 2026-12-02)
 
 ### Verified state
-- `main` is at `d2b2226` (2026-12-02): adds the five remaining effect passes
-  (Curves, Depth of Field, Tilt Shift, Fish Eye, Warp). The CI run for this
-  commit was **not finished at handoff** — check the newest `main` run first. If
-  it is red, the likely spot is the new `compositor.rs` effect functions.
+- `main` contains the five remaining effect passes (Curves, Depth of Field,
+  Tilt Shift, Fish Eye, Warp) in its newest feature commit, titled
+  `feat(effects): implement curves, depth of field, tilt shift, fish eye and
+  warp` (2026-12-02). Its CI run was **not finished at handoff** — check the
+  newest `main` run first. If it is red, the likely spot is the new effect
+  functions at the end of `crates/openflow-gpu/src/compositor.rs`.
 - Last confirmed green: `beb2144` (run `46579608580`) with audio export, source
   trimming, audio-clock sync, and volume/mute. Merge `5241cf9` was green (run
   `46575631725`, artifact zip 9.06 MB, MSI 5.50 MB, NSIS 3.78 MB).
