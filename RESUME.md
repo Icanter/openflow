@@ -60,6 +60,16 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   focus falloff), tilt shift (sharp band), fish eye, and swirl warp
 - Warp/fish-eye passes sample bilinearly and clamp to the frame edge, so
   distortion does not leave transparent seams
+- **Undo/redo** (`src-tauri/src/history.rs`): every mutating command snapshots
+  the project first; rapid edits (slider drags, typing) coalesce into one step.
+  Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y and titlebar buttons. 100 steps max.
+- **Drag-and-drop import**: Tauri `onDragDropEvent` feeds `import_media_path`,
+  which validates extensions and ignores unsupported files. A dashed overlay
+  hints where to drop.
+- **Autosave/recovery**: the project is written to `autosave.ofproj` in the app
+  data dir 2.5 s after it stops changing (temp file + rename). The splash screen
+  offers "Restore" with the project name and save time; creating a new project
+  clears the recovery file.
 - Pure-Rust PNG encoder (IHDR/IDAT/IEND + CRC32, flate2 zlib)
 - Tauri command `render_frame_command(time_seconds, max_width)` returns a
   `data:image/png` URL; the viewer requests 960 px-wide previews with a
@@ -204,15 +214,15 @@ back to Media Foundation (and then reports a decode error).
 
 1. **H.264 software fallback** — bundle a small permissive H.264 decoder DLL so
    H.264-in-MKV works even where Media Foundation refuses (parity with libde265)
-2. **Editor basics** — undo/redo, drag-and-drop import, autosave/recovery
-3. **Per-layer effects** — today effects are project-wide full-frame passes
-4. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
-5. **ML effects** — convert TFLite models from the APK to ONNX
+2. **Per-layer effects** — today effects are project-wide full-frame passes
+3. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
+4. **ML effects** — convert TFLite models from the APK to ONNX
+5. **Audio track support** — Opus/AC-3/E-AC-3/DTS decode (needs a codec decision)
 
 Done recently: audio export (AAC muxed into the MP4), source in/out trimming,
-audio-clock preview sync, per-layer volume/mute, and the five remaining effect
-presets (Curves, Depth of Field, Tilt Shift, Fish Eye, Warp) — see the handoff
-section below for details.
+audio-clock preview sync, per-layer volume/mute, the five remaining effect
+presets (Curves, Depth of Field, Tilt Shift, Fish Eye, Warp), undo/redo,
+drag-and-drop import, and autosave/recovery — see the handoff section below.
 
 ## Architecture Decisions
 
@@ -229,15 +239,16 @@ verbatim. Feature-level inspiration with original implementation is fine.
 ## Handoff for the next agent (updated 2026-12-02)
 
 ### Verified state
-- `main` contains the five remaining effect passes (Curves, Depth of Field,
-  Tilt Shift, Fish Eye, Warp) in its newest feature commit, titled
-  `feat(effects): implement curves, depth of field, tilt shift, fish eye and
-  warp` (2026-12-02). Its CI run was **not finished at handoff** — check the
-  newest `main` run first. If it is red, the likely spot is the new effect
-  functions at the end of `crates/openflow-gpu/src/compositor.rs`.
-- Last confirmed green: `beb2144` (run `46579608580`) with audio export, source
-  trimming, audio-clock sync, and volume/mute. Merge `5241cf9` was green (run
-  `46575631725`, artifact zip 9.06 MB, MSI 5.50 MB, NSIS 3.78 MB).
+- Effect passes are **green**: run `46906298360` (`5bf6b59`) completed with all
+  steps successful. That commit added Curves, Depth of Field, Tilt Shift, Fish
+  Eye and Warp to `crates/openflow-gpu/src/compositor.rs`.
+- Editor basics (undo/redo, drag-and-drop import, autosave/recovery) were
+  committed on top of `5bf6b59`; their CI run was queued at handoff — check the
+  newest `main` run. `tsc --noEmit` and `vite build` pass locally.
+- Last confirmed green before that: `beb2144` (run `46579608580`) with audio
+  export, source trimming, audio-clock sync, and volume/mute. Merge `5241cf9`
+  was green (run `46575631725`, artifact zip 9.06 MB, MSI 5.50 MB, NSIS
+  3.78 MB).
 - CI is green on both feature branches: `feat/source-trim` run `46572316560`
   (`aeac4be`) and `feat/audio-export` run `46573149874` (`e5ea4e3`).
 - Earlier green runs: `46428063145` (`768d2d8`, docs), `46335433161`
@@ -319,6 +330,21 @@ All five presets that were no-ops now render in the software compositor:
 Params are exposed in the effects panel through `EFFECT_PARAMS`; defaults match
 the compositor fallbacks, so newly applied effects are visible immediately.
 
+### Task 6: editor basics — DONE (2026-12-02)
+- **Undo/redo**: `src-tauri/src/history.rs` keeps up to 100 project snapshots.
+  Every mutating command calls `record_history` before changing the project;
+  edits less than 700 ms apart coalesce so a slider drag is one undo step.
+  Exposed as the `undo` / `redo` commands, titlebar buttons, and Ctrl+Z /
+  Ctrl+Shift+Z / Ctrl+Y. Creating or loading a project clears the stacks.
+- **Drag-and-drop import**: `import_media_path(paths)` validates extensions,
+  skips non-media files, and reuses `layer_from_path` (extracted from
+  `import_media`). The frontend listens to Tauri's `onDragDropEvent` and shows
+  a dashed "Drop to import" overlay on enter/over.
+- **Autosave/recovery**: `autosave` writes `autosave.ofproj` under the app data
+  dir (temp file + rename) 2.5 s after the project stops changing. The splash
+  screen calls `autosave_info` and offers a "Restore …" button; `createProject`
+  clears the recovery file so a new project does not inherit it.
+
 ### Other known gaps
 - MKV audio codecs Opus, AC-3, E-AC-3 and DTS are not supported by the enabled
   symphonia features; those files preview silently. Note: symphonia 0.5 has no
@@ -326,9 +352,10 @@ the compositor fallbacks, so newly applied effects are visible immediately.
   0.6 upgrade, and the alternative is bundling native libopus.
 - Preview decode is per requested frame (no ring buffer), capped at 640 px.
 - `shape_type`, `blend_mode` and `locked` are ignored by the renderer.
-- No undo/redo, drag-and-drop import, autosave/recovery, multi-select,
-  grouping, pre-comps, masks, transitions, copy/paste, waveforms, or audio
-  scrubbing. Volume/mute exist per layer but there is no solo or master bus.
+- Still missing: multi-select, grouping, pre-comps, masks, transitions,
+  copy/paste, waveforms, and audio scrubbing. Volume/mute exist per layer but
+  there is no solo or master bus. There is no "Open project" dialog yet (only
+  the fixed manual save path and autosave recovery).
 - Effects are project-wide full-frame passes (not per layer), so an effect
   cannot be limited to one clip yet. The new depth-of-field is a radial
   approximation, not true depth-based focus.
