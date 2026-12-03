@@ -83,15 +83,40 @@ pub fn render_frame_rgba(
         {
             continue;
         }
-        draw_layer(
-            &mut buf,
-            w,
-            h,
-            layer,
-            time_seconds - layer.start_time,
-            project,
-            media_width,
-        );
+        let elapsed = time_seconds - layer.start_time;
+        if layer.effects.iter().any(|effect| effect.enabled) {
+            // Render the layer in isolation on a transparent full-canvas
+            // buffer, run its effect passes there, then composite the result
+            // into the frame. This keeps layer effects from touching other
+            // layers while still giving them the same full-frame pass
+            // behaviour as project effects.
+            let mut layer_buf = vec![0u8; w * h * 4];
+            draw_layer(
+                &mut layer_buf,
+                w,
+                h,
+                layer,
+                elapsed,
+                project,
+                media_width,
+            );
+            for effect in &layer.effects {
+                if effect.enabled {
+                    apply_effect_pass(&mut layer_buf, w, h, effect);
+                }
+            }
+            composite_layer_buffer(&mut buf, &layer_buf);
+        } else {
+            draw_layer(
+                &mut buf,
+                w,
+                h,
+                layer,
+                elapsed,
+                project,
+                media_width,
+            );
+        }
     }
 
     for effect in &project.effects {
@@ -299,6 +324,24 @@ fn draw_layer(
         }
         LayerType::Null | LayerType::Audio => {
             draw_dashed_outline(buf, w, h, cx, cy, half_w, half_h, angle, alpha);
+        }
+    }
+}
+
+/// Composite a straight-alpha RGBA8 layer buffer over the destination frame.
+///
+/// `blend_pixel` uses straight (non-premultiplied) source-over maths, matching
+/// the buffers produced by `draw_layer`, so alpha edges from text, footage and
+/// shapes composite correctly. Effect passes may still leave colour fringes on
+/// transparent pixels because they average straight-alpha channels
+/// independently; those fringes are hidden by the alpha channel here.
+fn composite_layer_buffer(dst: &mut [u8], src: &[u8]) {
+    let pixels = dst.len().min(src.len()) / 4;
+    for pixel in 0..pixels {
+        let o = pixel * 4;
+        let alpha = src[o + 3];
+        if alpha != 0 {
+            blend_pixel(dst, o, src[o], src[o + 1], src[o + 2], alpha);
         }
     }
 }

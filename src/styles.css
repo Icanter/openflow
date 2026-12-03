@@ -557,6 +557,39 @@ body {
 .effect-chip:hover {
   background: #00d4aa22; border-color: #00d4aa44; color: #00d4aa;
 }
+.effect-chip:disabled {
+  opacity: 0.4; cursor: default;
+}
+.effect-chip:disabled:hover {
+  background: #252525; border-color: #333; color: #aaa;
+}
+
+/* Effect target scope and applied list in the Effects panel */
+.effect-scope-row {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px;
+  border-bottom: 1px solid #2a2a2a;
+}
+.effect-scope-label {
+  font-size: 9px; font-weight: 700; letter-spacing: 1px;
+  text-transform: uppercase; color: #666;
+}
+.effect-scope-buttons { display: flex; gap: 4px; flex: 1; }
+.effect-scope-btn {
+  flex: 1; padding: 3px 6px; font-size: 10px;
+  background: #1e1e1e; border: 1px solid #3e3e42; border-radius: 4px;
+  color: #999; cursor: pointer;
+}
+.effect-scope-btn:hover:not(:disabled) { border-color: #555; color: #ccc; }
+.effect-scope-btn.active { border-color: #00d4aa; color: #00d4aa; }
+.effect-scope-btn:disabled { opacity: 0.4; cursor: default; }
+.applied-effects-list {
+  overflow-y: auto; flex: 1 1 auto; min-height: 72px;
+  padding: 2px 6px 6px;
+}
+.effects-panel > .effects-grid {
+  flex: 0 0 auto; max-height: 42%;
+}
 
 /* ═══════════════════════════════════════════════════════════════════════════
    WIRED UI ADDITIONS

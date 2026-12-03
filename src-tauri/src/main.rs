@@ -771,6 +771,123 @@ fn remove_effect(
     Ok(project.effects.clone())
 }
 
+#[tauri::command]
+fn apply_layer_effect(
+    layer_id: String,
+    effect_name: String,
+    params: Option<std::collections::HashMap<String, serde_json::Value>>,
+    state: State<AppState>,
+) -> Result<Layer, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let layer_index = project
+        .layers
+        .iter()
+        .position(|layer| layer.id == id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    let effect_id = effect_name.to_lowercase().replace(' ', "_").replace('-', "_");
+    let exists = project.layers[layer_index]
+        .effects
+        .iter()
+        .any(|effect| effect.effect_id == effect_id);
+    if !exists {
+        record_history(&state, project);
+        project.layers[layer_index].effects.push(ActiveEffect {
+            effect_id,
+            params: params.unwrap_or_default(),
+            enabled: true,
+        });
+        project.touch();
+    }
+    Ok(project.layers[layer_index].clone())
+}
+
+#[tauri::command]
+fn set_layer_effect_param(
+    layer_id: String,
+    effect_id: String,
+    key: String,
+    value: f64,
+    state: State<AppState>,
+) -> Result<Layer, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let layer_index = project
+        .layers
+        .iter()
+        .position(|layer| layer.id == id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    let effect_index = project.layers[layer_index]
+        .effects
+        .iter()
+        .position(|effect| effect.effect_id == effect_id);
+    if let Some(effect_index) = effect_index {
+        record_history(&state, project);
+        project.layers[layer_index].effects[effect_index]
+            .params
+            .insert(key, serde_json::json!(value));
+        project.touch();
+    }
+    Ok(project.layers[layer_index].clone())
+}
+
+#[tauri::command]
+fn toggle_layer_effect(
+    layer_id: String,
+    effect_id: String,
+    state: State<AppState>,
+) -> Result<Layer, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let layer_index = project
+        .layers
+        .iter()
+        .position(|layer| layer.id == id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    let effect_index = project.layers[layer_index]
+        .effects
+        .iter()
+        .position(|effect| effect.effect_id == effect_id);
+    if let Some(effect_index) = effect_index {
+        record_history(&state, project);
+        let enabled = project.layers[layer_index].effects[effect_index].enabled;
+        project.layers[layer_index].effects[effect_index].enabled = !enabled;
+        project.touch();
+    }
+    Ok(project.layers[layer_index].clone())
+}
+
+#[tauri::command]
+fn remove_layer_effect(
+    layer_id: String,
+    effect_id: String,
+    state: State<AppState>,
+) -> Result<Layer, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let layer_index = project
+        .layers
+        .iter()
+        .position(|layer| layer.id == id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    let exists = project.layers[layer_index]
+        .effects
+        .iter()
+        .any(|effect| effect.effect_id == effect_id);
+    if exists {
+        record_history(&state, project);
+        project.layers[layer_index]
+            .effects
+            .retain(|effect| effect.effect_id != effect_id);
+        project.touch();
+    }
+    Ok(project.layers[layer_index].clone())
+}
+
 // ─── Timeline Commands ───────────────────────────────────────────────────────
 
 #[tauri::command]
@@ -1056,6 +1173,10 @@ fn main() {
             set_effect_param,
             toggle_effect,
             remove_effect,
+            apply_layer_effect,
+            set_layer_effect_param,
+            toggle_layer_effect,
+            remove_layer_effect,
             seek,
             toggle_play,
             set_playing,
