@@ -70,6 +70,10 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   data dir 2.5 s after it stops changing (temp file + rename). The splash screen
   offers "Restore" with the project name and save time; creating a new project
   clears the recovery file.
+- **Open / Save As**: `choose_project_path` wraps a native `.ofproj` dialog for
+  both directions. The splash "Open Existing…" button and titlebar buttons
+  (📂 / 💾 / 🗂) plus Ctrl+O / Ctrl+S / Ctrl+Shift+S are wired to `load_project`
+  and `save_project`.
 - Pure-Rust PNG encoder (IHDR/IDAT/IEND + CRC32, flate2 zlib)
 - Tauri command `render_frame_command(time_seconds, max_width)` returns a
   `data:image/png` URL; the viewer requests 960 px-wide previews with a
@@ -242,9 +246,10 @@ verbatim. Feature-level inspiration with original implementation is fine.
 - Effect passes are **green**: run `46906298360` (`5bf6b59`) completed with all
   steps successful. That commit added Curves, Depth of Field, Tilt Shift, Fish
   Eye and Warp to `crates/openflow-gpu/src/compositor.rs`.
-- Editor basics (undo/redo, drag-and-drop import, autosave/recovery) were
-  committed on top of `5bf6b59`; their CI run was queued at handoff — check the
-  newest `main` run. `tsc --noEmit` and `vite build` pass locally.
+- Editor basics are **green**: run `46909962773` (`37711f8`) passed all steps.
+  That head adds undo/redo, drag-and-drop import, and autosave/recovery on top
+  of the effect passes. Open/Save As was committed after it (check the newest
+  `main` run); `tsc --noEmit` and `vite build` pass locally.
 - Last confirmed green before that: `beb2144` (run `46579608580`) with audio
   export, source trimming, audio-clock sync, and volume/mute. Merge `5241cf9`
   was green (run `46575631725`, artifact zip 9.06 MB, MSI 5.50 MB, NSIS
@@ -344,6 +349,9 @@ the compositor fallbacks, so newly applied effects are visible immediately.
   dir (temp file + rename) 2.5 s after the project stops changing. The splash
   screen calls `autosave_info` and offers a "Restore …" button; `createProject`
   clears the recovery file so a new project does not inherit it.
+- **Open / Save As**: `choose_project_path(kind: "open" | "save")` opens a
+  native `.ofproj` dialog. The splash "Open Existing…" button, titlebar buttons
+  and Ctrl+O / Ctrl+S / Ctrl+Shift+S call `load_project` / `save_project`.
 
 ### Other known gaps
 - MKV audio codecs Opus, AC-3, E-AC-3 and DTS are not supported by the enabled
@@ -354,8 +362,7 @@ the compositor fallbacks, so newly applied effects are visible immediately.
 - `shape_type`, `blend_mode` and `locked` are ignored by the renderer.
 - Still missing: multi-select, grouping, pre-comps, masks, transitions,
   copy/paste, waveforms, and audio scrubbing. Volume/mute exist per layer but
-  there is no solo or master bus. There is no "Open project" dialog yet (only
-  the fixed manual save path and autosave recovery).
+  there is no solo or master bus.
 - Effects are project-wide full-frame passes (not per layer), so an effect
   cannot be limited to one clip yet. The new depth-of-field is a radial
   approximation, not true depth-based focus.
