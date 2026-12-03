@@ -12,9 +12,10 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
 
 ### ✅ Working
 - Rust workspace: `openflow-core`, `openflow-gpu`, `openflow-ml`, `openflow-media`, `src-tauri`
-- Tauri 2.0 app builds and produces installers. ffmpeg is gone: the only bundled
-  codec is `libde265.dll` (0.5 MB), which takes the installers well under the
-  25 MB target (final numbers in the CI artifact)
+- Tauri 2.0 app builds and produces installers. ffmpeg is gone: HEVC uses
+  `libde265.dll` (0.5 MB, built in CI) and H.264 uses OpenH264 statically
+  linked into the exe. Both installers stay well under the 25 MB target (final
+  numbers in the CI artifact)
 - After Effects–style UI: project panel, viewer canvas, transport bar, timeline,
   effect controls, effects & presets panel
 - **Project creation modal**: on splash screen, click "New Project" to pick a preset
@@ -90,8 +91,9 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   downscale cap and an mtime-aware 32-entry in-memory cache
 - `decode_video_frame` decodes through the Media Foundation SourceReader first
   (one MTA worker, 6-session cache, forward read/seek) and falls back to the
-  bundled software HEVC decoder; preview frames are downscaled to 640 px and
-  40 frames are cached so scrubbing does not re-decode
+  bundled software decoders — libde265 for HEVC and OpenH264 for H.264; preview
+  frames are downscaled to 640 px and 40 frames are cached so scrubbing does
+  not re-decode
 - Imported media becomes Image/Video layers fitted to the composition; the
   software compositor samples frames bilinearly with rotation support
 - Supported containers are MP4/MOV/MKV with H.264 or HEVC; the picker only
@@ -119,14 +121,22 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   folder or `resources/libde265.dll`; feeds NAL units with presentation
   timestamps so reordered HEVC frames match the requested time; 4 worker
   threads per decoder
-- `native.rs`: software HEVC sessions over `isobmff`/`mkv` with keyframe
-  seeking, forward decode, a 3-session cache and a 60 s timeout. Decode order
-  is Media Foundation → bundled libde265; metadata probing uses the native
-  demuxers directly
+- `h264.rs`: OpenH264 0.9 statically linked (BSD-2-Clause, `openh264` crate
+  with its bundled Cisco source). The avcC SPS/PPS are fed first, then each
+  length-prefixed sample is re-wrapped as Annex B. Because OpenH264 takes no
+  timestamp per packet, decoded pictures are matched to the sorted list of fed
+  presentation times, which keeps B-frame reordering correct. Conversion reuses
+  `yuv.rs` (BT.601 for SD, BT.709 for HD) with a box-filter downscale.
+- `native.rs`: software sessions over `isobmff`/`mkv` with keyframe seeking,
+  forward decode, a 3-session cache and a 60 s timeout, dispatching to libde265
+  or OpenH264 by track codec. Decode order is Media Foundation → bundled
+  decoder; metadata probing uses the native demuxers directly
 - CI builds libde265 v1.1.3 with a static MSVC runtime and bundles
-  `resources/libde265.dll` plus the LGPL license text as Tauri resources
+  `resources/libde265.dll` plus the LGPL license text as Tauri resources;
+  OpenH264 is compiled into the exe by Cargo and its BSD license text ships as
+  `resources/openh264-LICENSE.txt`
 - No external media executable is bundled or downloaded any more: the
-  installer carries only `libde265.dll` (0.5 MB)
+  installer carries only `libde265.dll` (0.5 MB) plus the static H.264 decoder
 
 ### ✅ Video export / render queue
 - `crates/openflow-media/src/encoder.rs`: `VideoEncoder` streams raw RGBA8 into
@@ -190,7 +200,7 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
 
 ### ⏳ Not yet real
 - Full-motion playback still decodes per requested frame (now through MF or the
-  bundled software HEVC decoder) rather than a streaming ring buffer; RAF
+  bundled software decoders) rather than a streaming ring buffer; RAF
   back-pressure (commit `945e42b`) prevents frame-queue buildup during video
   playback: the compositor advances only when idle
 - `openflow-ml` ONNX inference is stubbed
@@ -214,19 +224,24 @@ CI builds it automatically. For local dev set `OPENFLOW_LIBDE265` to the DLL
 path or place it at `src-tauri/resources/libde265.dll`; without it, HEVC falls
 back to Media Foundation (and then reports a decode error).
 
+**OpenH264:** the H.264 fallback is compiled into the exe by Cargo (the
+`openh264` crate, `source` feature), so there is no DLL to install or copy and
+no environment variable. The first build compiles Cisco's C++ sources, which
+adds a few minutes; the crate requires Rust 1.89+ and a C++ toolchain (both
+present in CI).
+
 ## Next Steps (suggested order)
 
-1. **H.264 software fallback** — bundle a small permissive H.264 decoder DLL so
-   H.264-in-MKV works even where Media Foundation refuses (parity with libde265)
-2. **Per-layer effects** — today effects are project-wide full-frame passes
-3. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
-4. **ML effects** — convert TFLite models from the APK to ONNX
-5. **Audio track support** — Opus/AC-3/E-AC-3/DTS decode (needs a codec decision)
+1. **Per-layer effects** — today effects are project-wide full-frame passes
+2. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
+3. **ML effects** — convert TFLite models from the APK to ONNX
+4. **Audio track support** — Opus/AC-3/E-AC-3/DTS decode (needs a codec decision)
 
 Done recently: audio export (AAC muxed into the MP4), source in/out trimming,
 audio-clock preview sync, per-layer volume/mute, the five remaining effect
 presets (Curves, Depth of Field, Tilt Shift, Fish Eye, Warp), undo/redo,
-drag-and-drop import, and autosave/recovery — see the handoff section below.
+drag-and-drop import, autosave/recovery, and the bundled H.264 fallback — see
+the handoff section below.
 
 ## Architecture Decisions
 
@@ -240,16 +255,19 @@ drag-and-drop import, and autosave/recovery — see the handoff section below.
 Do NOT copy KeyFlow's exact layout XMLs, drawables, icons, fonts, or shader source
 verbatim. Feature-level inspiration with original implementation is fine.
 
-## Handoff for the next agent (updated 2026-12-02)
+## Handoff for the next agent (updated 2026-12-03)
 
 ### Verified state
+- H.264 fallback is **green**: run `47031433010` (`b1bc13a`) passed all steps.
+  The artifact zip grew from 9.06 MB to **9.52 MB** (+0.46 MB) after statically
+  linking OpenH264 — installers remain far under the 25 MB budget.
+- Open/Save As is **green**: run `47026962070` (`c3520d8`) passed all steps.
 - Effect passes are **green**: run `46906298360` (`5bf6b59`) completed with all
   steps successful. That commit added Curves, Depth of Field, Tilt Shift, Fish
   Eye and Warp to `crates/openflow-gpu/src/compositor.rs`.
 - Editor basics are **green**: run `46909962773` (`37711f8`) passed all steps.
   That head adds undo/redo, drag-and-drop import, and autosave/recovery on top
-  of the effect passes. Open/Save As was committed after it (check the newest
-  `main` run); `tsc --noEmit` and `vite build` pass locally.
+  of the effect passes.
 - Last confirmed green before that: `beb2144` (run `46579608580`) with audio
   export, source trimming, audio-clock sync, and volume/mute. Merge `5241cf9`
   was green (run `46575631725`, artifact zip 9.06 MB, MSI 5.50 MB, NSIS
@@ -281,6 +299,9 @@ verbatim. Feature-level inspiration with original implementation is fine.
   build`. Always run these before pushing.
 - CI builds libde265 v1.1.3 from source and bundles `libde265.dll` plus its LGPL
   license. Never commit binaries or add an external media executable.
+- The OpenH264 dependency compiles C++ in its build script, so `cargo check`
+  also needs `cl.exe`; it cannot run on this machine either. CI is still the
+  only validator.
 
 ### Task 1: audio in exported MP4 — DONE (2026-12-01)
 - `crates/openflow-media/src/mix.rs`: offline `MixClip` / `mix_at` /
@@ -308,12 +329,25 @@ verbatim. Feature-level inspiration with original implementation is fine.
 - Limits: seek accuracy depends on the container; the 300 s per-file decode
   window still applies.
 
-### Task 3 (next): make the "every machine" guarantee true for H.264
-HEVC has a bundled libde265 fallback, but H.264 relies entirely on Media
-Foundation (including H.264-in-MKV). Consider a small, permissively licensed
-software H.264 decoder DLL (for example OpenH264, BSD-2-Clause) loaded the same
-way as libde265. Keep the installer under 25 MB and keep decode order
-MF first, bundled decoder second.
+### Task 3: H.264 software fallback — DONE (2026-12-03)
+- `crates/openflow-media/src/h264.rs` wraps OpenH264 0.9.10 through the
+  `openh264` crate (BSD-2-Clause, Cisco source compiled by Cargo). It mirrors
+  `HevcDecoder` (`push_parameter_sets` / `push_nal` / `decode_pending` /
+  `flush` / `reset`), so `native.rs` dispatches by track codec.
+- `isobmff`/`mkv` already exposed H.264 samples and `avcC`; MKV's
+  `V_MPEG4/ISO/AVC` track now decodes instead of bailing.
+- OpenH264 has no per-packet PTS, so the wrapper registers each sample's
+  presentation time in a sorted list and assigns the next entry to each
+  output picture. That keeps B-frame reordering aligned with the container.
+- Colour conversion reuses `yuv.rs`; the matrix is BT.709 for HD and BT.601
+  for SD (OpenH264 does not surface the SPS VUI).
+- Decode order is unchanged: Media Foundation first, bundled decoder second.
+- Licensing note: OpenH264 source is BSD-2-Clause and its license ships as
+  `resources/openh264-LICENSE.txt`. The *self-compiled* binary is not covered
+  by Cisco's royalty arrangement for their official binaries; this was a
+  deliberate choice to avoid a dynamic C shim and keep the build simple.
+- Size: static linking added only ~0.5 MB to the artifact zip (9.06 → 9.52 MB);
+  installers remain far under the 25 MB budget.
 
 ### Task 4: audio/video sync — DONE (2026-12-01)
 `audio_position` is now the reference clock. A 500 ms poll compares the mixer
