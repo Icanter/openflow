@@ -39,6 +39,16 @@ pub enum VideoCodec {
     Hevc(HevcConfig),
 }
 
+impl VideoCodec {
+    /// Bytes per NAL length prefix used by the container's samples.
+    pub fn length_size(&self) -> u8 {
+        match self {
+            VideoCodec::H264(config) => config.length_size,
+            VideoCodec::Hevc(config) => config.length_size,
+        }
+    }
+}
+
 /// Presentation timing for one sample, in seconds.
 #[derive(Debug, Clone, Copy)]
 pub struct SampleTiming {

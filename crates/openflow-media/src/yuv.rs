@@ -1,4 +1,4 @@
-//! YUV to RGBA conversion for the software HEVC decoder.
+//! YUV to RGBA conversion for the bundled software decoders.
 //!
 //! libde265 hands back planar YCbCr pictures, while the compositor works in
 //! RGBA8. Conversion happens directly at the requested preview width with a
@@ -49,13 +49,19 @@ impl ColorMatrix {
             5 | 6 => ColorMatrix::Bt601,
             1 => ColorMatrix::Bt709,
             9 | 10 => ColorMatrix::Bt2020,
-            _ => {
-                if width >= 1280 || height > 576 {
-                    ColorMatrix::Bt709
-                } else {
-                    ColorMatrix::Bt601
-                }
-            }
+            _ => Self::from_dimensions(width, height),
+        }
+    }
+
+    /// Pick a matrix when the stream does not declare one.
+    ///
+    /// HD and larger pictures almost always use BT.709; SD material predates
+    /// it and uses BT.601.
+    pub fn from_dimensions(width: u32, height: u32) -> Self {
+        if width >= 1280 || height > 576 {
+            ColorMatrix::Bt709
+        } else {
+            ColorMatrix::Bt601
         }
     }
 

@@ -1,9 +1,10 @@
-//! Guaranteed HEVC decode through the bundled libde265.
+//! Guaranteed H.264/HEVC decode through bundled software decoders.
 //!
-//! Media Foundation handles MP4/MOV/MKV whenever the OS has an HEVC decoder
-//! installed. This module is the fallback for machines without the "HEVC Video
-//! Extensions" package: the demuxers in [`crate::isobmff`] and [`crate::mkv`]
-//! expose compressed samples, and [`crate::de265`] turns them into RGBA frames.
+//! Media Foundation handles MP4/MOV/MKV whenever the OS has the codec
+//! installed. This module is the fallback for machines without it (or for
+//! combinations Media Foundation cannot read, such as H.264 inside MKV): the
+//! demuxers in [`crate::isobmff`] and [`crate::mkv`] expose compressed samples,
+//! and [`crate::de265`] / [`crate::h264`] turn them into RGBA frames.
 //!
 //! Like the Media Foundation path, decoding happens on a single worker thread
 //! with a small per-file session cache. A session keeps the decoder positioned
@@ -19,7 +20,8 @@ use std::time::Duration;
 
 use crate::decoder::{DecodedImage, MediaInfo};
 use crate::de265::{DecodedPicture, HevcDecoder};
-use crate::isobmff::{self, HevcConfig, Mp4Source, VideoCodec};
+use crate::h264::H264Decoder;
+use crate::isobmff::{self, Mp4Source, VideoCodec};
 use crate::mkv::MkvSource;
 
 const SESSION_LIMIT: usize = 3;
@@ -139,7 +141,7 @@ struct Request {
 
 static WORKER: OnceLock<Option<Sender<Request>>> = OnceLock::new();
 
-/// Decode one HEVC frame without a process or an OS codec.
+/// Decode one frame without a process or an OS codec.
 pub fn decode_frame(path: &Path, time: f64, max_width: u32) -> Result<DecodedImage> {
     if !is_supported_container(path) {
         bail!("{} is not an MP4/MOV/MKV file", path.display());
@@ -193,7 +195,7 @@ fn handle_request(
 ) -> Result<DecodedImage, String> {
     if unsupported.contains(&request.path) {
         return Err(format!(
-            "software HEVC decoder cannot decode {}",
+            "bundled software decoder cannot decode {}",
             request.path.display()
         ));
     }
@@ -223,10 +225,68 @@ fn handle_request(
         .map_err(|error| format!("{error:#}"))
 }
 
+/// Dispatches to the bundled software decoder for the container's codec.
+enum CodecDecoder {
+    Hevc(HevcDecoder),
+    H264(H264Decoder),
+}
+
+impl CodecDecoder {
+    fn new(codec: &VideoCodec) -> Result<Self> {
+        Ok(match codec {
+            VideoCodec::Hevc(_) => Self::Hevc(HevcDecoder::new()?),
+            VideoCodec::H264(_) => Self::H264(H264Decoder::new()?),
+        })
+    }
+
+    fn push_parameter_sets(&mut self, codec: &VideoCodec) -> Result<()> {
+        match (self, codec) {
+            (Self::Hevc(decoder), VideoCodec::Hevc(config)) => {
+                decoder.push_parameter_sets(config)
+            }
+            (Self::H264(decoder), VideoCodec::H264(config)) => {
+                decoder.push_parameter_sets(config)
+            }
+            _ => bail!("decoder and container codec disagree"),
+        }
+    }
+
+    fn push_nal(&mut self, nal: &[u8], pts_us: i64) -> Result<()> {
+        match self {
+            Self::Hevc(decoder) => decoder.push_nal(nal, pts_us),
+            Self::H264(decoder) => decoder.push_nal(nal, pts_us),
+        }
+    }
+
+    fn decode_pending(&mut self, out_width: usize) -> Result<Vec<DecodedPicture>> {
+        match self {
+            Self::Hevc(decoder) => decoder.decode_pending(out_width),
+            Self::H264(decoder) => decoder.decode_pending(out_width),
+        }
+    }
+
+    fn flush(&mut self, out_width: usize) -> Result<Vec<DecodedPicture>> {
+        match self {
+            Self::Hevc(decoder) => decoder.flush(out_width),
+            Self::H264(decoder) => decoder.flush(out_width),
+        }
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        match self {
+            Self::Hevc(decoder) => {
+                decoder.reset();
+                Ok(())
+            }
+            Self::H264(decoder) => decoder.reset(),
+        }
+    }
+}
+
 struct Session {
     source: Source,
-    config: HevcConfig,
-    decoder: HevcDecoder,
+    codec: VideoCodec,
+    decoder: CodecDecoder,
     target_width: u32,
     frame_duration: f64,
     /// Presentation time of the last picture handed to the decoder output.
@@ -246,22 +306,15 @@ struct Session {
 impl Session {
     fn open(path: &Path, target_width: u32) -> Result<Self> {
         let source = Source::open(path)?;
-        let config = match &source.codec {
-            VideoCodec::Hevc(config) => config.clone(),
-            VideoCodec::H264(_) => {
-                bail!(
-                    "{} is H.264; Media Foundation is expected to decode it",
-                    path.display()
-                )
-            }
-        };
+        let codec = source.codec.clone();
+        let decoder = CodecDecoder::new(&codec)?;
         let fps = if source.fps > 0.0 { source.fps } else { 30.0 };
         let frame_duration = 1.0 / fps.clamp(1.0, 240.0);
 
         Ok(Self {
             source,
-            config,
-            decoder: HevcDecoder::new()?,
+            codec,
+            decoder,
             target_width: target_width.max(1),
             frame_duration,
             last_time: None,
@@ -334,8 +387,8 @@ impl Session {
     fn seek_mp4(&mut self, time: f64) -> Result<()> {
         let keyframe = self.mp4().keyframe_at_or_before(time.max(0.0));
         self.next_sample = keyframe;
-        self.decoder.reset();
-        self.decoder.push_parameter_sets(&self.config)?;
+        self.decoder.reset()?;
+        self.decoder.push_parameter_sets(&self.codec)?;
         self.last_time = None;
         self.flushed = false;
         Ok(())
@@ -377,7 +430,7 @@ impl Session {
                 .unwrap_or(target_pts);
             let sample_us = (sample_pts * 1_000_000.0).round() as i64;
 
-            for nal in split_sample(&sample, self.config.length_size, false)? {
+            for nal in split_sample(&sample, self.codec.length_size(), false)? {
                 self.decoder.push_nal(nal, sample_us)?;
             }
 
@@ -437,8 +490,8 @@ impl Session {
 
     fn seek_mkv(&mut self, time: f64) -> Result<()> {
         self.mkv_mut().seek(time.max(0.0))?;
-        self.decoder.reset();
-        self.decoder.push_parameter_sets(&self.config)?;
+        self.decoder.reset()?;
+        self.decoder.push_parameter_sets(&self.codec)?;
         self.started = false;
         self.last_time = None;
         self.flushed = false;
@@ -501,7 +554,7 @@ impl Session {
             }
 
             let frame_us = (frame.pts * 1_000_000.0).round() as i64;
-            for nal in split_sample(&frame.data, self.config.length_size, true)? {
+            for nal in split_sample(&frame.data, self.codec.length_size(), true)? {
                 self.decoder.push_nal(nal, frame_us)?;
             }
 

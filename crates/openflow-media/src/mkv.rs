@@ -1,10 +1,10 @@
 //! Minimal Matroska (MKV) demuxer for H.264 and HEVC.
 //!
 //! Media Foundation can play MKV on current Windows builds, but it still needs
-//! the HEVC decoder extension. This demuxer reads the compressed frames and
-//! codec private data directly so the bundled software decoder can run
-//! everywhere. Cues provide keyframe-accurate seeking; files without cues get a
-//! lightweight cluster index built on open.
+//! the HEVC decoder extension and refuses some H.264 files. This demuxer reads
+//! the compressed frames and codec private data directly so the bundled
+//! software decoders can run everywhere. Cues provide keyframe-accurate
+//! seeking; files without cues get a lightweight cluster index built on open.
 
 use anyhow::{anyhow, bail, Result};
 use std::collections::VecDeque;

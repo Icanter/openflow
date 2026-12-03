@@ -156,8 +156,8 @@ pub fn decode_image(path: &Path) -> Result<Arc<DecodedImage>> {
 /// Extract a single video frame at `time` seconds and return it as RGBA8.
 /// Frames are downscaled to `VIDEO_PREVIEW_WIDTH` (or `max_width` if smaller)
 /// and cached, so scrubbing does not re-run decode work for a frame we already
-/// have. Media Foundation is tried first; the bundled software HEVC decoder
-/// covers machines without the OS HEVC codec.
+/// have. Media Foundation is tried first; the bundled software decoders cover
+/// machines without the OS codec (H.264 and HEVC).
 pub fn decode_video_frame(
     path: &Path,
     time: f64,
