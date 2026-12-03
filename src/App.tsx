@@ -582,6 +582,45 @@ function App() {
     }
   }, [project, flashStatus]);
 
+  const openProject = useCallback(async () => {
+    setBusy(true);
+    try {
+      const path = await invoke<string | null>("choose_project_path", { kind: "open" });
+      if (!path) return;
+      const p = await invoke<Project>("load_project", { path });
+      applyProject(p);
+      setCurrentFrame(0);
+      setPlaying(false);
+      setSelectedLayerId(p.layers[0]?.id ?? null);
+      // The opened project replaces any recovery data from the old one.
+      setAutosave(null);
+      invoke("clear_autosave").catch(() => {});
+      flashStatus(`Opened ${p.name}`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not open the project");
+    } finally {
+      setBusy(false);
+    }
+  }, [applyProject, flashStatus]);
+
+  const saveProjectAs = useCallback(async () => {
+    if (!project) return;
+    try {
+      const name = `${(project.name || "openflow").replace(/[\\/:*?"<>|]/g, "_")}.ofproj`;
+      const path = await invoke<string | null>("choose_project_path", {
+        kind: "save",
+        defaultName: name,
+      });
+      if (!path) return;
+      await invoke<string>("save_project", { path });
+      flashStatus(`Saved to ${path}`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Save failed");
+    }
+  }, [project, flashStatus]);
+
   // ── History ────────────────────────────────────────────────────────────────
   const applyHistory = useCallback(async (direction: "undo" | "redo") => {
     try {
@@ -860,7 +899,7 @@ function App() {
     return () => window.clearInterval(timer);
   }, [playing, fps, durationFrames]);
 
-  // Space bar toggles playback, arrows step frames, Ctrl+Z/Ctrl+Y edit history
+  // Space toggles playback, arrows step frames, Ctrl+Z/Y history, Ctrl+S/O files
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
@@ -875,13 +914,24 @@ function App() {
         void applyHistory("redo");
         return;
       }
+      if (mod && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (e.shiftKey) void saveProjectAs();
+        else void saveProject();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        void openProject();
+        return;
+      }
       if (e.code === "Space") { e.preventDefault(); void togglePlay(); }
       if (e.code === "ArrowRight") { e.preventDefault(); stepFrame(1); }
       if (e.code === "ArrowLeft") { e.preventDefault(); stepFrame(-1); }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [togglePlay, stepFrame, applyHistory]);
+  }, [togglePlay, stepFrame, applyHistory, saveProject, saveProjectAs, openProject]);
 
   // Evaluate selected layer transform from the Rust animation engine
   useEffect(() => {
@@ -1339,7 +1389,9 @@ function App() {
             <button className="btn-primary" onClick={() => setShowNewProjectModal(true)} disabled={busy}>
               ✦ New Project
             </button>
-            <button className="btn-secondary" disabled title="Import dialog coming next">Open Existing…</button>
+            <button className="btn-secondary" onClick={openProject} disabled={busy}>
+              📂 Open Existing…
+            </button>
             <button className="btn-ghost" disabled>Templates</button>
           </div>
           <div className="splash-meta">
@@ -1459,10 +1511,13 @@ function App() {
               </span>}
         </div>
         <div className="titlebar-controls">
+          <button className="tb-btn" title="Open project (Ctrl+O)" onClick={() => { void openProject(); }}>📂</button>
+          <span className="tb-sep" />
           <button className="tb-btn" title="Undo (Ctrl+Z)" onClick={() => { void applyHistory("undo"); }}><IconUndo /></button>
           <button className="tb-btn" title="Redo (Ctrl+Shift+Z / Ctrl+Y)" onClick={() => { void applyHistory("redo"); }}><IconRedo /></button>
           <span className="tb-sep" />
-          <button className="tb-btn" title="Save (writes openflow-project.ofproj)" onClick={saveProject}>💾</button>
+          <button className="tb-btn" title="Save (Ctrl+S)" onClick={saveProject}>💾</button>
+          <button className="tb-btn" title="Save As… (Ctrl+Shift+S)" onClick={() => { void saveProjectAs(); }}>🗂</button>
         </div>
       </header>
 

@@ -220,6 +220,48 @@ fn load_project(path: String, state: State<AppState>) -> Result<Project, String>
     Ok(project)
 }
 
+// ─── Project File Dialog ─────────────────────────────────────────────────────
+
+/// Open a native dialog to choose a project file to open or save.
+#[tauri::command]
+async fn choose_project_path(
+    app: tauri::AppHandle,
+    kind: Option<String>,
+    default_name: Option<String>,
+) -> Result<Option<String>, String> {
+    let saving = kind.as_deref() == Some("save");
+    let name = default_name.unwrap_or_else(|| "openflow-project.ofproj".to_string());
+    let title = if saving { "Save Project As" } else { "Open Project" };
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut builder = app
+        .dialog()
+        .file()
+        .set_title(title)
+        .add_filter("OPENFLOW project", &["ofproj"]);
+    if saving {
+        builder = builder.set_file_name(name);
+        builder.save_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+    } else {
+        builder.pick_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+    }
+
+    let picked = rx.await.map_err(|e| e.to_string())?;
+    match picked {
+        Some(path) => Ok(Some(
+            path.into_path()
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .to_string(),
+        )),
+        None => Ok(None),
+    }
+}
+
 // ─── Autosave / Recovery ─────────────────────────────────────────────────────
 
 #[derive(serde::Serialize)]
@@ -995,6 +1037,7 @@ fn main() {
             get_project,
             save_project,
             load_project,
+            choose_project_path,
             autosave,
             autosave_info,
             restore_autosave,
