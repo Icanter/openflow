@@ -253,7 +253,7 @@ impl Session {
         }
 
         let forward = match &self.last {
-            Some(last) => target_ts > last.ts && target_ts <= last.ts + frame_ticks * 8,
+            Some(last) => target_ts > last.ts && target_ts <= last.ts + frame_ticks * 30,
             None => false,
         };
         let previous = self.last.take();
