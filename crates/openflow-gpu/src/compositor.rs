@@ -1,6 +1,6 @@
 use anyhow::Result;
 use openflow_core::animation::evaluate_keyframe;
-use openflow_core::{ActiveEffect, Layer, LayerType, Point, Project};
+use openflow_core::{ActiveEffect, BlendMode, Layer, LayerType, Point, Project};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -84,12 +84,20 @@ pub fn render_frame_rgba(
             continue;
         }
         let elapsed = time_seconds - layer.start_time;
-        if layer.effects.iter().any(|effect| effect.enabled) {
+        let has_effects = layer.effects.iter().any(|effect| effect.enabled);
+        let is_normal_blend = matches!(layer.blend_mode, BlendMode::Normal);
+        if has_effects || !is_normal_blend {
             // Render the layer in isolation on a transparent full-canvas
             // buffer, run its effect passes there, then composite the result
             // into the frame. This keeps layer effects from touching other
             // layers while still giving them the same full-frame pass
             // behaviour as project effects.
+            //
+            // Non-Normal blend modes use the same isolated buffer: the layer
+            // and its effects are rendered exactly once, then the finished
+            // buffer is blended against the backdrop. Normal layers without
+            // effects keep the direct-draw fast path, which is byte-identical
+            // to the pre-blend implementation.
             let mut layer_buf = vec![0u8; w * h * 4];
             draw_layer(
                 &mut layer_buf,
@@ -105,7 +113,7 @@ pub fn render_frame_rgba(
                     apply_effect_pass(&mut layer_buf, w, h, effect);
                 }
             }
-            composite_layer_buffer(&mut buf, &layer_buf);
+            composite_layer_buffer_blend(&mut buf, &layer_buf, &layer.blend_mode);
         } else {
             draw_layer(
                 &mut buf,
@@ -214,18 +222,34 @@ fn draw_layer(
 
     match layer.layer_type {
         LayerType::Shape => {
-            fill_rotated_rect(
-                buf,
-                w,
-                h,
-                cx,
-                cy,
-                half_w,
-                half_h,
-                angle,
-                (to_u8(fill.0), to_u8(fill.1), to_u8(fill.2)),
-                alpha,
-            );
+            let rgb = (to_u8(fill.0), to_u8(fill.1), to_u8(fill.2));
+            match shape_kind(layer.shape_type.as_deref()) {
+                ShapeKind::Rectangle => fill_rotated_rect(
+                    buf,
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    half_w,
+                    half_h,
+                    angle,
+                    rgb,
+                    alpha,
+                ),
+                kind => fill_rotated_shape(
+                    buf,
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    half_w,
+                    half_h,
+                    angle,
+                    rgb,
+                    alpha,
+                    kind,
+                ),
+            }
         }
         LayerType::Text => {
             // Render real glyphs when a system font is available. Text is
@@ -375,6 +399,207 @@ fn blend_pixel(buf: &mut [u8], idx: usize, r: u8, g: u8, b: u8, a: u8) {
     buf[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Blend modes
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Composite an isolated straight-alpha RGBA8 layer buffer into `dst` using a
+/// W3C/PDF blend mode.
+///
+/// `Normal` delegates to the existing source-over path so normal rendering is
+/// unchanged. Every other mode uses the standard group compositing formula:
+///
+/// ```text
+/// Cs = source colour, Cb = backdrop colour   (straight, 0..1)
+/// as = source alpha,  ab = backdrop alpha
+/// B  = blend(Cb, Cs)
+/// Co = as*(1-ab)*Cs + as*ab*B + (1-as)*ab*Cb   (premultiplied result)
+/// ao = as + ab*(1-as)
+/// out = Co / ao
+/// ```
+///
+/// The weighted `Co` is accumulated in premultiplied space; the final divide by
+/// `ao` converts back to the straight-alpha buffers used everywhere else.
+fn composite_layer_buffer_blend(dst: &mut [u8], src: &[u8], mode: &BlendMode) {
+    if matches!(mode, BlendMode::Normal) {
+        composite_layer_buffer(dst, src);
+        return;
+    }
+
+    let pixels = dst.len().min(src.len()) / 4;
+    for pixel in 0..pixels {
+        let o = pixel * 4;
+        let sa = src[o + 3] as f64 / 255.0;
+        if sa <= 0.0 {
+            continue;
+        }
+        let ab = dst[o + 3] as f64 / 255.0;
+        let ao = sa + ab * (1.0 - sa);
+        if ao <= 0.0 {
+            continue;
+        }
+
+        let cs = [
+            src[o] as f64 / 255.0,
+            src[o + 1] as f64 / 255.0,
+            src[o + 2] as f64 / 255.0,
+        ];
+        let cb = [
+            dst[o] as f64 / 255.0,
+            dst[o + 1] as f64 / 255.0,
+            dst[o + 2] as f64 / 255.0,
+        ];
+        let blended = blend_rgb(mode, cb, cs);
+
+        for channel in 0..3 {
+            let co = sa * (1.0 - ab) * cs[channel]
+                + sa * ab * blended[channel]
+                + (1.0 - sa) * ab * cb[channel];
+            let value = (co / ao).clamp(0.0, 1.0);
+            dst[o + channel] = (value * 255.0).round() as u8;
+        }
+        dst[o + 3] = (ao * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Apply a W3C blend function to one RGB triplet (all channels in 0..1).
+fn blend_rgb(mode: &BlendMode, cb: [f64; 3], cs: [f64; 3]) -> [f64; 3] {
+    match mode {
+        BlendMode::Normal => cs,
+        BlendMode::Hue => set_lum(set_sat(cs, saturation(cb)), luminance(cb)),
+        BlendMode::Saturation => set_lum(set_sat(cb, saturation(cs)), luminance(cb)),
+        BlendMode::Color => set_lum(cs, luminance(cb)),
+        BlendMode::Luminosity => set_lum(cb, luminance(cs)),
+        _ => [
+            blend_channel(mode, cb[0], cs[0]),
+            blend_channel(mode, cb[1], cs[1]),
+            blend_channel(mode, cb[2], cs[2]),
+        ],
+    }
+}
+
+/// Separable blend functions from the W3C compositing spec.
+fn blend_channel(mode: &BlendMode, cb: f64, cs: f64) -> f64 {
+    match mode {
+        BlendMode::Multiply => cb * cs,
+        BlendMode::Screen => cb + cs - cb * cs,
+        BlendMode::Overlay => {
+            if cb <= 0.5 {
+                2.0 * cb * cs
+            } else {
+                1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
+            }
+        }
+        BlendMode::Darken => cb.min(cs),
+        BlendMode::Lighten => cb.max(cs),
+        BlendMode::ColorDodge => {
+            if cb <= 0.0 {
+                0.0
+            } else if cs >= 1.0 {
+                1.0
+            } else {
+                (cb / (1.0 - cs)).min(1.0)
+            }
+        }
+        BlendMode::ColorBurn => {
+            if cb >= 1.0 {
+                1.0
+            } else if cs <= 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - cb) / cs).min(1.0)
+            }
+        }
+        BlendMode::HardLight => {
+            if cs <= 0.5 {
+                2.0 * cb * cs
+            } else {
+                1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
+            }
+        }
+        BlendMode::SoftLight => {
+            if cs <= 0.5 {
+                cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+            } else {
+                let d = if cb <= 0.25 {
+                    ((16.0 * cb - 12.0) * cb + 4.0) * cb
+                } else {
+                    cb.sqrt()
+                };
+                cb + (2.0 * cs - 1.0) * (d - cb)
+            }
+        }
+        BlendMode::Difference => (cb - cs).abs(),
+        BlendMode::Exclusion => cb + cs - 2.0 * cb * cs,
+        // Normal and the non-separable modes never reach this helper.
+        _ => cs,
+    }
+}
+
+/// W3C luminosity: Rec.601 weighted luminance.
+fn luminance(c: [f64; 3]) -> f64 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+/// W3C saturation: max channel minus min channel.
+fn saturation(c: [f64; 3]) -> f64 {
+    let max = c[0].max(c[1]).max(c[2]);
+    let min = c[0].min(c[1]).min(c[2]);
+    max - min
+}
+
+/// Replace the luminance of `c` while keeping its hue/saturation, then clip
+/// the result back into gamut (W3C `SetLum`).
+fn set_lum(c: [f64; 3], l: f64) -> [f64; 3] {
+    let d = l - luminance(c);
+    clip_color([c[0] + d, c[1] + d, c[2] + d])
+}
+
+/// Replace the saturation of `c` while keeping luminance, following the W3C
+/// `SetSat` procedure (the channel ordering is preserved).
+fn set_sat(c: [f64; 3], s: f64) -> [f64; 3] {
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&a, &b| c[a].partial_cmp(&c[b]).unwrap_or(std::cmp::Ordering::Equal));
+    let (min_i, mid_i, max_i) = (order[0], order[1], order[2]);
+    let mut out = c;
+    if c[max_i] > c[min_i] {
+        out[mid_i] = (c[mid_i] - c[min_i]) * s / (c[max_i] - c[min_i]);
+        out[max_i] = s;
+    } else {
+        // A neutral colour has no saturation range; W3C zeroes all channels.
+        out[mid_i] = 0.0;
+        out[max_i] = 0.0;
+    }
+    out[min_i] = 0.0;
+    out
+}
+
+/// Clip an out-of-gamut colour back into the unit cube while preserving its
+/// luminance (W3C `ClipColor`).
+fn clip_color(c: [f64; 3]) -> [f64; 3] {
+    let l = luminance(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    let mut out = c;
+    if n < 0.0 {
+        let denom = l - n;
+        if denom > 0.0 {
+            for channel in out.iter_mut() {
+                *channel = l + ((*channel - l) * l) / denom;
+            }
+        }
+    }
+    if x > 1.0 {
+        let denom = x - l;
+        if denom > 0.0 {
+            for channel in out.iter_mut() {
+                *channel = l + ((*channel - l) * (1.0 - l)) / denom;
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_rect(
     buf: &mut [u8],
@@ -443,6 +668,133 @@ fn fill_rotated_rect(
             }
         }
     }
+}
+
+/// Shape primitives supported by a Shape layer. Unknown/missing values fall
+/// back to `Rectangle`, matching the historical default.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShapeKind {
+    Rectangle,
+    Ellipse,
+    Triangle,
+    Star,
+}
+
+fn shape_kind(raw: Option<&str>) -> ShapeKind {
+    match raw.map(|value| value.trim().to_ascii_lowercase()).as_deref() {
+        Some("ellipse") => ShapeKind::Ellipse,
+        Some("triangle") => ShapeKind::Triangle,
+        Some("star") => ShapeKind::Star,
+        // "rectangle" and any unknown value use the historical rectangle.
+        _ => ShapeKind::Rectangle,
+    }
+}
+
+/// Fill an anti-aliased rotated primitive. The layer's rectangle bounds become
+/// the primitive's local bounding box, so rotation, scale, fill and opacity all
+/// work exactly as they do for rectangles.
+#[allow(clippy::too_many_arguments)]
+fn fill_rotated_shape(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: f64,
+    cy: f64,
+    hw: f64,
+    hh: f64,
+    angle: f64,
+    rgb: (u8, u8, u8),
+    alpha: u8,
+    kind: ShapeKind,
+) {
+    if alpha == 0 || hw <= 0.0 || hh <= 0.0 || kind == ShapeKind::Rectangle {
+        return;
+    }
+    let (sin, cos) = angle.sin_cos();
+    let radius = (hw * hw + hh * hh).sqrt().ceil() + 1.0;
+    let x0 = (cx - radius).floor().max(0.0) as usize;
+    let x1 = (cx + radius).ceil().min(w as f64 - 1.0).max(0.0) as usize;
+    let y0 = (cy - radius).floor().max(0.0) as usize;
+    let y1 = (cy + radius).ceil().min(h as f64 - 1.0).max(0.0) as usize;
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+
+    let star = if kind == ShapeKind::Star {
+        Some(star_vertices())
+    } else {
+        None
+    };
+
+    // 2x2 supersampling gives cheap coverage anti-aliasing on every primitive.
+    const OFFSETS: [(f64, f64); 4] = [
+        (0.25, 0.25),
+        (0.75, 0.25),
+        (0.25, 0.75),
+        (0.75, 0.75),
+    ];
+
+    for y in y0..=y1 {
+        let row = y * w;
+        for x in x0..=x1 {
+            let mut hits = 0u32;
+            for (ox, oy) in OFFSETS {
+                let dx = x as f64 + ox - cx;
+                let dy = y as f64 + oy - cy;
+                let lx = dx * cos + dy * sin;
+                let ly = -dx * sin + dy * cos;
+                let nx = lx / hw;
+                let ny = ly / hh;
+                let inside = match kind {
+                    ShapeKind::Ellipse => nx * nx + ny * ny <= 1.0,
+                    ShapeKind::Triangle => {
+                        ny >= -1.0 && ny <= 1.0 && nx.abs() <= (ny + 1.0) * 0.5
+                    }
+                    ShapeKind::Star => star
+                        .as_ref()
+                        .map(|vertices| point_in_polygon(nx, ny, vertices))
+                        .unwrap_or(false),
+                    ShapeKind::Rectangle => true,
+                };
+                if inside {
+                    hits += 1;
+                }
+            }
+            if hits > 0 {
+                let coverage = hits as f64 / 4.0;
+                let a = (alpha as f64 * coverage).round().clamp(0.0, 255.0) as u8;
+                blend_pixel(buf, (row + x) * 4, rgb.0, rgb.1, rgb.2, a);
+            }
+        }
+    }
+}
+
+/// Vertices of a five-point star normalised into [-1, 1] and pointing up.
+fn star_vertices() -> [(f64, f64); 10] {
+    let mut vertices = [(0.0f64, 0.0f64); 10];
+    let step = std::f64::consts::PI / 5.0;
+    let start = -std::f64::consts::FRAC_PI_2;
+    for (index, slot) in vertices.iter_mut().enumerate() {
+        let radius = if index % 2 == 0 { 1.0 } else { 0.381_966_011_25 };
+        let angle = start + index as f64 * step;
+        *slot = (radius * angle.cos(), radius * angle.sin());
+    }
+    vertices
+}
+
+/// Even-odd point-in-polygon test for the star's ten-vertex outline.
+fn point_in_polygon(x: f64, y: f64, vertices: &[(f64, f64)]) -> bool {
+    let mut inside = false;
+    let mut previous = vertices.len() - 1;
+    for current in 0..vertices.len() {
+        let (xi, yi) = vertices[current];
+        let (xj, yj) = vertices[previous];
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        previous = current;
+    }
+    inside
 }
 
 /// Draw 3 horizontal bars that stand in for text lines.
@@ -1539,5 +1891,58 @@ mod tests {
         }
         apply_depth_of_field(&mut buf, w, h, 0.5, 0.5, 4.0, 0.5);
         assert_eq!(buf[(8 * w + 8) * 4], 255);
+    }
+
+    #[test]
+    fn normal_blend_matches_source_over() {
+        let src = [50u8, 60, 70, 128];
+        let mut source_over = [100u8, 150, 200, 255];
+        let mut blended = source_over;
+        composite_layer_buffer(&mut source_over, &src);
+        composite_layer_buffer_blend(&mut blended, &src, &BlendMode::Normal);
+        assert_eq!(source_over, blended);
+    }
+
+    #[test]
+    fn multiply_and_screen_match_w3c_channels() {
+        assert!((blend_channel(&BlendMode::Multiply, 0.5, 0.5) - 0.25).abs() < 1e-9);
+        assert!((blend_channel(&BlendMode::Screen, 0.5, 0.5) - 0.75).abs() < 1e-9);
+        assert!((blend_channel(&BlendMode::Multiply, 0.8, 0.25) - 0.2).abs() < 1e-9);
+        assert!((blend_channel(&BlendMode::Screen, 0.8, 0.25) - 0.85).abs() < 1e-9);
+    }
+
+    #[test]
+    fn multiply_composite_over_opaque_backdrop_is_exact() {
+        let mut buf = [200u8, 100, 50, 255];
+        let src = [128u8, 128, 128, 255];
+        composite_layer_buffer_blend(&mut buf, &src, &BlendMode::Multiply);
+        assert_eq!(buf, [100, 50, 25, 255]);
+    }
+
+    #[test]
+    fn non_separable_modes_return_finite_values() {
+        let cb = [0.85, 0.2, 0.1];
+        let cs = [0.1, 0.7, 0.35];
+        for mode in [
+            BlendMode::Hue,
+            BlendMode::Saturation,
+            BlendMode::Color,
+            BlendMode::Luminosity,
+        ] {
+            let out = blend_rgb(&mode, cb, cs);
+            for channel in out {
+                assert!(channel.is_finite(), "blend channel should be finite");
+                assert!((0.0..=1.0).contains(&channel));
+            }
+        }
+    }
+
+    #[test]
+    fn shape_type_falls_back_to_rectangle() {
+        assert!(shape_kind(None) == ShapeKind::Rectangle);
+        assert!(shape_kind(Some("unknown")) == ShapeKind::Rectangle);
+        assert!(shape_kind(Some("Ellipse")) == ShapeKind::Ellipse);
+        assert!(shape_kind(Some(" triangle ")) == ShapeKind::Triangle);
+        assert!(shape_kind(Some("star")) == ShapeKind::Star);
     }
 }
