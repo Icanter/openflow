@@ -220,6 +220,7 @@ struct NewLayerSpec {
     layer_type: String,
     start_time: Option<f64>,
     duration: Option<f64>,
+    shape_type: Option<String>,
 }
 
 fn default_layer_type() -> String {
@@ -786,6 +787,16 @@ fn add_layer(spec: NewLayerSpec, state: State<AppState>) -> Result<Layer, String
         layer.color = Some("#ffffff".to_string());
     }
 
+    // Shapes default to a rectangle; the compositor also treats a missing or
+    // unknown shape type as a rectangle for older projects.
+    if matches!(layer.layer_type, LayerType::Shape) {
+        let shape_type = spec
+            .shape_type
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "rectangle".to_string());
+        layer.shape_type = Some(shape_type);
+    }
+
     let layer = project.add_layer(layer);
     project.touch();
     Ok(layer)
@@ -795,6 +806,14 @@ fn add_layer(spec: NewLayerSpec, state: State<AppState>) -> Result<Layer, String
 fn update_layer(layer: Layer, state: State<AppState>) -> Result<Layer, String> {
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    let existing = project
+        .layer(layer.id)
+        .ok_or_else(|| format!("Layer {} not found", layer.id))?;
+    // A locked layer rejects edits, but the lock flag itself may be cleared so
+    // the UI can unlock it again.
+    if existing.locked && layer.locked {
+        return Err("Layer is locked".to_string());
+    }
     record_history(&state, project);
     let slot = project
         .layer_mut(layer.id)
@@ -814,13 +833,19 @@ fn set_layer_trim(
     let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    let layer_ref = project
+        .layer(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    if layer_ref.locked {
+        return Err("Layer is locked".to_string());
+    }
+    if !matches!(layer_ref.layer_type, LayerType::Video | LayerType::Audio) {
+        return Err("Only video and audio layers can be trimmed".to_string());
+    }
     record_history(&state, project);
     let layer = project
         .layer_mut(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
-    if !matches!(layer.layer_type, LayerType::Video | LayerType::Audio) {
-        return Err("Only video and audio layers can be trimmed".to_string());
-    }
     let (offset, duration) = Layer::clamp_trim(offset, duration, layer.media_duration);
     layer.media_offset = offset;
     layer.duration = duration;
@@ -834,13 +859,17 @@ fn delete_layer(layer_id: String, state: State<AppState>) -> Result<bool, String
     let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    if project.layer(id).map(|layer| layer.locked).unwrap_or(false) {
+        return Ok(false);
+    }
     record_history(&state, project);
     let removed = project.remove_layer(id);
     project.touch();
     Ok(removed)
 }
 
-/// Delete several layers in one history step. Unknown ids are ignored.
+/// Delete several layers in one history step. Unknown and locked ids are
+/// ignored.
 #[tauri::command]
 fn delete_layers(ids: Vec<String>, state: State<AppState>) -> Result<Project, String> {
     let mut parsed = Vec::with_capacity(ids.len());
@@ -851,7 +880,7 @@ fn delete_layers(ids: Vec<String>, state: State<AppState>) -> Result<Project, St
     let project = guard.as_mut().ok_or("No project loaded")?;
     let existing: Vec<Uuid> = parsed
         .into_iter()
-        .filter(|id| project.layer(*id).is_some())
+        .filter(|id| project.layer(*id).map(|layer| !layer.locked).unwrap_or(false))
         .collect();
     if existing.is_empty() {
         return Ok(project.clone());
@@ -887,8 +916,9 @@ fn insert_layers(mut layers: Vec<Layer>, state: State<AppState>) -> Result<Proje
 
 /// Shift several layers on the timeline by the same delta.
 ///
-/// The delta is clamped so the earliest selected layer does not move before
-/// zero, which keeps the group's relative spacing intact.
+/// The delta is clamped so the earliest unlocked selected layer does not move
+/// before zero, which keeps the group's relative spacing intact. Locked layers
+/// are skipped.
 #[tauri::command]
 fn move_layers(
     ids: Vec<String>,
@@ -903,7 +933,7 @@ fn move_layers(
     let project = guard.as_mut().ok_or("No project loaded")?;
     let existing: Vec<Uuid> = parsed
         .into_iter()
-        .filter(|id| project.layer(*id).is_some())
+        .filter(|id| project.layer(*id).map(|layer| !layer.locked).unwrap_or(false))
         .collect();
     if existing.is_empty() {
         return Ok(project.clone());
@@ -946,6 +976,13 @@ fn add_keyframe(
     let easing = parse_easing(easing.as_deref().unwrap_or("linear"));
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    if project
+        .layer(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?
+        .locked
+    {
+        return Err("Layer is locked".to_string());
+    }
     record_history(&state, project);
     let layer = project
         .layer_mut(id)
@@ -999,6 +1036,13 @@ fn remove_keyframe(
     let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    if project
+        .layer(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?
+        .locked
+    {
+        return Err("Layer is locked".to_string());
+    }
     record_history(&state, project);
     let layer = project
         .layer_mut(id)
@@ -1037,6 +1081,13 @@ fn update_keyframe(
     let target_time = new_time.map(|t| t.max(0.0));
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    if project
+        .layer(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?
+        .locked
+    {
+        return Err("Layer is locked".to_string());
+    }
     record_history(&state, project);
     let layer = project
         .layer_mut(id)
@@ -1261,6 +1312,9 @@ fn apply_layer_effect(
         .iter()
         .position(|layer| layer.id == id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    if project.layers[layer_index].locked {
+        return Err("Layer is locked".to_string());
+    }
     let effect_id = effect_name.to_lowercase().replace(' ', "_").replace('-', "_");
     let exists = project.layers[layer_index]
         .effects
@@ -1294,6 +1348,9 @@ fn set_layer_effect_param(
         .iter()
         .position(|layer| layer.id == id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    if project.layers[layer_index].locked {
+        return Err("Layer is locked".to_string());
+    }
     let effect_index = project.layers[layer_index]
         .effects
         .iter()
@@ -1322,6 +1379,9 @@ fn toggle_layer_effect(
         .iter()
         .position(|layer| layer.id == id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    if project.layers[layer_index].locked {
+        return Err("Layer is locked".to_string());
+    }
     let effect_index = project.layers[layer_index]
         .effects
         .iter()
@@ -1349,6 +1409,9 @@ fn remove_layer_effect(
         .iter()
         .position(|layer| layer.id == id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    if project.layers[layer_index].locked {
+        return Err("Layer is locked".to_string());
+    }
     let exists = project.layers[layer_index]
         .effects
         .iter()

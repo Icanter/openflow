@@ -514,6 +514,24 @@ body {
   border-radius: 4px; color: #ccc; padding: 3px 6px; font-size: 11px;
   outline: none; font-variant-numeric: tabular-nums;
 }
+.prop-select {
+  max-width: 112px; background: #1e1e1e; border: 1px solid #3e3e42;
+  border-radius: 4px; color: #ccc; padding: 3px 6px; font-size: 11px;
+  outline: none;
+}
+.prop-select:focus { border-color: #00d4aa; }
+.prop-select:disabled,
+.prop-number-input:disabled,
+.prop-toggle:disabled,
+.kf-btn:disabled,
+.kf-edit-input:disabled,
+.kf-easing:disabled,
+.kf-edit-remove:disabled,
+.ae-slider:disabled,
+.ae-toggle:disabled,
+.ae-remove:disabled {
+  opacity: 0.4; cursor: not-allowed;
+}
 
 /* Audio volume row in the properties panel */
 .prop-slider-row { padding: 0 6px 6px; }

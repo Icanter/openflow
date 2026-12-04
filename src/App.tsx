@@ -341,6 +341,37 @@ const LAYER_TYPES: { value: string; label: string }[] = [
   { value: "audio", label: "Audio" },
 ];
 
+const BLEND_MODES = [
+  "Normal",
+  "Multiply",
+  "Screen",
+  "Overlay",
+  "Darken",
+  "Lighten",
+  "ColorDodge",
+  "ColorBurn",
+  "HardLight",
+  "SoftLight",
+  "Difference",
+  "Exclusion",
+  "Hue",
+  "Saturation",
+  "Color",
+  "Luminosity",
+] as const;
+
+const SHAPE_TYPES: { value: string; label: string }[] = [
+  { value: "rectangle", label: "Rectangle" },
+  { value: "ellipse", label: "Ellipse" },
+  { value: "triangle", label: "Triangle" },
+  { value: "star", label: "Star" },
+];
+
+function normalizeShapeType(value?: string | null): string {
+  const normalized = (value ?? "").trim().toLowerCase();
+  return SHAPE_TYPES.some(shape => shape.value === normalized) ? normalized : "rectangle";
+}
+
 const CLIP_COLORS: Record<string, { bg: string; border: string; text: string }> = {
   Video: { bg: "#243447", border: "#3a5a7a", text: "#8ab4c8" },
   Image: { bg: "#3a2444", border: "#6a3a7a", text: "#c89ad8" },
@@ -1296,6 +1327,7 @@ function App() {
           layerType,
           name: `${layerType.charAt(0).toUpperCase()}${layerType.slice(1)} ${layers.length + 1}`,
           startTime: currentFrame / fps,
+          shapeType: layerType === "shape" ? "rectangle" : undefined,
         },
       });
       await refresh();
@@ -1376,17 +1408,29 @@ function App() {
 
   const deleteSelectedLayers = useCallback(async () => {
     if (selectedLayerIds.length === 0) return;
-    const count = selectedLayerIds.length;
+    const selected = layers.filter(layer => selectedLayerIds.includes(layer.id));
+    const removable = selected.filter(layer => !layer.locked);
+    if (removable.length === 0) {
+      flashStatus("Layer is locked");
+      return;
+    }
+    const skipped = selected.length - removable.length;
     try {
-      const p = await invoke<Project>("delete_layers", { ids: selectedLayerIds });
+      const p = await invoke<Project>("delete_layers", {
+        ids: removable.map(layer => layer.id),
+      });
       applyProject(p);
-      applyLayerSelection([], null);
-      flashStatus(count > 1 ? `Deleted ${count} layers` : "Layer deleted");
+      const remaining = selected.filter(layer => layer.locked).map(layer => layer.id);
+      applyLayerSelection(remaining, remaining[0] ?? null);
+      const summary = removable.length > 1
+        ? `Deleted ${removable.length} layers`
+        : "Layer deleted";
+      flashStatus(skipped > 0 ? `${summary} · ${skipped} locked skipped` : summary);
     } catch (e) {
       console.error(e);
       flashStatus("Could not delete layers");
     }
-  }, [selectedLayerIds, applyProject, applyLayerSelection, flashStatus]);
+  }, [selectedLayerIds, layers, applyProject, applyLayerSelection, flashStatus]);
 
   const copySelectedLayers = useCallback(() => {
     const snapshot = cloneSelectedLayers();
@@ -1473,7 +1517,23 @@ function App() {
     applyLayerSelection(ids, primary, anchor);
     if (!ids.includes(layer.id)) return;
 
-    const selected = new Set(ids);
+    // Locked layers stay selectable but never move. Multi-selection drags
+    // silently drop them and report how many were skipped.
+    const draggable = ids.filter(id => {
+      const candidate = layers.find(item => item.id === id);
+      return candidate !== undefined && !candidate.locked;
+    });
+    const skipped = ids.length - draggable.length;
+    if (skipped > 0) {
+      flashStatus(
+        draggable.length === 0
+          ? "Layer is locked"
+          : `${skipped} locked layer${skipped === 1 ? "" : "s"} skipped`
+      );
+    }
+    if (draggable.length === 0) return;
+
+    const selected = new Set(draggable);
     const startTimes = new Map<string, number>();
     let minStart = Infinity;
     for (const candidate of layers) {
@@ -1488,7 +1548,7 @@ function App() {
       startX: e.clientX,
       bodyWidth,
       duration,
-      layerIds: ids,
+      layerIds: draggable,
       startTimes,
       minStart,
       moved: false,
@@ -1496,7 +1556,7 @@ function App() {
     };
     e.currentTarget.setPointerCapture(e.pointerId);
     e.preventDefault();
-  }, [selectedLayerIds, resolveLayerSelection, applyLayerSelection, layers, duration]);
+  }, [selectedLayerIds, resolveLayerSelection, applyLayerSelection, layers, duration, flashStatus]);
 
   const moveLayerDrag = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
     const drag = layerDragRef.current;
@@ -1608,18 +1668,27 @@ function App() {
   ]);
 
   const toggleLayerFlag = useCallback(async (layer: Layer, key: "visible" | "locked" | "enabled") => {
+    if (layer.locked && key !== "locked") {
+      flashStatus("Layer is locked");
+      return;
+    }
     try {
       await invoke("update_layer", { layer: { ...layer, [key]: !layer[key] } });
       await refresh();
     } catch (e) {
       console.error(e);
+      flashStatus("Could not update layer");
     }
-  }, [refresh]);
+  }, [refresh, flashStatus]);
 
   // Optimistic layer field updates. Text typing debounces the backend call
   // so each keystroke doesn't round-trip the whole project.
   const layerSaveTimer = useRef<number | null>(null);
   const updateLayerField = useCallback((layer: Layer, patch: Partial<Layer>, debounce = false) => {
+    if (layer.locked) {
+      flashStatus("Layer is locked");
+      return;
+    }
     const updated = { ...layer, ...patch };
     setLayers(prev => prev.map(l => (l.id === layer.id ? updated : l)));
     const send = () => {
@@ -1639,12 +1708,16 @@ function App() {
     } else {
       void send();
     }
-  }, [refresh]);
+  }, [refresh, flashStatus]);
 
   // ── Source trimming ────────────────────────────────────────────────────────
   // Move the source in/out window of a media layer. The backend clamps the
   // request to the source length and returns the updated layer.
   const setLayerTrim = useCallback(async (layer: Layer, offset: number, duration: number) => {
+    if (layer.locked) {
+      flashStatus("Layer is locked");
+      return;
+    }
     try {
       const updated = await invoke<Layer>("set_layer_trim", {
         layerId: layer.id,
@@ -1704,6 +1777,10 @@ function App() {
 
   const addKeyframe = useCallback(async (property: AnimProperty) => {
     if (!primaryLayerId || !transform) return;
+    if (selectedLayer?.locked) {
+      flashStatus("Layer is locked");
+      return;
+    }
     const time = currentFrame / fps;
     const args: Record<string, unknown> = {
       layerId: primaryLayerId,
@@ -1725,9 +1802,13 @@ function App() {
       console.error(e);
       flashStatus("Could not add keyframe");
     }
-  }, [primaryLayerId, transform, currentFrame, fps, refresh, flashStatus]);
+  }, [primaryLayerId, transform, currentFrame, fps, selectedLayer, refresh, flashStatus]);
 
   const removeKeyframesAt = useCallback(async (layer: Layer, time: number) => {
+    if (layer.locked) {
+      flashStatus("Layer is locked");
+      return;
+    }
     try {
       await Promise.all(
         (["position", "scale", "rotation", "opacity"] as AnimProperty[]).map(property =>
@@ -1738,7 +1819,7 @@ function App() {
     } catch (e) {
       console.error(e);
     }
-  }, [refresh]);
+  }, [refresh, flashStatus]);
 
   const updateKeyframe = useCallback(async (
     layer: Layer,
@@ -1746,6 +1827,10 @@ function App() {
     time: number,
     patch: KeyframePatch,
   ) => {
+    if (layer.locked) {
+      flashStatus("Layer is locked");
+      return;
+    }
     try {
       await invoke("update_keyframe", {
         layerId: layer.id,
@@ -1761,19 +1846,27 @@ function App() {
   }, [refresh, flashStatus]);
 
   const removeKeyframe = useCallback(async (layer: Layer, property: AnimProperty, time: number) => {
+    if (layer.locked) {
+      flashStatus("Layer is locked");
+      return;
+    }
     try {
       await invoke("remove_keyframe", { layerId: layer.id, property, time });
       await refresh();
     } catch (e) {
       console.error(e);
     }
-  }, [refresh]);
+  }, [refresh, flashStatus]);
 
   // ── Effect operations ──────────────────────────────────────────────────────
   const applyEffect = useCallback(async (effectName: string) => {
     if (effectScope === "layer") {
       if (!selectedLayer) {
         flashStatus("Select a layer first");
+        return;
+      }
+      if (selectedLayer.locked) {
+        flashStatus("Layer is locked");
         return;
       }
       try {
@@ -1805,6 +1898,10 @@ function App() {
   const toggleEffect = useCallback(async (effectId: string) => {
     if (effectScope === "layer") {
       if (!selectedLayer) return;
+      if (selectedLayer.locked) {
+        flashStatus("Layer is locked");
+        return;
+      }
       try {
         const updated = await invoke<Layer>("toggle_layer_effect", {
           layerId: selectedLayer.id,
@@ -1831,6 +1928,10 @@ function App() {
   const removeEffect = useCallback(async (effectId: string) => {
     if (effectScope === "layer") {
       if (!selectedLayer) return;
+      if (selectedLayer.locked) {
+        flashStatus("Layer is locked");
+        return;
+      }
       try {
         const updated = await invoke<Layer>("remove_layer_effect", {
           layerId: selectedLayer.id,
@@ -1857,6 +1958,10 @@ function App() {
   const setEffectParam = useCallback(async (effectId: string, key: string, value: number) => {
     if (effectScope === "layer") {
       if (!selectedLayer) return;
+      if (selectedLayer.locked) {
+        flashStatus("Layer is locked");
+        return;
+      }
       const layerId = selectedLayer.id;
       // Optimistically update local layer state while the backend persists.
       const patch = (layer: Layer): Layer =>
@@ -1948,6 +2053,9 @@ function App() {
   const selectedIdSet = new Set(selectedLayerIds);
   const missingMediaById = new Map(missingMedia.map(entry => [entry.layerId, entry]));
   const missingIds = new Set(missingMedia.map(entry => entry.layerId));
+  const allSelectedLocked =
+    selectedLayerIds.length > 0 &&
+    selectedLayerIds.every(id => layers.find(layer => layer.id === id)?.locked === true);
 
   const toolBtn = (tool: Tool, label: string, icon: ReactNode) => (
     <button
@@ -2296,8 +2404,8 @@ function App() {
             </div>
             <button
               className="tl-tool danger"
-              title="Delete selected layers (Delete)"
-              disabled={selectedLayerIds.length === 0}
+              title={allSelectedLocked ? "Selected layers are locked" : "Delete selected layers (Delete)"}
+              disabled={selectedLayerIds.length === 0 || allSelectedLocked}
               onClick={() => { void deleteSelectedLayers(); }}
             >
               Delete
@@ -2392,8 +2500,9 @@ function App() {
                     </div>
                     <div className="track-body">
                       <div
-                        className="clip-bar"
-                        style={{ left: `${clipLeft}%`, width: `${clipWidth}%`, background: colors.bg, borderColor: colors.border }}
+                        className={`clip-bar ${layer.blendMode !== "Normal" ? "blend-special" : ""}`}
+                        title={layer.locked ? "Locked — unlock to move" : "Drag to move"}
+                        style={{ left: `${clipLeft}%`, width: `${clipWidth}%`, background: colors.bg, borderColor: colors.border, cursor: layer.locked ? "not-allowed" : undefined }}
                         onPointerDown={e => beginLayerDrag(layer, e, timelineIds)}
                         onPointerMove={moveLayerDrag}
                         onPointerUp={e => { void endLayerDrag(e); }}
@@ -2409,7 +2518,7 @@ function App() {
                           key={t}
                           className="kf-marker"
                           style={{ left: `${(t / duration) * 100}%` }}
-                          title={`Keyframe @ ${round(t, 2)}s — double-click to remove`}
+                          title={layer.locked ? "Layer is locked" : `Keyframe @ ${round(t, 2)}s — double-click to remove`}
                           onDoubleClick={e => { e.stopPropagation(); void removeKeyframesAt(layer, t); }}
                         >
                           ◆
@@ -2446,6 +2555,7 @@ function App() {
                     value={transform ? `${round(transform.x)}, ${round(transform.y)}` : "—"}
                     onKeyframe={() => addKeyframe("position")}
                     hasKeyframes={selectedLayer.animation.position.length > 0}
+                    disabled={selectedLayer.locked}
                   />
                   <KeyframeEditor
                     key={`${selectedLayer.id}-position`}
@@ -2453,12 +2563,14 @@ function App() {
                     keyframes={selectedLayer.animation.position}
                     onUpdate={(time, patch) => updateKeyframe(selectedLayer, "position", time, patch)}
                     onRemove={time => removeKeyframe(selectedLayer, "position", time)}
+                    disabled={selectedLayer.locked}
                   />
                   <PropertyRow
                     label="Scale"
                     value={transform ? `${round(transform.scaleX)}%, ${round(transform.scaleY)}%` : "—"}
                     onKeyframe={() => addKeyframe("scale")}
                     hasKeyframes={selectedLayer.animation.scale.length > 0}
+                    disabled={selectedLayer.locked}
                   />
                   <KeyframeEditor
                     key={`${selectedLayer.id}-scale`}
@@ -2466,12 +2578,14 @@ function App() {
                     keyframes={selectedLayer.animation.scale}
                     onUpdate={(time, patch) => updateKeyframe(selectedLayer, "scale", time, patch)}
                     onRemove={time => removeKeyframe(selectedLayer, "scale", time)}
+                    disabled={selectedLayer.locked}
                   />
                   <PropertyRow
                     label="Rotation"
                     value={transform ? `${round(transform.rotation)}°` : "—"}
                     onKeyframe={() => addKeyframe("rotation")}
                     hasKeyframes={selectedLayer.animation.rotation.length > 0}
+                    disabled={selectedLayer.locked}
                   />
                   <KeyframeEditor
                     key={`${selectedLayer.id}-rotation`}
@@ -2479,12 +2593,14 @@ function App() {
                     keyframes={selectedLayer.animation.rotation}
                     onUpdate={(time, patch) => updateKeyframe(selectedLayer, "rotation", time, patch)}
                     onRemove={time => removeKeyframe(selectedLayer, "rotation", time)}
+                    disabled={selectedLayer.locked}
                   />
                   <PropertyRow
                     label="Opacity"
                     value={transform ? `${round(transform.opacity)}%` : "—"}
                     onKeyframe={() => addKeyframe("opacity")}
                     hasKeyframes={selectedLayer.animation.opacity.length > 0}
+                    disabled={selectedLayer.locked}
                   />
                   <KeyframeEditor
                     key={`${selectedLayer.id}-opacity`}
@@ -2492,6 +2608,7 @@ function App() {
                     keyframes={selectedLayer.animation.opacity}
                     onUpdate={(time, patch) => updateKeyframe(selectedLayer, "opacity", time, patch)}
                     onRemove={time => removeKeyframe(selectedLayer, "opacity", time)}
+                    disabled={selectedLayer.locked}
                   />
                 </div>
 
@@ -2505,6 +2622,7 @@ function App() {
                         rows={2}
                         value={selectedLayer.textContent ?? ""}
                         placeholder="Type text…"
+                        disabled={selectedLayer.locked}
                         onChange={e => updateLayerField(selectedLayer, { textContent: e.target.value }, true)}
                       />
                     </div>
@@ -2516,6 +2634,7 @@ function App() {
                         min={4}
                         max={2000}
                         value={selectedLayer.fontSize ?? 72}
+                        disabled={selectedLayer.locked}
                         onChange={e =>
                           updateLayerField(selectedLayer, {
                             fontSize: parseFloat(e.target.value) || 72,
@@ -2529,6 +2648,7 @@ function App() {
                         type="color"
                         className="prop-color-input"
                         value={selectedLayer.color ?? "#ffffff"}
+                        disabled={selectedLayer.locked}
                         onChange={e => updateLayerField(selectedLayer, { color: e.target.value })}
                       />
                     </div>
@@ -2552,6 +2672,7 @@ function App() {
                         max={2}
                         step={0.01}
                         value={selectedLayer.volume ?? 1}
+                        disabled={selectedLayer.locked}
                         onChange={e => {
                           const volume = Number(e.target.value);
                           updateLayerField(selectedLayer, { volume }, true);
@@ -2563,6 +2684,7 @@ function App() {
                       <span className="prop-label">Mute</span>
                       <button
                         className={`prop-toggle ${selectedLayer.muted ? "on" : ""}`}
+                        disabled={selectedLayer.locked}
                         onClick={() => {
                           const muted = !selectedLayer.muted;
                           updateLayerField(selectedLayer, { muted });
@@ -2583,7 +2705,43 @@ function App() {
                   </div>
                   <div className="prop-row">
                     <span className="prop-label">Blend Mode</span>
-                    <span className="prop-value">{selectedLayer.blendMode}</span>
+                    <select
+                      className="prop-select"
+                      value={selectedLayer.blendMode}
+                      disabled={selectedLayer.locked}
+                      title={selectedLayer.locked ? "Layer is locked" : "Layer blend mode"}
+                      onChange={e => updateLayerField(selectedLayer, { blendMode: e.target.value })}
+                    >
+                      {BLEND_MODES.map(mode => (
+                        <option key={mode} value={mode}>{mode}</option>
+                      ))}
+                    </select>
+                  </div>
+                  {selectedLayer.layerType === "Shape" && (
+                    <div className="prop-row">
+                      <span className="prop-label">Shape</span>
+                      <select
+                        className="prop-select"
+                        value={normalizeShapeType(selectedLayer.shapeType)}
+                        disabled={selectedLayer.locked}
+                        title={selectedLayer.locked ? "Layer is locked" : "Shape type"}
+                        onChange={e => updateLayerField(selectedLayer, { shapeType: e.target.value })}
+                      >
+                        {SHAPE_TYPES.map(shape => (
+                          <option key={shape.value} value={shape.value}>{shape.label}</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  <div className="prop-row">
+                    <span className="prop-label">Locked</span>
+                    <button
+                      className={`prop-toggle ${selectedLayer.locked ? "on" : ""}`}
+                      title={selectedLayer.locked ? "Unlock layer" : "Lock layer"}
+                      onClick={() => toggleLayerFlag(selectedLayer, "locked")}
+                    >
+                      {selectedLayer.locked ? "🔒 Locked" : "🔓 Unlocked"}
+                    </button>
                   </div>
                   <div className="prop-row">
                     <span className="prop-label">In Point</span>
@@ -2604,6 +2762,8 @@ function App() {
                           step={0.05}
                           max={selectedLayer.mediaDuration ?? undefined}
                           value={trimFieldValue(selectedLayer.id, "in", sourceIn)}
+                          disabled={selectedLayer.locked}
+                          title={selectedLayer.locked ? "Layer is locked" : "Source in point"}
                           onChange={e =>
                             setTrimDraft({
                               layerId: selectedLayer.id,
@@ -2626,6 +2786,8 @@ function App() {
                           step={0.05}
                           max={selectedLayer.mediaDuration ?? undefined}
                           value={trimFieldValue(selectedLayer.id, "out", sourceOut)}
+                          disabled={selectedLayer.locked}
+                          title={selectedLayer.locked ? "Layer is locked" : "Source out point"}
                           onChange={e =>
                             setTrimDraft({
                               layerId: selectedLayer.id,
@@ -2703,12 +2865,18 @@ function App() {
                       <button
                         className="ae-toggle"
                         title={effect.enabled ? "Disable" : "Enable"}
+                        disabled={effectScope === "layer" && !!selectedLayer?.locked}
                         onClick={() => toggleEffect(effect.effectId)}
                       >
                         {effect.enabled ? "●" : "○"}
                       </button>
                       <span className="ae-name">{effect.effectId.replace(/_/g, " ")}</span>
-                      <button className="ae-remove" title="Remove" onClick={() => removeEffect(effect.effectId)}>×</button>
+                      <button
+                        className="ae-remove"
+                        title="Remove"
+                        disabled={effectScope === "layer" && !!selectedLayer?.locked}
+                        onClick={() => removeEffect(effect.effectId)}
+                      >×</button>
                       {schema && schema.length > 0 ? (
                         <div className="ae-params">
                           {schema.map(param => {
@@ -2723,6 +2891,7 @@ function App() {
                                   max={param.max}
                                   step={param.step}
                                   value={val}
+                                  disabled={effectScope === "layer" && !!selectedLayer?.locked}
                                   onChange={e => setEffectParam(effect.effectId, param.key, Number(e.target.value))}
                                 />
                                 <span className="ae-param-value">{round(val, 2)}</span>
@@ -2745,7 +2914,8 @@ function App() {
                   key={effect}
                   className="effect-chip"
                   onClick={() => applyEffect(effect)}
-                  disabled={effectScope === "layer" && !selectedLayer}
+                  disabled={effectScope === "layer" && (!selectedLayer || selectedLayer.locked)}
+                  title={effectScope === "layer" && selectedLayer?.locked ? "Layer is locked" : undefined}
                 >
                   <IconEffect />
                   <span>{effect}</span>
@@ -2884,11 +3054,13 @@ function PropertyRow({
   value,
   onKeyframe,
   hasKeyframes,
+  disabled,
 }: {
   label: string;
   value: string;
   onKeyframe?: () => void;
   hasKeyframes?: boolean;
+  disabled?: boolean;
 }) {
   return (
     <div className="prop-row">
@@ -2897,7 +3069,8 @@ function PropertyRow({
       {onKeyframe && (
         <button
           className={`kf-btn ${hasKeyframes ? "has-kf" : ""}`}
-          title={`Add keyframe for ${label} at playhead`}
+          title={disabled ? "Layer is locked" : `Add keyframe for ${label} at playhead`}
+          disabled={disabled}
           onClick={onKeyframe}
         >
           ◆
@@ -2912,11 +3085,13 @@ function KeyframeEditor({
   keyframes,
   onUpdate,
   onRemove,
+  disabled,
 }: {
   property: AnimProperty;
   keyframes: Keyframe<Point>[] | Keyframe<number>[];
   onUpdate: (time: number, patch: KeyframePatch) => void;
   onRemove: (time: number) => void;
+  disabled?: boolean;
 }) {
   if (keyframes.length === 0) return null;
   const isPoint = property === "position" || property === "scale";
@@ -2947,6 +3122,7 @@ function KeyframeEditor({
               step={0.001}
               defaultValue={round(kf.time, 3)}
               title="Time (seconds)"
+              disabled={disabled}
               onBlur={e => commit(e, v => {
                 if (Math.abs(v - kf.time) > 5e-4) {
                   onUpdate(kf.time, { newTime: Math.max(0, v) });
@@ -2962,6 +3138,7 @@ function KeyframeEditor({
                   step={1}
                   defaultValue={round(point.x, 1)}
                   title="X"
+                  disabled={disabled}
                   onBlur={e => commit(e, v => onUpdate(kf.time, { x: v }))}
                   onKeyDown={onEnter}
                 />
@@ -2971,6 +3148,7 @@ function KeyframeEditor({
                   step={1}
                   defaultValue={round(point.y, 1)}
                   title="Y"
+                  disabled={disabled}
                   onBlur={e => commit(e, v => onUpdate(kf.time, { y: v }))}
                   onKeyDown={onEnter}
                 />
@@ -2984,6 +3162,7 @@ function KeyframeEditor({
                 max={property === "opacity" ? 100 : undefined}
                 defaultValue={round(scalar, 2)}
                 title={property === "opacity" ? "Opacity %" : "Rotation degrees"}
+                disabled={disabled}
                 onBlur={e => commit(e, v => onUpdate(kf.time, { x: v }))}
                 onKeyDown={onEnter}
               />
@@ -2992,6 +3171,7 @@ function KeyframeEditor({
               className="kf-easing"
               value={kf.easing}
               title="Outgoing easing"
+              disabled={disabled}
               onChange={e => onUpdate(kf.time, { easing: e.target.value })}
             >
               {EASING_OPTIONS.map(option => (
@@ -3001,6 +3181,7 @@ function KeyframeEditor({
             <button
               className="kf-edit-remove"
               title="Remove keyframe"
+              disabled={disabled}
               onClick={() => onRemove(kf.time)}
             >
               ×
