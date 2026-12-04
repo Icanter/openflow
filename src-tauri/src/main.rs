@@ -455,6 +455,96 @@ fn delete_layer(layer_id: String, state: State<AppState>) -> Result<bool, String
     Ok(removed)
 }
 
+/// Delete several layers in one history step. Unknown ids are ignored.
+#[tauri::command]
+fn delete_layers(ids: Vec<String>, state: State<AppState>) -> Result<Project, String> {
+    let mut parsed = Vec::with_capacity(ids.len());
+    for id in ids {
+        parsed.push(Uuid::parse_str(&id).map_err(|e| e.to_string())?);
+    }
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let existing: Vec<Uuid> = parsed
+        .into_iter()
+        .filter(|id| project.layer(*id).is_some())
+        .collect();
+    if existing.is_empty() {
+        return Ok(project.clone());
+    }
+    record_history(&state, project);
+    project.layers.retain(|layer| !existing.contains(&layer.id));
+    project.touch();
+    Ok(project.clone())
+}
+
+/// Insert copies of layers with fresh ids, offset half a second later.
+///
+/// Used by paste and duplicate. The clipboard lives in the frontend; this
+/// command only stores the copies and records a single history step.
+#[tauri::command]
+fn insert_layers(mut layers: Vec<Layer>, state: State<AppState>) -> Result<Project, String> {
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    if layers.is_empty() {
+        return Ok(project.clone());
+    }
+    record_history(&state, project);
+    for layer in &mut layers {
+        layer.id = Uuid::new_v4();
+        layer.start_time = (layer.start_time + 0.5).max(0.0);
+    }
+    for layer in layers {
+        project.add_layer(layer);
+    }
+    project.touch();
+    Ok(project.clone())
+}
+
+/// Shift several layers on the timeline by the same delta.
+///
+/// The delta is clamped so the earliest selected layer does not move before
+/// zero, which keeps the group's relative spacing intact.
+#[tauri::command]
+fn move_layers(
+    ids: Vec<String>,
+    delta_seconds: f64,
+    state: State<AppState>,
+) -> Result<Project, String> {
+    let mut parsed = Vec::with_capacity(ids.len());
+    for id in ids {
+        parsed.push(Uuid::parse_str(&id).map_err(|e| e.to_string())?);
+    }
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let existing: Vec<Uuid> = parsed
+        .into_iter()
+        .filter(|id| project.layer(*id).is_some())
+        .collect();
+    if existing.is_empty() {
+        return Ok(project.clone());
+    }
+    let min_start = existing
+        .iter()
+        .filter_map(|id| project.layer(*id))
+        .map(|layer| layer.start_time)
+        .fold(f64::INFINITY, f64::min);
+    if !delta_seconds.is_finite() || !min_start.is_finite() {
+        return Ok(project.clone());
+    }
+    let delta = delta_seconds.max(-min_start);
+    if delta.abs() < 1e-9 {
+        return Ok(project.clone());
+    }
+    record_history(&state, project);
+    for layer in project.layers.iter_mut() {
+        if existing.contains(&layer.id) {
+            layer.start_time = (layer.start_time + delta).max(0.0);
+        }
+    }
+    project.touch();
+    Ok(project.clone())
+}
+
 /// Add a keyframe at `time` (seconds). `x` is the primary value; `y` is used
 /// for two-dimensional properties (position, scale).
 #[tauri::command]
@@ -1165,6 +1255,9 @@ fn main() {
             update_layer,
             set_layer_trim,
             delete_layer,
+            delete_layers,
+            insert_layers,
+            move_layers,
             add_keyframe,
             remove_keyframe,
             update_keyframe,

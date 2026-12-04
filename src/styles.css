@@ -415,6 +415,11 @@ body {
   cursor: grab;
   min-width: 20px;
 }
+.clip-bar:active { cursor: grabbing; }
+.layer-track.selected .clip-bar {
+  box-shadow: inset 0 0 0 1px rgba(0,212,170,0.65);
+}
+.layer-track.selected .track-label { color: #d8fff5; }
 .clip-bar.blend-special {
   background: linear-gradient(135deg, #3a2a4a, #2a1a3a);
   border-color: #5a3a6a;

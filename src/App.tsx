@@ -105,6 +105,29 @@ interface KeyframePatch {
   newTime?: number;
 }
 
+interface SelectionMods {
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+}
+
+interface LayerSelection {
+  ids: string[];
+  primary: string | null;
+  anchor: string | null;
+}
+
+interface LayerDragState {
+  startX: number;
+  bodyWidth: number;
+  duration: number;
+  layerIds: string[];
+  startTimes: Map<string, number>;
+  minStart: number;
+  moved: boolean;
+  collapseOnClick: string | null;
+}
+
 // ─── Export types ────────────────────────────────────────────────────────────
 type ExportQuality = "high" | "balanced" | "web";
 
@@ -347,6 +370,13 @@ function keyframeTimes(layer: Layer): number[] {
   return [...new Set(all)].sort((a, b) => a - b);
 }
 
+/// True when a key event belongs to a text field, so editor shortcuts do not
+/// steal typing. Contenteditable covers any future inline text editing too.
+function isTypingTarget(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement &&
+    (target.isContentEditable || target.closest("input, textarea, [contenteditable='true']") !== null);
+}
+
 // ─── App ─────────────────────────────────────────────────────────────────────
 function App() {
   const [project, setProject] = useState<Project | null>(null);
@@ -354,7 +384,10 @@ function App() {
   const [activeTool, setActiveTool] = useState<Tool>("selection");
   const [playing, setPlaying] = useState(false);
   const [currentFrame, setCurrentFrame] = useState(0);
-  const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
+  const [selectedLayerIds, setSelectedLayerIds] = useState<string[]>([]);
+  // The last clicked layer drives the properties panel, keyframe editor and
+  // the "Selected layer" effect scope.
+  const [primaryLayerId, setPrimaryLayerId] = useState<string | null>(null);
   const [effectScope, setEffectScope] = useState<EffectScope>("project");
   const [transform, setTransform] = useState<EvaluatedTransform | null>(null);
   const [projectFilter, setProjectFilter] = useState("");
@@ -395,6 +428,12 @@ function App() {
   const _canvasRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef(0);
   const playingRef = useRef(false);
+  // Shift-click range origin, the frontend clipboard, and the in-progress
+  // timeline drag. The clipboard holds deep copies so later edits do not leak
+  // into what will be pasted.
+  const selectionAnchorRef = useRef<string | null>(null);
+  const clipboardRef = useRef<Layer[]>([]);
+  const layerDragRef = useRef<LayerDragState | null>(null);
   // Signature of the clips currently decoded by the Rust audio engine.
   const audioSigRef = useRef("");
   // Preview frame cache + request bookkeeping. Declared early so project
@@ -412,8 +451,9 @@ function App() {
   const fps = project?.composition.fps ?? 30;
   const duration = project?.composition.duration ?? 10;
   const durationFrames = Math.max(1, Math.round(duration * fps));
-  const selectedLayer = layers.find(l => l.id === selectedLayerId) ?? null;
-  // Effects list shown by the Effects panel for the active scope.
+  const selectedLayer = layers.find(l => l.id === primaryLayerId) ?? null;
+  // Effects list shown by the Effects panel for the active scope. Layer scope
+  // follows the primary selection.
   const activeEffects = effectScope === "layer"
     ? (selectedLayer?.effects ?? [])
     : (project?.effects ?? []);
@@ -421,10 +461,10 @@ function App() {
   const sourceIn = selectedLayer?.mediaOffset ?? 0;
   const sourceOut = sourceIn + (selectedLayer?.duration ?? 0);
 
-  // Layer scope only makes sense while a layer is selected.
+  // Layer scope only makes sense while at least one layer is selected.
   useEffect(() => {
-    if (!selectedLayerId && effectScope === "layer") setEffectScope("project");
-  }, [selectedLayerId, effectScope]);
+    if (selectedLayerIds.length === 0 && effectScope === "layer") setEffectScope("project");
+  }, [selectedLayerIds, effectScope]);
 
   frameRef.current = currentFrame;
   playingRef.current = playing;
@@ -511,6 +551,88 @@ function App() {
     return p;
   }, [applyProject]);
 
+  // ── Selection ──────────────────────────────────────────────────────────────
+  const applyLayerSelection = useCallback((
+    ids: string[],
+    primary: string | null,
+    anchor: string | null = primary,
+  ) => {
+    setSelectedLayerIds(ids);
+    setPrimaryLayerId(primary);
+    selectionAnchorRef.current = anchor;
+    if (ids.length === 0) setTransform(null);
+  }, []);
+
+  // Resolve a click against the current selection. `order` is the layer order
+  // as displayed (top first), so shift ranges match what the user sees.
+  const resolveLayerSelection = useCallback((
+    layerId: string,
+    mods: SelectionMods,
+    order: string[],
+  ): LayerSelection => {
+    const additive = mods.ctrlKey || mods.metaKey;
+    if (mods.shiftKey && !additive) {
+      const anchor = selectionAnchorRef.current;
+      if (anchor && selectedLayerIds.includes(anchor)) {
+        const from = order.indexOf(anchor);
+        const to = order.indexOf(layerId);
+        if (from >= 0 && to >= 0) {
+          const lo = Math.min(from, to);
+          const hi = Math.max(from, to);
+          return { ids: order.slice(lo, hi + 1), primary: layerId, anchor };
+        }
+      }
+      return { ids: [layerId], primary: layerId, anchor: layerId };
+    }
+    if (additive) {
+      const ids = selectedLayerIds.includes(layerId)
+        ? selectedLayerIds.filter(id => id !== layerId)
+        : [...selectedLayerIds, layerId];
+      const primary = ids.length === 0
+        ? null
+        : ids.includes(layerId)
+          ? layerId
+          : ids[ids.length - 1];
+      return { ids, primary, anchor: layerId };
+    }
+    return { ids: [layerId], primary: layerId, anchor: layerId };
+  }, [selectedLayerIds]);
+
+  const selectLayer = useCallback((
+    layerId: string,
+    mods: SelectionMods,
+    order: string[],
+  ) => {
+    const next = resolveLayerSelection(layerId, mods, order);
+    applyLayerSelection(next.ids, next.primary, next.anchor);
+  }, [resolveLayerSelection, applyLayerSelection]);
+
+  const clearLayerSelection = useCallback(() => {
+    applyLayerSelection([], null, null);
+  }, [applyLayerSelection]);
+
+  // Drop ids that vanished from the project (delete, undo, project load) and
+  // keep the primary layer pointing at a layer that still exists.
+  useEffect(() => {
+    const valid = new Set(layers.map(layer => layer.id));
+    const nextIds = selectedLayerIds.filter(id => valid.has(id));
+    if (nextIds.length !== selectedLayerIds.length) {
+      setSelectedLayerIds(nextIds);
+    }
+    const nextPrimary =
+      primaryLayerId && nextIds.includes(primaryLayerId)
+        ? primaryLayerId
+        : nextIds.length > 0
+          ? nextIds[nextIds.length - 1]
+          : null;
+    if (nextPrimary !== primaryLayerId) {
+      setPrimaryLayerId(nextPrimary);
+    }
+    if (nextIds.length === 0) {
+      selectionAnchorRef.current = null;
+    }
+  }, [layers, selectedLayerIds, primaryLayerId]);
+
   // Look for a recovery file left behind by a previous session.
   useEffect(() => {
     invoke<AutosaveInfo | null>("autosave_info")
@@ -525,7 +647,7 @@ function App() {
       applyProject(p);
       setAutosave(null);
       setCurrentFrame(0);
-      setSelectedLayerId(p.layers[0]?.id ?? null);
+      applyLayerSelection(p.layers[0]?.id ? [p.layers[0].id] : [], p.layers[0]?.id ?? null);
       flashStatus(`Recovered ${p.name}`);
     } catch (e) {
       console.error(e);
@@ -533,7 +655,7 @@ function App() {
     } finally {
       setBusy(false);
     }
-  }, [applyProject, flashStatus]);
+  }, [applyProject, applyLayerSelection, flashStatus]);
 
   // Persist an autosave shortly after the project stops changing.
   const autosaveTimer = useRef<number | null>(null);
@@ -584,7 +706,8 @@ function App() {
       applyProject(p);
       setCurrentFrame(0);
       setPlaying(false);
-      setSelectedLayerId(p.layers.length > 1 ? p.layers[1].id : p.layers[0]?.id ?? null);
+      const initial = p.layers.length > 1 ? p.layers[1].id : p.layers[0]?.id ?? null;
+      applyLayerSelection(initial ? [initial] : [], initial);
       setShowNewProjectModal(false);
       // A fresh project supersedes any previous recovery file.
       setAutosave(null);
@@ -595,7 +718,7 @@ function App() {
     } finally {
       setBusy(false);
     }
-  }, [applyProject, flashStatus, newProjPreset, newProjWidth, newProjHeight, newProjFps, newProjDuration]);
+  }, [applyProject, applyLayerSelection, flashStatus, newProjPreset, newProjWidth, newProjHeight, newProjFps, newProjDuration]);
 
   const saveProject = useCallback(async () => {
     if (!project) return;
@@ -617,7 +740,7 @@ function App() {
       applyProject(p);
       setCurrentFrame(0);
       setPlaying(false);
-      setSelectedLayerId(p.layers[0]?.id ?? null);
+      applyLayerSelection(p.layers[0]?.id ? [p.layers[0].id] : [], p.layers[0]?.id ?? null);
       // The opened project replaces any recovery data from the old one.
       setAutosave(null);
       invoke("clear_autosave").catch(() => {});
@@ -628,7 +751,7 @@ function App() {
     } finally {
       setBusy(false);
     }
-  }, [applyProject, flashStatus]);
+  }, [applyProject, applyLayerSelection, flashStatus]);
 
   const saveProjectAs = useCallback(async () => {
     if (!project) return;
@@ -657,10 +780,13 @@ function App() {
       }
       const p = await refresh();
       if (p) {
-        // The restored project may no longer contain the selected layer.
-        setSelectedLayerId(prev =>
-          prev && p.layers.some(l => l.id === prev) ? prev : null
-        );
+        // The restored project may no longer contain the selected layers.
+        const valid = new Set(p.layers.map(layer => layer.id));
+        setSelectedLayerIds(prev => {
+          const next = prev.filter(id => valid.has(id));
+          return next.length === prev.length ? prev : next;
+        });
+        setPrimaryLayerId(prev => (prev && valid.has(prev) ? prev : null));
         const last = Math.max(0, Math.round(p.composition.duration * p.composition.fps) - 1);
         setCurrentFrame(frame => Math.min(frame, last));
       }
@@ -928,7 +1054,7 @@ function App() {
   // Space toggles playback, arrows step frames, Ctrl+Z/Y history, Ctrl+S/O files
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (isTypingTarget(e.target)) return;
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === "z") {
         e.preventDefault();
@@ -959,18 +1085,18 @@ function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [togglePlay, stepFrame, applyHistory, saveProject, saveProjectAs, openProject]);
 
-  // Evaluate selected layer transform from the Rust animation engine
+  // Evaluate the primary selected layer from the Rust animation engine
   useEffect(() => {
-    if (!selectedLayerId || playing) return;
+    if (!primaryLayerId || playing) return;
     let cancelled = false;
     invoke<EvaluatedTransform>("evaluate_layer", {
-      layerId: selectedLayerId,
+      layerId: primaryLayerId,
       time: currentFrame / fps,
     })
       .then(t => { if (!cancelled) setTransform(t); })
       .catch(console.error);
     return () => { cancelled = true; };
-  }, [selectedLayerId, currentFrame, fps, layers, playing]);
+  }, [primaryLayerId, currentFrame, fps, layers, playing]);
 
   // Rendered frame data URL from Rust compositor
   const [imageSrc, setImageSrc] = useState<string | null>(null);
@@ -1054,13 +1180,13 @@ function App() {
         },
       });
       await refresh();
-      setSelectedLayerId(layer.id);
+      applyLayerSelection([layer.id], layer.id);
       flashStatus(`Added ${layer.name}`);
     } catch (e) {
       console.error(e);
       flashStatus("Could not add layer");
     }
-  }, [project, layers.length, currentFrame, fps, refresh, flashStatus]);
+  }, [project, layers.length, currentFrame, fps, refresh, applyLayerSelection, flashStatus]);
 
   const importMedia = useCallback(async () => {
     setAddMenuOpen(false);
@@ -1068,13 +1194,13 @@ function App() {
       const layer = await invoke<Layer | null>("import_media");
       if (!layer) return;
       await refresh();
-      setSelectedLayerId(layer.id);
+      applyLayerSelection([layer.id], layer.id);
       flashStatus(`Imported ${layer.name}`);
     } catch (e) {
       console.error(e);
       flashStatus("Import failed");
     }
-  }, [refresh, flashStatus]);
+  }, [refresh, applyLayerSelection, flashStatus]);
 
   // Drag-and-drop import. Tauri intercepts OS file drops, so the HTML5 drop
   // events never fire; enter/over only toggle the drop hint.
@@ -1095,7 +1221,7 @@ function App() {
                 return;
               }
               await refresh();
-              setSelectedLayerId(added[added.length - 1].id);
+              applyLayerSelection([added[added.length - 1].id], added[added.length - 1].id);
               flashStatus(
                 added.length === 1
                   ? `Imported ${added[0].name}`
@@ -1119,21 +1245,248 @@ function App() {
       cancelled = true;
       unlisten?.();
     };
-  }, [refresh, flashStatus]);
+  }, [refresh, applyLayerSelection, flashStatus]);
 
-  const deleteSelectedLayer = useCallback(async () => {
-    if (!selectedLayerId) return;
+  // ── Clipboard / batch operations ──────────────────────────────────────────
+  const cloneSelectedLayers = useCallback((): Layer[] => {
+    const selected = new Set(selectedLayerIds);
+    return layers
+      .filter(layer => selected.has(layer.id))
+      .map(layer => JSON.parse(JSON.stringify(layer)) as Layer);
+  }, [layers, selectedLayerIds]);
+
+  const deleteSelectedLayers = useCallback(async () => {
+    if (selectedLayerIds.length === 0) return;
+    const count = selectedLayerIds.length;
     try {
-      await invoke("delete_layer", { layerId: selectedLayerId });
-      setSelectedLayerId(null);
-      setTransform(null);
-      await refresh();
-      flashStatus("Layer deleted");
+      const p = await invoke<Project>("delete_layers", { ids: selectedLayerIds });
+      applyProject(p);
+      applyLayerSelection([], null);
+      flashStatus(count > 1 ? `Deleted ${count} layers` : "Layer deleted");
     } catch (e) {
       console.error(e);
-      flashStatus("Could not delete layer");
+      flashStatus("Could not delete layers");
     }
-  }, [selectedLayerId, refresh, flashStatus]);
+  }, [selectedLayerIds, applyProject, applyLayerSelection, flashStatus]);
+
+  const copySelectedLayers = useCallback(() => {
+    const snapshot = cloneSelectedLayers();
+    if (snapshot.length === 0) return;
+    clipboardRef.current = snapshot;
+    flashStatus(
+      snapshot.length > 1
+        ? `Copied ${snapshot.length} layers`
+        : `Copied ${snapshot[0].name}`
+    );
+  }, [cloneSelectedLayers, flashStatus]);
+
+  // Paste and duplicate share the backend path: fresh ids, +0.5 s offset and
+  // one history step. The returned project tells us which layers are new.
+  const insertLayerCopies = useCallback(async (source: Layer[], action: "Paste" | "Duplicate") => {
+    if (source.length === 0) return;
+    const previousIds = new Set(layers.map(layer => layer.id));
+    try {
+      const p = await invoke<Project>("insert_layers", { layers: source });
+      const added = p.layers
+        .filter(layer => !previousIds.has(layer.id))
+        .map(layer => layer.id);
+      applyProject(p);
+      if (added.length > 0) {
+        applyLayerSelection(added, added[added.length - 1]);
+      }
+      flashStatus(
+        added.length > 1
+          ? `${action}d ${added.length} layers`
+          : `${action}d layer`
+      );
+    } catch (e) {
+      console.error(e);
+      flashStatus(`Could not ${action.toLowerCase()} layers`);
+    }
+  }, [layers, applyProject, applyLayerSelection, flashStatus]);
+
+  const pasteLayers = useCallback(() => {
+    return insertLayerCopies(clipboardRef.current, "Paste");
+  }, [insertLayerCopies]);
+
+  const duplicateSelectedLayers = useCallback(() => {
+    return insertLayerCopies(cloneSelectedLayers(), "Duplicate");
+  }, [cloneSelectedLayers, insertLayerCopies]);
+
+  // ── Timeline drag ─────────────────────────────────────────────────────────
+  // Move every selected layer by the same delta. The preview updates locally
+  // during the drag; only the final delta goes to the backend, so a drag costs
+  // one history step instead of one per pointer move.
+  const beginLayerDrag = useCallback((
+    layer: Layer,
+    e: ReactPointerEvent<HTMLDivElement>,
+    order: string[],
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const additive = e.ctrlKey || e.metaKey;
+    const alreadySelected = selectedLayerIds.includes(layer.id);
+    let ids: string[];
+    let primary: string | null;
+    let anchor: string | null;
+    let collapseOnClick: string | null = null;
+    if (e.shiftKey || additive) {
+      const selection = resolveLayerSelection(
+        layer.id,
+        { ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: e.shiftKey },
+        order,
+      );
+      ids = selection.ids;
+      primary = selection.primary;
+      anchor = selection.anchor;
+    } else if (alreadySelected) {
+      // Keep the multi-selection intact while dragging; a plain click without
+      // movement collapses to this layer on pointer up.
+      ids = selectedLayerIds;
+      primary = layer.id;
+      anchor = layer.id;
+      collapseOnClick = layer.id;
+    } else {
+      ids = [layer.id];
+      primary = layer.id;
+      anchor = layer.id;
+    }
+    applyLayerSelection(ids, primary, anchor);
+    if (!ids.includes(layer.id)) return;
+
+    const selected = new Set(ids);
+    const startTimes = new Map<string, number>();
+    let minStart = Infinity;
+    for (const candidate of layers) {
+      if (!selected.has(candidate.id)) continue;
+      startTimes.set(candidate.id, candidate.startTime);
+      minStart = Math.min(minStart, candidate.startTime);
+    }
+    const body = e.currentTarget.parentElement;
+    if (startTimes.size === 0 || !Number.isFinite(minStart) || !body) return;
+    const bodyWidth = body.getBoundingClientRect().width || 1;
+    layerDragRef.current = {
+      startX: e.clientX,
+      bodyWidth,
+      duration,
+      layerIds: ids,
+      startTimes,
+      minStart,
+      moved: false,
+      collapseOnClick,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    e.preventDefault();
+  }, [selectedLayerIds, resolveLayerSelection, applyLayerSelection, layers, duration]);
+
+  const moveLayerDrag = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = layerDragRef.current;
+    if (!drag) return;
+    const dx = e.clientX - drag.startX;
+    if (!drag.moved && Math.abs(dx) < 3) return;
+    drag.moved = true;
+    const rawDelta = (dx / drag.bodyWidth) * drag.duration;
+    const delta = Math.max(rawDelta, -drag.minStart);
+    setLayers(prev => prev.map(layer => {
+      const original = drag.startTimes.get(layer.id);
+      if (original === undefined) return layer;
+      const startTime = Math.max(0, original + delta);
+      return startTime === layer.startTime ? layer : { ...layer, startTime };
+    }));
+    e.preventDefault();
+  }, []);
+
+  const endLayerDrag = useCallback(async (e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = layerDragRef.current;
+    if (!drag) return;
+    layerDragRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (!drag.moved) {
+      if (drag.collapseOnClick) {
+        applyLayerSelection([drag.collapseOnClick], drag.collapseOnClick, drag.collapseOnClick);
+      }
+      return;
+    }
+    const rawDelta = ((e.clientX - drag.startX) / drag.bodyWidth) * drag.duration;
+    const delta = Math.max(rawDelta, -drag.minStart);
+    if (Math.abs(delta) < 1e-4) return;
+    try {
+      const p = await invoke<Project>("move_layers", {
+        ids: drag.layerIds,
+        deltaSeconds: delta,
+      });
+      applyProject(p);
+    } catch (err) {
+      console.error(err);
+      flashStatus("Could not move layers");
+      await refresh();
+    }
+  }, [applyLayerSelection, applyProject, refresh, flashStatus]);
+
+  const cancelLayerDrag = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = layerDragRef.current;
+    if (!drag) return;
+    layerDragRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setLayers(prev => prev.map(layer => {
+      const original = drag.startTimes.get(layer.id);
+      if (original === undefined || original === layer.startTime) return layer;
+      return { ...layer, startTime: original };
+    }));
+  }, []);
+
+  // Multi-selection shortcuts. Kept separate from the transport/file handler so
+  // each effect only depends on what it needs.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (isTypingTarget(e.target)) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === "c") {
+        if (selectedLayerIds.length > 0) {
+          e.preventDefault();
+          copySelectedLayers();
+        }
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "v") {
+        if (clipboardRef.current.length > 0) {
+          e.preventDefault();
+          void pasteLayers();
+        }
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "d") {
+        if (selectedLayerIds.length > 0) {
+          e.preventDefault();
+          void duplicateSelectedLayers();
+        }
+        return;
+      }
+      if (!mod && (e.key === "Delete" || e.key === "Backspace")) {
+        if (selectedLayerIds.length > 0) {
+          e.preventDefault();
+          void deleteSelectedLayers();
+        }
+        return;
+      }
+      if (e.key === "Escape") {
+        clearLayerSelection();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [
+    selectedLayerIds,
+    copySelectedLayers,
+    pasteLayers,
+    duplicateSelectedLayers,
+    deleteSelectedLayers,
+    clearLayerSelection,
+  ]);
 
   const toggleLayerFlag = useCallback(async (layer: Layer, key: "visible" | "locked" | "enabled") => {
     try {
@@ -1231,10 +1584,10 @@ function App() {
   };
 
   const addKeyframe = useCallback(async (property: AnimProperty) => {
-    if (!selectedLayerId || !transform) return;
+    if (!primaryLayerId || !transform) return;
     const time = currentFrame / fps;
     const args: Record<string, unknown> = {
-      layerId: selectedLayerId,
+      layerId: primaryLayerId,
       property,
       time,
       x: property === "position" ? transform.x
@@ -1253,7 +1606,7 @@ function App() {
       console.error(e);
       flashStatus("Could not add keyframe");
     }
-  }, [selectedLayerId, transform, currentFrame, fps, refresh, flashStatus]);
+  }, [primaryLayerId, transform, currentFrame, fps, refresh, flashStatus]);
 
   const removeKeyframesAt = useCallback(async (layer: Layer, time: number) => {
     try {
@@ -1468,6 +1821,12 @@ function App() {
   const filteredLayers = layers.filter(l =>
     l.name.toLowerCase().includes(projectFilter.toLowerCase())
   );
+  // Both panels show the newest layer first; shift ranges follow that order.
+  const layerOrder = layers.slice().reverse();
+  const projectLayers = filteredLayers.slice().reverse();
+  const timelineIds = layerOrder.map(layer => layer.id);
+  const projectIds = projectLayers.map(layer => layer.id);
+  const selectedIdSet = new Set(selectedLayerIds);
 
   const toolBtn = (tool: Tool, label: string, icon: ReactNode) => (
     <button
@@ -1669,11 +2028,11 @@ function App() {
                 <span>{comp.name}</span>
                 <span className="tree-count">{layers.length}</span>
               </div>
-              {filteredLayers.slice().reverse().map(layer => (
+              {projectLayers.map(layer => (
                 <button
                   key={layer.id}
-                  className={`tree-item tree-layer ${selectedLayerId === layer.id ? "selected" : ""}`}
-                  onClick={() => setSelectedLayerId(layer.id)}
+                  className={`tree-item tree-layer ${selectedIdSet.has(layer.id) ? "selected" : ""}`}
+                  onClick={e => selectLayer(layer.id, e, projectIds)}
                 >
                   <span
                     className="layer-type-dot"
@@ -1790,9 +2149,9 @@ function App() {
             </div>
             <button
               className="tl-tool danger"
-              title="Delete selected layer"
-              disabled={!selectedLayerId}
-              onClick={deleteSelectedLayer}
+              title="Delete selected layers (Delete)"
+              disabled={selectedLayerIds.length === 0}
+              onClick={() => { void deleteSelectedLayers(); }}
             >
               Delete
             </button>
@@ -1816,13 +2175,21 @@ function App() {
               />
             </div>
 
-            <div className="layer-tracks">
+            <div
+              className="layer-tracks"
+              onClick={e => {
+                const target = e.target;
+                if (target instanceof HTMLElement && !target.closest(".layer-track")) {
+                  clearLayerSelection();
+                }
+              }}
+            >
               {layers.length === 0 && (
                 <div className="empty-timeline">
                   No layers yet — use <strong>+ Add Layer</strong> to start building the composition.
                 </div>
               )}
-              {layers.slice().reverse().map(layer => {
+              {layerOrder.map(layer => {
                 const colors = CLIP_COLORS[layer.layerType] ?? CLIP_COLORS.Null;
                 const clipLeft = (layer.startTime / duration) * 100;
                 const clipWidth = Math.min(100 - clipLeft, (layer.duration / duration) * 100);
@@ -1830,8 +2197,8 @@ function App() {
                 return (
                   <div
                     key={layer.id}
-                    className={`layer-track ${selectedLayerId === layer.id ? "selected" : ""} ${!layer.visible ? "hidden-layer" : ""}`}
-                    onClick={() => setSelectedLayerId(layer.id)}
+                    className={`layer-track ${selectedIdSet.has(layer.id) ? "selected" : ""} ${!layer.visible ? "hidden-layer" : ""}`}
+                    onClick={e => selectLayer(layer.id, e, timelineIds)}
                   >
                     <div className="track-header">
                       <button
@@ -1869,7 +2236,15 @@ function App() {
                       <span className="track-type-tag">{layer.layerType}</span>
                     </div>
                     <div className="track-body">
-                      <div className="clip-bar" style={{ left: `${clipLeft}%`, width: `${clipWidth}%`, background: colors.bg, borderColor: colors.border }}>
+                      <div
+                        className="clip-bar"
+                        style={{ left: `${clipLeft}%`, width: `${clipWidth}%`, background: colors.bg, borderColor: colors.border }}
+                        onPointerDown={e => beginLayerDrag(layer, e, timelineIds)}
+                        onPointerMove={moveLayerDrag}
+                        onPointerUp={e => { void endLayerDrag(e); }}
+                        onPointerCancel={cancelLayerDrag}
+                        onClick={e => e.stopPropagation()}
+                      >
                         <span className="clip-label" style={{ color: colors.text }}>
                           {layer.blendMode !== "Normal" ? `${layer.blendMode} · ` : ""}{layer.name}
                         </span>
@@ -1902,6 +2277,7 @@ function App() {
                 {selectedLayer && (
                   <span className="selected-chip" style={{ borderColor: selectedColors?.border }}>
                     {selectedLayer.name}
+                    {selectedLayerIds.length > 1 ? ` +${selectedLayerIds.length - 1}` : ""}
                   </span>
                 )}
               </div>
