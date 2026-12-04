@@ -71,6 +71,15 @@ interface AutosaveInfo {
   savedAt: number;
   projectName: string;
 }
+interface MissingMedia {
+  layerId: string;
+  name: string;
+  path: string;
+}
+interface RelinkReport {
+  matched: number;
+  remaining: number;
+}
 interface AudioClipSpec {
   path: string;
   start: number;
@@ -395,6 +404,7 @@ function App() {
   const [status, setStatus] = useState("");
   const [dragActive, setDragActive] = useState(false);
   const [autosave, setAutosave] = useState<AutosaveInfo | null>(null);
+  const [missingMedia, setMissingMedia] = useState<MissingMedia[]>([]);
   const [busy, setBusy] = useState(false);
   // New-project creation modal state
   const [showNewProjectModal, setShowNewProjectModal] = useState(false);
@@ -548,11 +558,24 @@ function App() {
     audioSigRef.current = "";
   }, [invalidatePreview]);
 
+  const refreshMissing = useCallback(async () => {
+    try {
+      const missing = await invoke<MissingMedia[]>("missing_media");
+      setMissingMedia(missing);
+      return missing;
+    } catch (e) {
+      console.error(e);
+      setMissingMedia([]);
+      return [];
+    }
+  }, []);
+
   const refresh = useCallback(async () => {
     const p = await invoke<Project | null>("get_project");
     if (p) applyProject(p);
+    await refreshMissing();
     return p;
-  }, [applyProject]);
+  }, [applyProject, refreshMissing]);
 
   // ── Selection ──────────────────────────────────────────────────────────────
   const applyLayerSelection = useCallback((
@@ -648,6 +671,7 @@ function App() {
     try {
       const p = await invoke<Project>("restore_autosave");
       applyProject(p);
+      await refreshMissing();
       setAutosave(null);
       setCurrentFrame(0);
       applyLayerSelection(p.layers[0]?.id ? [p.layers[0].id] : [], p.layers[0]?.id ?? null);
@@ -658,7 +682,7 @@ function App() {
     } finally {
       setBusy(false);
     }
-  }, [applyProject, applyLayerSelection, flashStatus]);
+  }, [applyProject, applyLayerSelection, flashStatus, refreshMissing]);
 
   // Persist an autosave shortly after the project stops changing.
   const autosaveTimer = useRef<number | null>(null);
@@ -707,6 +731,7 @@ function App() {
         duration: dur,
       });
       applyProject(p);
+      await refreshMissing();
       setCurrentFrame(0);
       setPlaying(false);
       const initial = p.layers.length > 1 ? p.layers[1].id : p.layers[0]?.id ?? null;
@@ -721,7 +746,7 @@ function App() {
     } finally {
       setBusy(false);
     }
-  }, [applyProject, applyLayerSelection, flashStatus, newProjPreset, newProjWidth, newProjHeight, newProjFps, newProjDuration]);
+  }, [applyProject, applyLayerSelection, flashStatus, newProjPreset, newProjWidth, newProjHeight, newProjFps, newProjDuration, refreshMissing]);
 
   const saveProject = useCallback(async () => {
     if (!project) return;
@@ -741,6 +766,7 @@ function App() {
       if (!path) return;
       const p = await invoke<Project>("load_project", { path });
       applyProject(p);
+      await refreshMissing();
       setCurrentFrame(0);
       setPlaying(false);
       applyLayerSelection(p.layers[0]?.id ? [p.layers[0].id] : [], p.layers[0]?.id ?? null);
@@ -754,7 +780,7 @@ function App() {
     } finally {
       setBusy(false);
     }
-  }, [applyProject, applyLayerSelection, flashStatus]);
+  }, [applyProject, applyLayerSelection, flashStatus, refreshMissing]);
 
   const saveProjectAs = useCallback(async () => {
     if (!project) return;
@@ -772,6 +798,44 @@ function App() {
       flashStatus("Save failed");
     }
   }, [project, flashStatus]);
+
+  // ── Media relinking ────────────────────────────────────────────────────────
+  const relinkMissing = useCallback(async (entry: MissingMedia) => {
+    try {
+      const newPath = await invoke<string | null>("choose_media_path");
+      if (!newPath) return;
+      await invoke<Project>("relink_media", {
+        layerId: entry.layerId,
+        newPath,
+      });
+      await refresh();
+      invalidatePreview();
+      flashStatus(`Relinked ${entry.name}`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not relink media");
+    }
+  }, [refresh, invalidatePreview, flashStatus]);
+
+  const searchMissingFolder = useCallback(async () => {
+    try {
+      const folder = await invoke<string | null>("choose_folder");
+      if (!folder) return;
+      const report = await invoke<RelinkReport>("relink_folder", { folder });
+      await refresh();
+      invalidatePreview();
+      if (report.matched === 0) {
+        flashStatus("No matching media found");
+      } else if (report.remaining > 0) {
+        flashStatus(`Relinked ${report.matched} file(s), ${report.remaining} still missing`);
+      } else {
+        flashStatus(`Relinked ${report.matched} file(s)`);
+      }
+    } catch (e) {
+      console.error(e);
+      flashStatus("Folder search failed");
+    }
+  }, [refresh, invalidatePreview, flashStatus]);
 
   // ── History ────────────────────────────────────────────────────────────────
   const applyHistory = useCallback(async (direction: "undo" | "redo") => {
@@ -1882,6 +1946,8 @@ function App() {
   const timelineIds = layerOrder.map(layer => layer.id);
   const projectIds = projectLayers.map(layer => layer.id);
   const selectedIdSet = new Set(selectedLayerIds);
+  const missingMediaById = new Map(missingMedia.map(entry => [entry.layerId, entry]));
+  const missingIds = new Set(missingMedia.map(entry => entry.layerId));
 
   const toolBtn = (tool: Tool, label: string, icon: ReactNode) => (
     <button
@@ -2086,14 +2152,16 @@ function App() {
               {projectLayers.map(layer => (
                 <button
                   key={layer.id}
-                  className={`tree-item tree-layer ${selectedIdSet.has(layer.id) ? "selected" : ""}`}
+                  className={`tree-item tree-layer ${selectedIdSet.has(layer.id) ? "selected" : ""} ${missingIds.has(layer.id) ? "missing-media" : ""}`}
                   onClick={e => selectLayer(layer.id, e, projectIds)}
+                  title={missingIds.has(layer.id) ? `Missing: ${missingMediaById.get(layer.id)?.path ?? ""}` : undefined}
                 >
                   <span
                     className="layer-type-dot"
                     style={{ background: CLIP_COLORS[layer.layerType]?.border ?? "#555" }}
                   />
                   <span className="tree-layer-name">{layer.name}</span>
+                  {missingIds.has(layer.id) && <span className="missing-badge">⚠</span>}
                   <span className="file-ext">{layer.layerType.toUpperCase()}</span>
                 </button>
               ))}
@@ -2133,6 +2201,30 @@ function App() {
               </select>
             </div>
           </div>
+
+          {missingMedia.length > 0 && (
+            <div className="media-warning">
+              <span className="media-warning-icon">⚠</span>
+              <span className="media-warning-text">
+                {missingMedia.length} media file{missingMedia.length === 1 ? "" : "s"} missing
+                {missingMedia.length === 1 ? ` — ${missingMedia[0].name}` : ""}
+              </span>
+              <button
+                className="media-warning-btn"
+                title={`Relink ${missingMedia[0].path}`}
+                onClick={() => { void relinkMissing(missingMedia[0]); }}
+              >
+                Relink…
+              </button>
+              <button
+                className="media-warning-btn"
+                title="Search a folder for the missing files"
+                onClick={() => { void searchMissingFolder(); }}
+              >
+                Search folder…
+              </button>
+            </div>
+          )}
 
           <div className="canvas-area">
             {imageSrc ? (
@@ -2252,7 +2344,7 @@ function App() {
                 return (
                   <div
                     key={layer.id}
-                    className={`layer-track ${selectedIdSet.has(layer.id) ? "selected" : ""} ${!layer.visible ? "hidden-layer" : ""}`}
+                    className={`layer-track ${selectedIdSet.has(layer.id) ? "selected" : ""} ${!layer.visible ? "hidden-layer" : ""} ${missingIds.has(layer.id) ? "missing-media" : ""}`}
                     onClick={e => selectLayer(layer.id, e, timelineIds)}
                   >
                     <div className="track-header">
@@ -2288,6 +2380,14 @@ function App() {
                         <span className="track-icon-btn dim"><IconAudio /></span>
                       )}
                       <span className="track-label">{layer.name}</span>
+                      {missingIds.has(layer.id) && (
+                        <span
+                          className="missing-badge"
+                          title={`Media missing: ${missingMediaById.get(layer.id)?.path ?? ""}`}
+                        >
+                          ⚠
+                        </span>
+                      )}
                       <span className="track-type-tag">{layer.layerType}</span>
                     </div>
                     <div className="track-body">
