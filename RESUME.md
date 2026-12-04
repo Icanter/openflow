@@ -61,6 +61,16 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   focus falloff), tilt shift (sharp band), fish eye, and swirl warp
 - Warp/fish-eye passes sample bilinearly and clamp to the frame edge, so
   distortion does not leave transparent seams
+- **Per-layer effects**: `Layer.effects` holds the same effect presets as the
+  project. The Effects panel has a Project / Selected layer target; a layer
+  with enabled effects is rendered in isolation on a transparent canvas, the
+  existing passes run on that buffer, and the result is alpha-composited back.
+  Project-level passes still run last over the whole frame.
+- **Multi-select / clipboard**: Ctrl/Cmd+click and Shift+click build a
+  selection across the timeline and project panel; the properties panel follows
+  the primary layer. Delete/Backspace removes the selection in one undo step,
+  Ctrl+C / Ctrl+V and Ctrl+D paste/duplicate with fresh ids at +0.5 s, and
+  dragging a selected clip moves the whole selection in one batch.
 - **Undo/redo** (`src-tauri/src/history.rs`): every mutating command snapshots
   the project first; rapid edits (slider drags, typing) coalesce into one step.
   Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y and titlebar buttons. 100 steps max.
@@ -232,16 +242,17 @@ present in CI).
 
 ## Next Steps (suggested order)
 
-1. **Per-layer effects** — today effects are project-wide full-frame passes
-2. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
-3. **ML effects** — convert TFLite models from the APK to ONNX
-4. **Audio track support** — Opus/AC-3/E-AC-3/DTS decode (needs a codec decision)
+1. **Audio track support** — Opus/AC-3/E-AC-3/DTS decode (needs a codec decision)
+2. **Grouping and pre-comps** — the multi-select foundation now exists
+3. **Masks and transitions**
+4. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
+5. **ML effects** — convert TFLite models from the APK to ONNX
 
 Done recently: audio export (AAC muxed into the MP4), source in/out trimming,
 audio-clock preview sync, per-layer volume/mute, the five remaining effect
 presets (Curves, Depth of Field, Tilt Shift, Fish Eye, Warp), undo/redo,
-drag-and-drop import, autosave/recovery, and the bundled H.264 fallback — see
-the handoff section below.
+drag-and-drop import, autosave/recovery, the bundled H.264 fallback, per-layer
+effects, and multi-select/clipboard — see the handoff section below.
 
 ## Architecture Decisions
 
@@ -258,6 +269,10 @@ verbatim. Feature-level inspiration with original implementation is fine.
 ## Handoff for the next agent (updated 2026-12-03)
 
 ### Verified state
+- Per-layer effects are **green**: run `47268137307` (`95480ae`) passed all
+  steps and merged as `0fa7c42`.
+- Multi-select/clipboard is **green**: run `47271387632` (`227824b`, rebased on
+  the effects merge) passed all steps and merged as `9853b7b`.
 - H.264 fallback is **green**: run `47031433010` (`b1bc13a`) passed all steps.
   The artifact zip grew from 9.06 MB to **9.52 MB** (+0.46 MB) after statically
   linking OpenH264 — installers remain far under the 25 MB budget.
@@ -387,6 +402,33 @@ the compositor fallbacks, so newly applied effects are visible immediately.
   native `.ofproj` dialog. The splash "Open Existing…" button, titlebar buttons
   and Ctrl+O / Ctrl+S / Ctrl+Shift+S call `load_project` / `save_project`.
 
+### Task 7: per-layer effects — DONE (2026-12-04)
+- `Layer.effects` (`Vec<ActiveEffect>`, serde-defaulted) stores per-layer
+  presets. New commands `apply_layer_effect`, `set_layer_effect_param`,
+  `toggle_layer_effect` and `remove_layer_effect` mirror the project-effect
+  commands and snapshot history once per mutation.
+- `render_frame_rgba` draws a layer with enabled effects into a transparent
+  full-canvas buffer, runs the existing passes on it, then alpha-composites it
+  back; layers without effects keep the direct-draw fast path. Project passes
+  still run last over the whole frame.
+- The Effects panel gained a Project / Selected layer target. It falls back to
+  Project when nothing is selected, and effect mutations invalidate the preview
+  cache.
+- Caveat: blur/pixelate average straight alpha, so semi-transparent edges can
+  fringe; glow/bloom/flare cannot extend beyond the layer's alpha.
+
+### Task 8: multi-select and clipboard — DONE (2026-12-04)
+- Selection is `selectedLayerIds` + `primaryLayerId`; Ctrl/Cmd+click toggles,
+  Shift+click range-selects, empty timeline space clears. Properties, keyframes,
+  trim and volume/mute follow the primary layer.
+- `delete_layers(ids)` deletes the selection in one history step; `insert_layers`
+  regenerates ids and offsets +0.5 s (paste and Ctrl+D duplicate);
+  `move_layers(ids, delta)` moves the selection on drag release, clamped so the
+  earliest clip stays at or after zero.
+- The clipboard is frontend state holding full `Layer` JSON, so keyframes,
+  effects, trim and audio fields survive copy/paste.
+- Grouping/pre-comps remain out of scope.
+
 ### Other known gaps
 - MKV audio codecs Opus, AC-3, E-AC-3 and DTS are not supported by the enabled
   symphonia features; those files preview silently. Note: symphonia 0.5 has no
@@ -394,11 +436,10 @@ the compositor fallbacks, so newly applied effects are visible immediately.
   0.6 upgrade, and the alternative is bundling native libopus.
 - Preview decode is per requested frame (no ring buffer), capped at 640 px.
 - `shape_type`, `blend_mode` and `locked` are ignored by the renderer.
-- Still missing: multi-select, grouping, pre-comps, masks, transitions,
-  copy/paste, waveforms, and audio scrubbing. Volume/mute exist per layer but
-  there is no solo or master bus.
-- Effects are project-wide full-frame passes (not per layer), so an effect
-  cannot be limited to one clip yet. The new depth-of-field is a radial
+- Still missing: grouping, pre-comps, masks, transitions, waveforms, and audio
+  scrubbing. Volume/mute exist per layer but there is no solo or master bus.
+- Per-layer effects are a full-canvas isolate pass, so a 4K layer with effects
+  allocates one full-size RGBA buffer per frame; depth-of-field remains a radial
   approximation, not true depth-based focus.
 - `openflow-ml` ONNX inference and the wgpu renderer are scaffolds.
 - CI builds but never runs `cargo test`; there is no code signing.
