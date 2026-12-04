@@ -448,6 +448,7 @@ body {
   padding: 0 6px;
   cursor: grab;
   min-width: 20px;
+  overflow: hidden;
 }
 .clip-bar:active { cursor: grabbing; }
 .layer-track.selected .clip-bar {
@@ -461,6 +462,27 @@ body {
 .clip-label {
   font-size: 9px; color: #8ab4c8; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis;
+  position: relative; z-index: 1;
+}
+
+/* Audio waveform drawn inside a clip bar. */
+.clip-waveform {
+  position: absolute; inset: 0;
+  width: 100%; height: 100%;
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+/* Solo is an audition flag, distinct from the green "on" state. */
+.track-icon-btn.solo-on { color: #e0b341; }
+
+/* Master output volume in the transport bar. */
+.master-volume {
+  display: flex; align-items: center; gap: 5px;
+  font-size: 10px; color: #777;
+}
+.master-volume input[type="range"] {
+  width: 72px; accent-color: #00d4aa;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════

@@ -8,6 +8,10 @@ fn default_volume() -> f64 {
     1.0
 }
 
+fn default_master_volume() -> f64 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Point {
     pub x: f64,
@@ -97,6 +101,9 @@ pub struct Layer {
     /// Silences this layer's audio without changing its stored volume.
     #[serde(default)]
     pub muted: bool,
+    /// Audition flag. When any layer is soloed, only soloed layers are mixed.
+    #[serde(default)]
+    pub solo: bool,
     pub text_content: Option<String>,
     pub font_size: Option<f64>,
     pub color: Option<String>,
@@ -132,6 +139,7 @@ impl Layer {
             media_duration: None,
             volume: default_volume(),
             muted: false,
+            solo: false,
             text_content: None,
             font_size: None,
             color: None,
@@ -205,6 +213,9 @@ pub struct Composition {
     pub duration: f64,
     pub background_color: String,
     pub name: String,
+    /// Master output gain applied after the per-layer mix. `1.0` is unity.
+    #[serde(default = "default_master_volume")]
+    pub master_volume: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +251,7 @@ impl Project {
                 width: 1920, height: 1080, fps: 30.0, duration: 10.0,
                 background_color: "#000000".to_string(),
                 name: name.to_string(),
+                master_volume: 1.0,
             },
             layers: Vec::new(),
             effects: Vec::new(),

@@ -37,6 +37,7 @@ interface Layer {
   mediaDuration?: number | null;
   volume?: number | null;
   muted?: boolean | null;
+  solo?: boolean | null;
   textContent?: string | null;
   fontSize?: number | null;
   color?: string | null;
@@ -51,6 +52,7 @@ interface Composition {
   duration: number;
   backgroundColor: string;
   name: string;
+  masterVolume?: number | null;
 }
 interface ActiveEffect {
   effectId: string;
@@ -382,6 +384,28 @@ const CLIP_COLORS: Record<string, { bg: string; border: string; text: string }> 
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+/// Cache key for a layer's waveform: the trim window is part of the key so a
+/// source in/out change fetches peaks for the new range.
+function waveformKey(layer: Layer): string {
+  return `${layer.id}|${(layer.mediaOffset ?? 0).toFixed(3)}|${layer.duration.toFixed(3)}`;
+}
+
+/// Build a symmetric filled waveform outline in a 100x100 viewBox.
+function waveformPath(peaks: number[]): string {
+  if (peaks.length === 0) return "";
+  const top: string[] = [];
+  const bottom: string[] = [];
+  for (let i = 0; i < peaks.length; i += 1) {
+    const x = peaks.length === 1 ? 0 : (i / (peaks.length - 1)) * 100;
+    const value = Math.max(0, Math.min(1, peaks[i]));
+    const amplitude = Math.sqrt(value) * 46;
+    top.push(`${x.toFixed(2)},${(50 - amplitude).toFixed(2)}`);
+    bottom.push(`${x.toFixed(2)},${(50 + amplitude).toFixed(2)}`);
+  }
+  bottom.reverse();
+  return `M${top.join(" L")} L${bottom.join(" L")} Z`;
+}
+
 function frameToTimecode(frames: number, fps: number): string {
   const safeFps = fps || 30;
   const totalSeconds = frames / safeFps;
@@ -494,6 +518,7 @@ function App() {
 
   const fps = project?.composition.fps ?? 30;
   const duration = project?.composition.duration ?? 10;
+  const masterVolume = project?.composition.masterVolume ?? 1;
   const durationFrames = Math.max(1, Math.round(duration * fps));
   const selectedLayer = layers.find(l => l.id === primaryLayerId) ?? null;
   // Effects list shown by the Effects panel for the active scope. Layer scope
@@ -513,6 +538,11 @@ function App() {
   frameRef.current = currentFrame;
   playingRef.current = playing;
 
+  // Waveform peaks per layer, keyed by id plus the trim window so a trim
+  // change fetches fresh peaks. Requests are de-duplicated with a ref.
+  const [waveforms, setWaveforms] = useState<Record<string, number[]>>({});
+  const waveformRequestsRef = useRef(new Set<string>());
+
   // Audio layers, plus the audio track of video layers, feed the preview mixer.
   // Muted layers still produce a clip (with zero gain) so the gain list stays
   // aligned with the last audio_sync order.
@@ -522,6 +552,15 @@ function App() {
     muted?: boolean;
   }): AudioClipSpec[] => {
     const clips: AudioClipSpec[] = [];
+    // Solo is contextual: as soon as one audible layer is soloed, every
+    // non-soloed layer is mixed at zero gain.
+    const anySolo = layers.some(layer =>
+      !!layer.solo
+      && layer.visible
+      && layer.enabled
+      && !!layer.mediaPath
+      && (layer.layerType === "Audio" || layer.layerType === "Video"));
+    const master = Math.max(0, Math.min(4, masterVolume));
     for (const layer of layers) {
       if (!layer.visible || !layer.enabled || !layer.mediaPath) continue;
       if (layer.layerType !== "Audio" && layer.layerType !== "Video") continue;
@@ -531,16 +570,17 @@ function App() {
       const muted = override?.id === layer.id && override.muted !== undefined
         ? override.muted
         : layer.muted ?? false;
+      const soloed = !anySolo || !!layer.solo;
       clips.push({
         path: layer.mediaPath,
         start: layer.startTime,
         duration: layer.duration,
         offset: layer.mediaOffset ?? 0,
-        gain: muted ? 0 : Math.max(0, Math.min(4, volume)),
+        gain: muted || !soloed ? 0 : Math.max(0, Math.min(4, volume)) * master,
       });
     }
     return clips;
-  }, [layers]);
+  }, [layers, masterVolume]);
 
   // Apply volume/mute changes to the running mixer without re-decoding.
   const sendAudioGains = useCallback((override?: {
@@ -552,6 +592,33 @@ function App() {
     const gains = buildAudioClips(override).map(clip => clip.gain);
     invoke("audio_gains", { gains }).catch(() => {});
   }, [buildAudioClips]);
+
+  // Solo, mute, volume and master changes all change the gain list. Re-send it
+  // while playing so the running mixer follows without a re-decode.
+  useEffect(() => {
+    if (!playingRef.current) return;
+    const gains = buildAudioClips().map(clip => clip.gain);
+    invoke("audio_gains", { gains }).catch(() => {});
+  }, [buildAudioClips]);
+
+  // Fetch waveform peaks for every media layer. The backend caches per trim
+  // window, and a layer without a decodable audio track is silently skipped.
+  useEffect(() => {
+    for (const layer of layers) {
+      if (layer.layerType !== "Audio" && layer.layerType !== "Video") continue;
+      if (!layer.mediaPath) continue;
+      const key = waveformKey(layer);
+      if (waveformRequestsRef.current.has(key)) continue;
+      waveformRequestsRef.current.add(key);
+      invoke<number[]>("layer_waveform", { layerId: layer.id, buckets: 240 })
+        .then(peaks => {
+          setWaveforms(prev => ({ ...prev, [key]: peaks }));
+        })
+        .catch(() => {
+          /* no audio track in this file */
+        });
+    }
+  }, [layers]);
 
   // Keep the mixer paused whenever the transport is not playing (project load,
   // modal close, etc.). Starting playback is handled in `togglePlay`.
@@ -1710,6 +1777,17 @@ function App() {
     }
   }, [refresh, flashStatus]);
 
+  // Master output gain. The local project updates immediately; the backend
+  // records it in the project file and the export mixer reads it from there.
+  const applyMasterVolume = useCallback((value: number) => {
+    const volume = Math.max(0, Math.min(2, value));
+    setProject(p => (p ? {
+      ...p,
+      composition: { ...p.composition, masterVolume: volume },
+    } : p));
+    invoke("set_master_volume", { volume }).catch(console.error);
+  }, []);
+
   // ── Source trimming ────────────────────────────────────────────────────────
   // Move the source in/out window of a media layer. The backend clamps the
   // request to the source length and returns the updated layer.
@@ -2368,6 +2446,18 @@ function App() {
               <button className="trans-btn" title="Go to end" onClick={() => seekToFrame(durationFrames)}><IconStart /></button>
             </div>
             <div className="transport-extra">
+              <label className="master-volume" title="Master volume">
+                <IconAudio />
+                <input
+                  type="range"
+                  min={0}
+                  max={2}
+                  step={0.01}
+                  value={masterVolume}
+                  onChange={e => applyMasterVolume(Number(e.target.value))}
+                />
+                <span>{Math.round(masterVolume * 100)}%</span>
+              </label>
               <span className="zoom-mini">{round((currentFrame / durationFrames) * 100, 0)}%</span>
             </div>
           </div>
@@ -2449,6 +2539,7 @@ function App() {
                 const clipLeft = (layer.startTime / duration) * 100;
                 const clipWidth = Math.min(100 - clipLeft, (layer.duration / duration) * 100);
                 const kfs = keyframeTimes(layer);
+                const peaks = waveforms[waveformKey(layer)];
                 return (
                   <div
                     key={layer.id}
@@ -2470,7 +2561,20 @@ function App() {
                       >
                         <IconLock />
                       </button>
-                      <span className="track-icon-btn dim"><IconSolo /></span>
+                      {layer.layerType === "Video" || layer.layerType === "Audio" ? (
+                        <button
+                          className={`track-icon-btn ${layer.solo ? "solo-on" : "off"}`}
+                          title={layer.solo ? "Un-solo layer" : "Solo layer"}
+                          onClick={e => {
+                            e.stopPropagation();
+                            updateLayerField(layer, { solo: !layer.solo });
+                          }}
+                        >
+                          <IconSolo />
+                        </button>
+                      ) : (
+                        <span className="track-icon-btn dim"><IconSolo /></span>
+                      )}
                       {layer.layerType === "Video" || layer.layerType === "Audio" ? (
                         <button
                           className={`track-icon-btn ${layer.muted ? "off" : "on"}`}
@@ -2509,6 +2613,16 @@ function App() {
                         onPointerCancel={cancelLayerDrag}
                         onClick={e => e.stopPropagation()}
                       >
+                        {peaks && peaks.length > 0 && (
+                          <svg
+                            className="clip-waveform"
+                            viewBox="0 0 100 100"
+                            preserveAspectRatio="none"
+                            aria-hidden="true"
+                          >
+                            <path d={waveformPath(peaks)} fill={colors.text} />
+                          </svg>
+                        )}
                         <span className="clip-label" style={{ color: colors.text }}>
                           {layer.blendMode !== "Normal" ? `${layer.blendMode} · ` : ""}{layer.name}
                         </span>
