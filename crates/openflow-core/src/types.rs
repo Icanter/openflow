@@ -102,6 +102,10 @@ pub struct Layer {
     pub color: Option<String>,
     pub shape_type: Option<String>,
     pub fill: Option<String>,
+    /// Effects that apply to this layer only. Older projects without this
+    /// field load with an empty list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<ActiveEffect>,
 }
 
 impl Layer {
@@ -133,6 +137,7 @@ impl Layer {
             color: None,
             shape_type: None,
             fill: None,
+            effects: Vec::new(),
         }
     }
 
@@ -330,10 +335,12 @@ mod tests {
         old.remove("mediaDuration");
         old.remove("volume");
         old.remove("muted");
+        old.remove("effects");
         let parsed: Layer = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
         assert_eq!(parsed.media_offset, 0.0);
         assert_eq!(parsed.media_duration, None);
         assert_eq!(parsed.volume, 1.0);
         assert!(!parsed.muted);
+        assert!(parsed.effects.is_empty());
     }
 }

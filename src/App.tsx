@@ -42,6 +42,7 @@ interface Layer {
   color?: string | null;
   shapeType?: string | null;
   fill?: string | null;
+  effects?: ActiveEffect[];
 }
 interface Composition {
   width: number;
@@ -85,6 +86,7 @@ interface EvaluatedTransform {
 
 type Tool = "selection" | "hand" | "zoom";
 type AnimProperty = "position" | "scale" | "rotation" | "opacity";
+type EffectScope = "project" | "layer";
 
 const EASING_OPTIONS = [
   "Linear",
@@ -353,6 +355,7 @@ function App() {
   const [playing, setPlaying] = useState(false);
   const [currentFrame, setCurrentFrame] = useState(0);
   const [selectedLayerId, setSelectedLayerId] = useState<string | null>(null);
+  const [effectScope, setEffectScope] = useState<EffectScope>("project");
   const [transform, setTransform] = useState<EvaluatedTransform | null>(null);
   const [projectFilter, setProjectFilter] = useState("");
   const [addMenuOpen, setAddMenuOpen] = useState(false);
@@ -410,9 +413,18 @@ function App() {
   const duration = project?.composition.duration ?? 10;
   const durationFrames = Math.max(1, Math.round(duration * fps));
   const selectedLayer = layers.find(l => l.id === selectedLayerId) ?? null;
+  // Effects list shown by the Effects panel for the active scope.
+  const activeEffects = effectScope === "layer"
+    ? (selectedLayer?.effects ?? [])
+    : (project?.effects ?? []);
   // Source trim window shown in the properties panel.
   const sourceIn = selectedLayer?.mediaOffset ?? 0;
   const sourceOut = sourceIn + (selectedLayer?.duration ?? 0);
+
+  // Layer scope only makes sense while a layer is selected.
+  useEffect(() => {
+    if (!selectedLayerId && effectScope === "layer") setEffectScope("project");
+  }, [selectedLayerId, effectScope]);
 
   frameRef.current = currentFrame;
   playingRef.current = playing;
@@ -469,15 +481,29 @@ function App() {
   }, []);
 
   // ── Data sync ──────────────────────────────────────────────────────────────
+  // Drop cached/in-flight preview frames so the next render reflects an edit.
+  const invalidatePreview = useCallback(() => {
+    frameCacheRef.current.clear();
+    lastFrameRef.current = -1;
+    previewSeqRef.current += 1;
+  }, []);
+
+  // Replace one layer in both copies of the project state.
+  const replaceLayer = useCallback((updated: Layer) => {
+    setLayers(prev => prev.map(l => (l.id === updated.id ? updated : l)));
+    setProject(p => (p ? {
+      ...p,
+      layers: p.layers.map(l => (l.id === updated.id ? updated : l)),
+    } : p));
+  }, []);
+
   const applyProject = useCallback((p: Project) => {
     setProject(p);
     setLayers(p.layers);
     // The project changed: cached frames and in-flight renders are stale.
-    frameCacheRef.current.clear();
-    lastFrameRef.current = -1;
-    previewSeqRef.current += 1;
+    invalidatePreview();
     audioSigRef.current = "";
-  }, []);
+  }, [invalidatePreview]);
 
   const refresh = useCallback(async () => {
     const p = await invoke<Project | null>("get_project");
@@ -1273,34 +1299,122 @@ function App() {
 
   // ── Effect operations ──────────────────────────────────────────────────────
   const applyEffect = useCallback(async (effectName: string) => {
+    if (effectScope === "layer") {
+      if (!selectedLayer) {
+        flashStatus("Select a layer first");
+        return;
+      }
+      try {
+        const updated = await invoke<Layer>("apply_layer_effect", {
+          layerId: selectedLayer.id,
+          effectName,
+        });
+        replaceLayer(updated);
+        invalidatePreview();
+        flashStatus(`Applied ${effectName} to ${selectedLayer.name}`);
+      } catch (e) {
+        console.error(e);
+        flashStatus("Could not apply layer effect");
+      }
+      return;
+    }
+
     try {
       const effects = await invoke<ActiveEffect[]>("apply_effect", { effectName });
+      invalidatePreview();
       setProject(p => (p ? { ...p, effects } : p));
       flashStatus(`Applied ${effectName}`);
     } catch (e) {
       console.error(e);
+      flashStatus("Could not apply effect");
     }
-  }, [flashStatus]);
+  }, [effectScope, selectedLayer, replaceLayer, invalidatePreview, flashStatus]);
 
   const toggleEffect = useCallback(async (effectId: string) => {
+    if (effectScope === "layer") {
+      if (!selectedLayer) return;
+      try {
+        const updated = await invoke<Layer>("toggle_layer_effect", {
+          layerId: selectedLayer.id,
+          effectId,
+        });
+        replaceLayer(updated);
+        invalidatePreview();
+      } catch (e) {
+        console.error(e);
+        flashStatus("Could not toggle layer effect");
+      }
+      return;
+    }
+
     try {
       const effects = await invoke<ActiveEffect[]>("toggle_effect", { effectId });
+      invalidatePreview();
       setProject(p => (p ? { ...p, effects } : p));
     } catch (e) {
       console.error(e);
     }
-  }, []);
+  }, [effectScope, selectedLayer, replaceLayer, invalidatePreview, flashStatus]);
 
   const removeEffect = useCallback(async (effectId: string) => {
+    if (effectScope === "layer") {
+      if (!selectedLayer) return;
+      try {
+        const updated = await invoke<Layer>("remove_layer_effect", {
+          layerId: selectedLayer.id,
+          effectId,
+        });
+        replaceLayer(updated);
+        invalidatePreview();
+      } catch (e) {
+        console.error(e);
+        flashStatus("Could not remove layer effect");
+      }
+      return;
+    }
+
     try {
       const effects = await invoke<ActiveEffect[]>("remove_effect", { effectId });
+      invalidatePreview();
       setProject(p => (p ? { ...p, effects } : p));
     } catch (e) {
       console.error(e);
     }
-  }, []);
+  }, [effectScope, selectedLayer, replaceLayer, invalidatePreview, flashStatus]);
 
   const setEffectParam = useCallback(async (effectId: string, key: string, value: number) => {
+    if (effectScope === "layer") {
+      if (!selectedLayer) return;
+      const layerId = selectedLayer.id;
+      // Optimistically update local layer state while the backend persists.
+      const patch = (layer: Layer): Layer =>
+        layer.id === layerId
+          ? {
+              ...layer,
+              effects: (layer.effects ?? []).map(e =>
+                e.effectId === effectId
+                  ? { ...e, params: { ...e.params, [key]: value } }
+                  : e
+              ),
+            }
+          : layer;
+      setLayers(prev => prev.map(patch));
+      setProject(p => (p ? { ...p, layers: p.layers.map(patch) } : p));
+      try {
+        const updated = await invoke<Layer>("set_layer_effect_param", {
+          layerId,
+          effectId,
+          key,
+          value,
+        });
+        replaceLayer(updated);
+        invalidatePreview();
+      } catch (e) {
+        console.error(e);
+      }
+      return;
+    }
+
     // Optimistic update of local project state.
     setProject(p => {
       if (!p) return p;
@@ -1315,11 +1429,12 @@ function App() {
     });
     try {
       const effects = await invoke<ActiveEffect[]>("set_effect_param", { effectId, key, value });
+      invalidatePreview();
       setProject(p => (p ? { ...p, effects } : p));
     } catch (e) {
       console.error(e);
     }
-  }, []);
+  }, [effectScope, selectedLayer, replaceLayer, invalidatePreview]);
 
   // ── Timeline ruler ─────────────────────────────────────────────────────────
   const scrubRuler = useCallback((clientX: number, element: HTMLElement) => {
@@ -1578,7 +1693,12 @@ function App() {
             <div className="comp-row"><span>Frame Rate</span><span>{fps} fps</span></div>
             <div className="comp-row"><span>Duration</span><span>{round(duration, 2)} s</span></div>
             <div className="comp-row"><span>Layers</span><span>{layers.length}</span></div>
-            <div className="comp-row"><span>Effects</span><span>{project.effects.length}</span></div>
+            <div className="comp-row">
+              <span>Effects</span>
+              <span>
+                {project.effects.length + layers.reduce((sum, layer) => sum + (layer.effects?.length ?? 0), 0)}
+              </span>
+            </div>
           </div>
         </aside>
 
@@ -2003,54 +2123,6 @@ function App() {
                     <span className="prop-value">{keyframeTimes(selectedLayer).length}</span>
                   </div>
                 </div>
-
-                <div className="prop-section">
-                  <div className="prop-section-title">Applied Effects</div>
-                  {project.effects.length === 0 ? (
-                    <div className="small-empty">No effects — pick a preset below.</div>
-                  ) : (
-                    project.effects.map(effect => {
-                      const schema = EFFECT_PARAMS[effect.effectId];
-                      return (
-                        <div key={effect.effectId} className={`applied-effect ${effect.enabled ? "" : "disabled"}`}>
-                          <button
-                            className="ae-toggle"
-                            title={effect.enabled ? "Disable" : "Enable"}
-                            onClick={() => toggleEffect(effect.effectId)}
-                          >
-                            {effect.enabled ? "●" : "○"}
-                          </button>
-                          <span className="ae-name">{effect.effectId.replace(/_/g, " ")}</span>
-                          <button className="ae-remove" title="Remove" onClick={() => removeEffect(effect.effectId)}>×</button>
-                          {schema && schema.length > 0 ? (
-                            <div className="ae-params">
-                              {schema.map(param => {
-                                const val = (effect.params?.[param.key] as number) ?? param.default;
-                                return (
-                                  <div className="ae-param-row" key={param.key}>
-                                    <label className="ae-param-label">{param.label}</label>
-                                    <input
-                                      type="range"
-                                      className="ae-slider"
-                                      min={param.min}
-                                      max={param.max}
-                                      step={param.step}
-                                      value={val}
-                                      onChange={e => setEffectParam(effect.effectId, param.key, Number(e.target.value))}
-                                    />
-                                    <span className="ae-param-value">{round(val, 2)}</span>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          ) : (
-                            <div className="ae-no-params">no parameters</div>
-                          )}
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
               </div>
             ) : (
               <div className="empty-state">
@@ -2063,9 +2135,87 @@ function App() {
             <div className="panel-header">
               <span>Effects &amp; Presets</span>
             </div>
+            <div className="effect-scope-row">
+              <span className="effect-scope-label">Target</span>
+              <div className="effect-scope-buttons">
+                <button
+                  className={`effect-scope-btn ${effectScope === "project" ? "active" : ""}`}
+                  onClick={() => setEffectScope("project")}
+                  title="Apply effects to the whole composition"
+                >
+                  Project
+                </button>
+                <button
+                  className={`effect-scope-btn ${effectScope === "layer" ? "active" : ""}`}
+                  disabled={!selectedLayer}
+                  onClick={() => setEffectScope("layer")}
+                  title={selectedLayer ? `Apply effects to ${selectedLayer.name}` : "Select a layer first"}
+                >
+                  Selected layer
+                </button>
+              </div>
+            </div>
+
+            <div className="applied-effects-list">
+              <div className="prop-section-title">
+                Applied Effects · {effectScope === "layer" ? (selectedLayer?.name ?? "Selected layer") : "Project"}
+              </div>
+              {activeEffects.length === 0 ? (
+                <div className="small-empty">
+                  No {effectScope === "layer" ? "layer" : "project"} effects — pick a preset below.
+                </div>
+              ) : (
+                activeEffects.map(effect => {
+                  const schema = EFFECT_PARAMS[effect.effectId];
+                  return (
+                    <div key={effect.effectId} className={`applied-effect ${effect.enabled ? "" : "disabled"}`}>
+                      <button
+                        className="ae-toggle"
+                        title={effect.enabled ? "Disable" : "Enable"}
+                        onClick={() => toggleEffect(effect.effectId)}
+                      >
+                        {effect.enabled ? "●" : "○"}
+                      </button>
+                      <span className="ae-name">{effect.effectId.replace(/_/g, " ")}</span>
+                      <button className="ae-remove" title="Remove" onClick={() => removeEffect(effect.effectId)}>×</button>
+                      {schema && schema.length > 0 ? (
+                        <div className="ae-params">
+                          {schema.map(param => {
+                            const val = (effect.params?.[param.key] as number) ?? param.default;
+                            return (
+                              <div className="ae-param-row" key={param.key}>
+                                <label className="ae-param-label">{param.label}</label>
+                                <input
+                                  type="range"
+                                  className="ae-slider"
+                                  min={param.min}
+                                  max={param.max}
+                                  step={param.step}
+                                  value={val}
+                                  onChange={e => setEffectParam(effect.effectId, param.key, Number(e.target.value))}
+                                />
+                                <span className="ae-param-value">{round(val, 2)}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="ae-no-params">no parameters</div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
             <div className="effects-grid">
               {EFFECT_PRESETS.map(effect => (
-                <button key={effect} className="effect-chip" onClick={() => applyEffect(effect)}>
+                <button
+                  key={effect}
+                  className="effect-chip"
+                  onClick={() => applyEffect(effect)}
+                  disabled={effectScope === "layer" && !selectedLayer}
+                >
                   <IconEffect />
                   <span>{effect}</span>
                 </button>
