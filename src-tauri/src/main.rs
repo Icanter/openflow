@@ -6,7 +6,8 @@ use openflow_core::{
     ActiveEffect, BlendMode, EasingType, Keyframe, Layer, LayerType, Point, Project,
 };
 use openflow_gpu::compositor::render_frame_scaled;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
@@ -17,10 +18,20 @@ mod history;
 
 // ─── App State ───────────────────────────────────────────────────────────────
 
+/// Bookkeeping for the decode-ahead thread. `generation` is bumped by every
+/// request so an in-flight pass stops at its next frame boundary when the
+/// playhead moves or playback stops.
+#[derive(Default)]
+struct PrefetchState {
+    generation: AtomicU64,
+    active: AtomicBool,
+}
+
 struct AppState {
     project: Mutex<Option<Project>>,
     timeline: Mutex<Timeline>,
     history: Mutex<history::History>,
+    prefetch: Arc<PrefetchState>,
 }
 
 /// Remember the current project state so the next edit can be undone.
@@ -190,6 +201,7 @@ fn new_project(
     *state.timeline.lock().map_err(|e| e.to_string())? = Timeline::new();
     *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
     clear_history(&state);
+    openflow_media::decoder::clear_preview_cache();
     Ok(project)
 }
 
@@ -217,6 +229,7 @@ fn load_project(path: String, state: State<AppState>) -> Result<Project, String>
     *state.timeline.lock().map_err(|e| e.to_string())? = Timeline::new();
     *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
     clear_history(&state);
+    openflow_media::decoder::clear_preview_cache();
     Ok(project)
 }
 
@@ -323,6 +336,7 @@ fn restore_autosave(app: tauri::AppHandle, state: State<AppState>) -> Result<Pro
     *state.timeline.lock().map_err(|e| e.to_string())? = Timeline::new();
     *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
     clear_history(&state);
+    openflow_media::decoder::clear_preview_cache();
     Ok(project)
 }
 
@@ -1038,6 +1052,96 @@ async fn render_frame_command(
     .map_err(|e| e.to_string())?
 }
 
+/// Warm the preview frame cache with the frames that playback is about to
+/// show.
+///
+/// The decode-ahead pass runs on a detached thread and requests one frame at a
+/// time, so an on-demand render only ever waits behind a single decode. Every
+/// call bumps a generation counter: a new request (or `frames = 0`, which the
+/// frontend sends when playback stops) cancels the running pass at its next
+/// frame boundary.
+#[tauri::command]
+fn prefetch_preview(
+    time_seconds: f64,
+    fps: f64,
+    frames: u32,
+    max_width: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let project = {
+        let guard = state.project.lock().map_err(|e| e.to_string())?;
+        guard.as_ref().ok_or("No project loaded")?.clone()
+    };
+    let fps = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
+    let width = max_width.unwrap_or(640).clamp(1, 640);
+    let count = frames.min(120);
+
+    // Supersede any older pass. If one is still running it will notice the new
+    // generation and stop; the caller can try again on the next rendered frame.
+    let generation = state.prefetch.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    if count == 0 {
+        return Ok(());
+    }
+    if state.prefetch.active.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+
+    let prefetch = state.prefetch.clone();
+    let worker = prefetch.clone();
+    let spawned = std::thread::Builder::new()
+        .name("openflow-prefetch".into())
+        .spawn(move || {
+            let end = project.composition.duration;
+            'frames: for offset in 1..=count {
+                if worker.generation.load(Ordering::SeqCst) != generation {
+                    break;
+                }
+                let time = time_seconds + offset as f64 / fps;
+                if time > end {
+                    break;
+                }
+                for layer in &project.layers {
+                    if !layer.enabled || !layer.visible || !matches!(layer.layer_type, LayerType::Video)
+                    {
+                        continue;
+                    }
+                    if time < layer.start_time || time > layer.start_time + layer.duration {
+                        continue;
+                    }
+                    let Some(path) = layer.media_path.as_deref() else {
+                        continue;
+                    };
+                    let source = (time - layer.start_time) + layer.media_offset.max(0.0);
+                    if source < 0.0 {
+                        continue;
+                    }
+                    if let Some(duration) = layer.media_duration {
+                        if source >= duration {
+                            continue;
+                        }
+                    }
+                    // Already-cached frames return immediately, so this loop
+                    // naturally skips over anything the cache still holds.
+                    let _ = openflow_media::decode_video_frame(
+                        std::path::Path::new(path),
+                        source,
+                        width,
+                    );
+                    if worker.generation.load(Ordering::SeqCst) != generation {
+                        break 'frames;
+                    }
+                }
+            }
+            worker.active.store(false, Ordering::SeqCst);
+        });
+
+    if let Err(error) = spawned {
+        prefetch.active.store(false, Ordering::SeqCst);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
 /// Open a native file picker and create an Image/Video layer for the chosen
 /// file. Returns `None` if the user cancels.
 #[tauri::command]
@@ -1236,6 +1340,7 @@ fn main() {
             project: Mutex::new(None),
             timeline: Mutex::new(Timeline::new()),
             history: Mutex::new(history::History::default()),
+            prefetch: Arc::new(PrefetchState::default()),
         })
         .manage(export::ExportState::default())
         .manage(audio::AudioState::default())
@@ -1275,6 +1380,7 @@ fn main() {
             set_playing,
             get_timeline,
             render_frame_command,
+            prefetch_preview,
             import_media,
             import_media_path,
             export::choose_export_path,

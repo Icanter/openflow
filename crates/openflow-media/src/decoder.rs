@@ -3,6 +3,7 @@ use image::imageops::FilterType;
 use image::GenericImageView;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -15,7 +16,10 @@ const CACHE_LIMIT: usize = 32;
 /// resolution frames would cost far too much memory in the per-frame cache.
 const VIDEO_PREVIEW_WIDTH: u32 = 640;
 const VIDEO_HQ_MAX_DIM: u32 = 2048;
-const VIDEO_CACHE_LIMIT: usize = 40;
+/// Roughly a minute of 30 fps preview footage at 640 px. Playback keeps a
+/// window ahead of the playhead warm, so the cache needs to hold more than a
+/// couple of seconds of frames.
+const VIDEO_CACHE_LIMIT: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct MediaInfo {
@@ -44,8 +48,15 @@ struct VideoCacheKey {
     width: u32,
 }
 
+struct VideoCacheEntry {
+    /// Monotonic access stamp used to evict the least-recently-used frame.
+    last_used: u64,
+    image: Arc<DecodedImage>,
+}
+
 static IMAGE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
-static VIDEO_CACHE: OnceLock<Mutex<HashMap<VideoCacheKey, Arc<DecodedImage>>>> = OnceLock::new();
+static VIDEO_CACHE: OnceLock<Mutex<HashMap<VideoCacheKey, VideoCacheEntry>>> = OnceLock::new();
+static VIDEO_CACHE_CLOCK: AtomicU64 = AtomicU64::new(0);
 static PROBE_CACHE: OnceLock<Mutex<HashMap<PathBuf, MediaInfo>>> = OnceLock::new();
 
 fn extension_lower(path: &Path) -> Option<String> {
@@ -221,25 +232,59 @@ pub fn decode_video_frame_hq(
 }
 
 fn video_cache_insert(key: VideoCacheKey, frame: Arc<DecodedImage>) {
+    let tick = VIDEO_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed) + 1;
     if let Ok(mut cache) = VIDEO_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
     {
         if cache.len() >= VIDEO_CACHE_LIMIT {
-            if let Some(oldest) = cache.keys().next().cloned() {
+            // Evict the least-recently-used frame. The old code dropped an
+            // arbitrary key, which could throw away the frame the playhead was
+            // about to show while keeping a stale one from a previous clip.
+            let oldest = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
                 cache.remove(&oldest);
             }
         }
-        cache.insert(key, frame);
+        cache.insert(
+            key,
+            VideoCacheEntry {
+                last_used: tick,
+                image: frame,
+            },
+        );
     }
 }
 
 fn video_cache_get(key: &VideoCacheKey) -> Option<Arc<DecodedImage>> {
-    VIDEO_CACHE
+    let tick = VIDEO_CACHE_CLOCK.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut cache = VIDEO_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .ok()
-        .and_then(|cache| cache.get(key).cloned())
+        .ok()?;
+    let entry = cache.get_mut(key)?;
+    entry.last_used = tick;
+    Some(entry.image.clone())
+}
+
+/// Drop every cached preview frame.
+///
+/// Called when the active project changes so footage from the previous project
+/// (or from a path that has since been relinked) cannot be shown again.
+pub fn clear_preview_cache() {
+    if let Some(cache) = VIDEO_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
+    if let Some(cache) = IMAGE_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
 }
 
 fn probe_video(path: &Path) -> Result<MediaInfo> {

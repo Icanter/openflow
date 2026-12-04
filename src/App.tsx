@@ -447,6 +447,9 @@ function App() {
   // reads this to back-pressure: no new frame advance while the previous
   // render is still being produced (avoids queue backlog during video playback).
   const renderingRef = useRef(false);
+  // Timestamp of the last decode-ahead request so playback does not flood the
+  // backend with overlapping prefetch passes.
+  const lastPrefetchMsRef = useRef(0);
 
   const fps = project?.composition.fps ?? 30;
   const duration = project?.composition.duration ?? 10;
@@ -1133,7 +1136,10 @@ function App() {
       lastRequestMsRef.current = performance.now();
       invoke<string>("render_frame_command", {
         timeSeconds: key / fps,
-        maxWidth: 960,
+        // Playback runs at the decoder's native preview width (640 px), which
+        // avoids compositing and PNG-encoding pixels that were never decoded.
+        // A paused frame gets the sharper 960 px preview.
+        maxWidth: playingRef.current ? 640 : 960,
       })
         .then(dataUrl => {
           frameCacheRef.current.set(key, dataUrl as string);
@@ -1145,11 +1151,31 @@ function App() {
           // time and jump forward several frames if needed.
           renderingRef.current = false;
           pendingRenderRef.current = null;
-          // Prune old entries to limit memory usage
-          if (frameCacheRef.current.size > 180) {
-            const oldest = Math.max(0, key - 150);
-            for (const k of [...frameCacheRef.current.keys()]) {
-              if (k < oldest) frameCacheRef.current.delete(k);
+          // Keep the decode-ahead window warm while playing. Re-anchoring
+          // every ~200 ms cancels a stale pass and follows the playhead.
+          if (playingRef.current) {
+            const nowMs = performance.now();
+            if (nowMs - lastPrefetchMsRef.current > 200) {
+              lastPrefetchMsRef.current = nowMs;
+              void invoke("prefetch_preview", {
+                timeSeconds: key / fps,
+                fps,
+                frames: 30,
+                maxWidth: 640,
+              }).catch(() => {});
+            }
+          }
+          // Bound the frontend frame cache. Entries are removed by distance
+          // from the playhead so looping does not leave old frames pinned.
+          if (frameCacheRef.current.size > 240) {
+            const distance = (k: number) => {
+              const raw = Math.abs(k - key);
+              return Math.min(raw, Math.max(0, durationFrames - raw));
+            };
+            const ordered = [...frameCacheRef.current.keys()]
+              .sort((a, b) => distance(b) - distance(a));
+            for (const stale of ordered.slice(0, ordered.length - 200)) {
+              frameCacheRef.current.delete(stale);
             }
           }
         })
@@ -1166,6 +1192,35 @@ function App() {
       }
     };
   }, [currentFrame, project, fps]);
+
+  // Decode-ahead: start warming frames as soon as playback begins and cancel
+  // the pass when it stops, so a paused editor does not keep decoding.
+  useEffect(() => {
+    if (!playing) {
+      void invoke("prefetch_preview", {
+        timeSeconds: 0,
+        fps,
+        frames: 0,
+        maxWidth: 640,
+      }).catch(() => {});
+      return;
+    }
+    lastPrefetchMsRef.current = 0;
+    void invoke("prefetch_preview", {
+      timeSeconds: frameRef.current / fps,
+      fps,
+      frames: 30,
+      maxWidth: 640,
+    }).catch(() => {});
+    return () => {
+      void invoke("prefetch_preview", {
+        timeSeconds: 0,
+        fps,
+        frames: 0,
+        maxWidth: 640,
+      }).catch(() => {});
+    };
+  }, [playing, fps]);
 
   // ── Layer operations ───────────────────────────────────────────────────────
   const addLayer = useCallback(async (layerType: string) => {
