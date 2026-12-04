@@ -6,6 +6,7 @@ use openflow_core::{
     ActiveEffect, BlendMode, EasingType, Keyframe, Layer, LayerType, Point, Project,
 };
 use openflow_gpu::compositor::render_frame_scaled;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Manager, State};
@@ -110,6 +111,107 @@ fn remove_keyframe_at<T>(frames: &mut Vec<Keyframe<T>>, time: f64) {
     frames.retain(|k| (k.time - time).abs() >= 1e-4);
 }
 
+// ─── Portable media paths ────────────────────────────────────────────────────
+
+/// Directory that a `.ofproj` lives in, made absolute so relative media paths
+/// resolve consistently even when the saved path itself is relative.
+fn project_directory(project_path: &str) -> PathBuf {
+    let parent = Path::new(project_path)
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty());
+    match parent {
+        Some(dir) if dir.is_absolute() => dir.to_path_buf(),
+        Some(dir) => std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf()),
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    }
+}
+
+#[cfg(windows)]
+fn names_equal(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+#[cfg(not(windows))]
+fn names_equal(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    a == b
+}
+
+/// Compare two path components, ignoring case on Windows where the filesystem
+/// treats `C:`/`c:` and `Footage`/`footage` as the same.
+fn components_match(a: Component<'_>, b: Component<'_>) -> bool {
+    match (a, b) {
+        (Component::Prefix(a), Component::Prefix(b)) => names_equal(a.as_os_str(), b.as_os_str()),
+        (Component::RootDir, Component::RootDir) => true,
+        (Component::CurDir, Component::CurDir) => true,
+        (Component::ParentDir, Component::ParentDir) => true,
+        (Component::Normal(a), Component::Normal(b)) => names_equal(a, b),
+        _ => false,
+    }
+}
+
+/// Convert an absolute media path into one relative to `base`, using forward
+/// slashes so the project JSON stays portable. Returns `None` when the path is
+/// already relative or is not inside `base`.
+fn relative_media_path(media: &Path, base: &Path) -> Option<String> {
+    if !media.is_absolute() || !base.is_absolute() {
+        return None;
+    }
+    let media_components: Vec<Component<'_>> = media.components().collect();
+    let base_components: Vec<Component<'_>> = base.components().collect();
+    // The media file itself must add at least one component below the project
+    // directory, otherwise there is nothing relative to store.
+    if media_components.len() <= base_components.len() {
+        return None;
+    }
+    if !base_components
+        .iter()
+        .zip(media_components.iter())
+        .all(|(base, media)| components_match(*base, *media))
+    {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for component in &media_components[base_components.len()..] {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().to_string()),
+            Component::CurDir => {}
+            Component::ParentDir => parts.push("..".to_string()),
+            // Another root or drive prefix means the path is not under `base`.
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// Resolve a stored media path against the project directory. Absolute paths
+/// (including Windows drive and UNC paths) are returned unchanged.
+fn absolute_media_path(media: &str, base: &Path) -> String {
+    let path = Path::new(media);
+    if path.is_absolute() {
+        media.to_string()
+    } else {
+        base.join(path).to_string_lossy().to_string()
+    }
+}
+
+/// Probe the duration of a media file for a relinked layer.
+///
+/// Audio formats are handled by the audio probe; everything else goes through
+/// the general media probe (which also covers images and videos).
+fn probe_media_duration(layer_type: &LayerType, path: &Path) -> Option<f64> {
+    let duration = if matches!(layer_type, LayerType::Audio) {
+        openflow_media::audio::probe_audio_duration(path)
+    } else {
+        openflow_media::probe(path).ok().map(|info| info.duration)
+    };
+    duration.filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NewLayerSpec {
@@ -140,6 +242,23 @@ struct EvaluatedTransform {
 struct TimelineState {
     current_time: f64,
     playing: bool,
+}
+
+/// A layer whose media file could not be found on disk.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MissingMedia {
+    layer_id: String,
+    name: String,
+    path: String,
+}
+
+/// Outcome of a recursive folder relink.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RelinkReport {
+    matched: usize,
+    remaining: usize,
 }
 
 // ─── Project Commands ────────────────────────────────────────────────────────
@@ -214,7 +333,21 @@ fn get_project(state: State<AppState>) -> Result<Option<Project>, String> {
 fn save_project(path: String, state: State<AppState>) -> Result<String, String> {
     let project = state.project.lock().map_err(|e| e.to_string())?;
     if let Some(p) = project.as_ref() {
-        let json = serde_json::to_string_pretty(p).map_err(|e| e.to_string())?;
+        // Store media paths relative to the project file when possible so the
+        // `.ofproj` keeps working after the folder is moved or copied. The
+        // in-memory project is untouched and stays absolute.
+        let mut portable = p.clone();
+        let project_dir = project_directory(&path);
+        for layer in &mut portable.layers {
+            let relative = layer
+                .media_path
+                .as_deref()
+                .and_then(|media| relative_media_path(Path::new(media), &project_dir));
+            if let Some(relative) = relative {
+                layer.media_path = Some(relative);
+            }
+        }
+        let json = serde_json::to_string_pretty(&portable).map_err(|e| e.to_string())?;
         std::fs::write(&path, json).map_err(|e| e.to_string())?;
         Ok(path)
     } else {
@@ -225,7 +358,20 @@ fn save_project(path: String, state: State<AppState>) -> Result<String, String> 
 #[tauri::command]
 fn load_project(path: String, state: State<AppState>) -> Result<Project, String> {
     let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let project: Project = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let mut project: Project = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    // Projects saved by this build store relative media paths; resolve them
+    // against the project directory so the rest of the app always sees
+    // absolute paths.
+    let project_dir = project_directory(&path);
+    for layer in &mut project.layers {
+        let absolute = layer
+            .media_path
+            .as_deref()
+            .map(|media| absolute_media_path(media, &project_dir));
+        if let Some(absolute) = absolute {
+            layer.media_path = Some(absolute);
+        }
+    }
     *state.timeline.lock().map_err(|e| e.to_string())? = Timeline::new();
     *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
     clear_history(&state);
@@ -273,6 +419,231 @@ async fn choose_project_path(
         )),
         None => Ok(None),
     }
+}
+
+// ─── Media Relink ────────────────────────────────────────────────────────────
+
+/// Show the shared media open-file dialog and return the chosen absolute path.
+async fn pick_media_file(
+    app: &tauri::AppHandle,
+    title: &str,
+) -> Result<Option<PathBuf>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title(title)
+        .add_filter(
+            "Media files",
+            &[
+                "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "mp4", "mov", "mkv",
+                "m4v", "mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "mka",
+            ],
+        )
+        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"])
+        .add_filter("Videos", &["mp4", "mov", "mkv", "m4v"])
+        .add_filter("Audio", &["mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "mka"])
+        .pick_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+
+    let picked = rx.await.map_err(|e| e.to_string())?;
+    match picked {
+        Some(path) => Ok(Some(path.into_path().map_err(|e| e.to_string())?)),
+        None => Ok(None),
+    }
+}
+
+/// Pick a replacement file for a layer without touching the project.
+#[tauri::command]
+async fn choose_media_path(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    Ok(pick_media_file(&app, "Relink Media")
+        .await?
+        .map(|path| path.to_string_lossy().to_string()))
+}
+
+/// Pick a folder to search for missing media files.
+#[tauri::command]
+async fn choose_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Search Folder for Missing Media")
+        .pick_folder(move |picked| {
+            let _ = tx.send(picked);
+        });
+
+    let picked = rx.await.map_err(|e| e.to_string())?;
+    match picked {
+        Some(path) => Ok(Some(
+            path.into_path()
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .to_string(),
+        )),
+        None => Ok(None),
+    }
+}
+
+/// List layers whose stored media path no longer exists on disk.
+#[tauri::command]
+fn missing_media(state: State<AppState>) -> Result<Vec<MissingMedia>, String> {
+    let guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_ref().ok_or("No project loaded")?;
+    Ok(project
+        .layers
+        .iter()
+        .filter_map(|layer| {
+            let path = layer.media_path.as_ref()?;
+            if Path::new(path).exists() {
+                return None;
+            }
+            Some(MissingMedia {
+                layer_id: layer.id.to_string(),
+                name: layer.name.clone(),
+                path: path.clone(),
+            })
+        })
+        .collect())
+}
+
+/// Point one layer at a new media file. Does not resize the layer.
+#[tauri::command]
+fn relink_media(
+    layer_id: String,
+    new_path: String,
+    state: State<AppState>,
+) -> Result<Project, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let path = PathBuf::from(&new_path);
+    if !path.is_file() {
+        return Err(format!("File not found: {new_path}"));
+    }
+    if !is_supported_media(&path) {
+        return Err(format!("Unsupported media file: {new_path}"));
+    }
+
+    // Probe before taking the lock: file IO can be slow and there is no reason
+    // to block other commands while it runs.
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let layer_type = project
+        .layer(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?
+        .layer_type
+        .clone();
+    let probed = probe_media_duration(&layer_type, &path);
+
+    record_history(&state, project);
+    {
+        let layer = project
+            .layer_mut(id)
+            .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+        layer.media_path = Some(new_path);
+        if let Some(duration) = probed {
+            layer.media_duration = Some(duration);
+        }
+    }
+    project.touch();
+    Ok(project.clone())
+}
+
+/// Recursively collect media files under `dir`, keyed by lowercased file name.
+fn collect_media_names(
+    dir: &Path,
+    depth: usize,
+    found: &mut std::collections::HashMap<String, PathBuf>,
+) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_media_names(&path, depth - 1, found);
+        } else if file_type.is_file() {
+            if let Some(name) = path.file_name() {
+                let key = name.to_string_lossy().to_lowercase();
+                found.entry(key).or_insert(path);
+            }
+        }
+    }
+}
+
+/// Relink every missing layer by matching its original file name inside a
+/// folder. All successful matches are applied in a single history step.
+#[tauri::command]
+fn relink_folder(folder: String, state: State<AppState>) -> Result<RelinkReport, String> {
+    let root = PathBuf::from(&folder);
+    if !root.is_dir() {
+        return Err(format!("Folder not found: {folder}"));
+    }
+
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+
+    // Snapshot the missing candidates before taking the history record so we
+    // only add an undo step when at least one file is matched.
+    let candidates: Vec<(Uuid, String)> = project
+        .layers
+        .iter()
+        .filter_map(|layer| {
+            let path = layer.media_path.as_ref()?;
+            if Path::new(path).exists() {
+                return None;
+            }
+            let name = Path::new(path).file_name()?.to_string_lossy().to_lowercase();
+            Some((layer.id, name))
+        })
+        .collect();
+
+    let mut found = std::collections::HashMap::new();
+    if !candidates.is_empty() {
+        collect_media_names(&root, 4, &mut found);
+    }
+
+    let mut matches: Vec<(Uuid, PathBuf)> = Vec::new();
+    for (id, name) in &candidates {
+        if let Some(path) = found.get(name) {
+            matches.push((*id, path.clone()));
+        }
+    }
+
+    if !matches.is_empty() {
+        record_history(&state, project);
+        for (id, path) in &matches {
+            let Some(layer) = project.layer_mut(*id) else {
+                continue;
+            };
+            let duration = probe_media_duration(&layer.layer_type, path);
+            layer.media_path = Some(path.to_string_lossy().to_string());
+            if let Some(duration) = duration {
+                layer.media_duration = Some(duration);
+            }
+        }
+        project.touch();
+    }
+
+    let remaining = project
+        .layers
+        .iter()
+        .filter(|layer| {
+            layer
+                .media_path
+                .as_ref()
+                .is_some_and(|path| !Path::new(path).exists())
+        })
+        .count();
+
+    Ok(RelinkReport {
+        matched: matches.len(),
+        remaining,
+    })
 }
 
 // ─── Autosave / Recovery ─────────────────────────────────────────────────────
@@ -1149,29 +1520,9 @@ async fn import_media(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<Layer>, String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("Import Media")
-        .add_filter(
-            "Media files",
-            &[
-                "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "mp4", "mov", "mkv",
-                "m4v", "mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "mka",
-            ],
-        )
-        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"])
-        .add_filter("Videos", &["mp4", "mov", "mkv", "m4v"])
-        .add_filter("Audio", &["mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "mka"])
-        .pick_file(move |picked| {
-            let _ = tx.send(picked);
-        });
-
-    let picked = rx.await.map_err(|e| e.to_string())?;
-    let Some(file_path) = picked else {
+    let Some(path) = pick_media_file(&app, "Import Media").await? else {
         return Ok(None);
     };
-    let path = file_path.into_path().map_err(|e| e.to_string())?;
 
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
@@ -1350,6 +1701,11 @@ fn main() {
             save_project,
             load_project,
             choose_project_path,
+            missing_media,
+            choose_media_path,
+            choose_folder,
+            relink_media,
+            relink_folder,
             autosave,
             autosave_info,
             restore_autosave,
@@ -1396,4 +1752,69 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    fn base() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\Projects\demo")
+        } else {
+            PathBuf::from("/projects/demo")
+        }
+    }
+
+    fn inside(relative: &str) -> PathBuf {
+        base().join(relative)
+    }
+
+    fn outside() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\Other\clip.mp4")
+        } else {
+            PathBuf::from("/other/clip.mp4")
+        }
+    }
+
+    #[test]
+    fn relative_paths_use_forward_slashes() {
+        let stored = relative_media_path(&inside("footage/clip.mp4"), &base()).unwrap();
+        assert_eq!(stored, "footage/clip.mp4");
+        assert!(!stored.contains('\\'));
+    }
+
+    #[test]
+    fn paths_outside_the_project_are_not_relativized() {
+        assert_eq!(relative_media_path(&outside(), &base()), None);
+    }
+
+    #[test]
+    fn already_relative_paths_are_ignored() {
+        assert_eq!(
+            relative_media_path(Path::new("footage/clip.mp4"), &base()),
+            None
+        );
+    }
+
+    #[test]
+    fn absolute_paths_survive_relative_round_trip() {
+        let original = inside("footage/clip.mp4");
+        let stored = relative_media_path(&original, &base()).unwrap();
+        let resolved = PathBuf::from(absolute_media_path(&stored, &base()));
+        let original_components: Vec<Component<'_>> = original.components().collect();
+        let resolved_components: Vec<Component<'_>> = resolved.components().collect();
+        assert_eq!(resolved_components.len(), original_components.len());
+        assert!(resolved_components
+            .iter()
+            .zip(original_components.iter())
+            .all(|(a, b)| components_match(*a, *b)));
+    }
+
+    #[test]
+    fn absolute_media_paths_pass_through_unchanged() {
+        let absolute = outside().to_string_lossy().to_string();
+        assert_eq!(absolute_media_path(&absolute, &base()), absolute);
+    }
 }

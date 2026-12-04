@@ -234,6 +234,40 @@ body {
 }
 .view-select option { background: #2a2a2a; }
 
+/* Missing-media banner above the preview */
+.media-warning {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px 12px 0;
+  padding: 7px 12px;
+  border: 1px solid #8a6a2a;
+  border-radius: 6px;
+  background: #2c2517;
+  color: #e6c76a;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.media-warning-icon { font-size: 13px; line-height: 1; color: #ffcf5a; }
+.media-warning-text {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.media-warning-btn {
+  background: #3a3020;
+  border: 1px solid #6f5826;
+  color: #f0d589;
+  font-size: 10px;
+  padding: 3px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: all .1s;
+  white-space: nowrap;
+}
+.media-warning-btn:hover { background: #4a3d27; border-color: #8a6a2a; color: #ffe9a8; }
+
 .canvas-area {
   flex: 1;
   display: flex; align-items: center; justify-content: center;
@@ -621,6 +655,16 @@ button.tree-item {
 button.tree-item:hover { background: #252525; color: #ccc; }
 button.tree-item.selected { background: #16352b; color: #d8fff5; }
 .tree-layer-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.missing-badge {
+  color: #e6c76a;
+  font-size: 10px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+button.tree-item.missing-media .tree-layer-name { color: #8a7a52; }
+button.tree-item.missing-media.selected .tree-layer-name { color: #d8fff5; }
+.layer-track.missing-media .track-label { color: #8a7a52; }
+.layer-track.missing-media.selected .track-label { color: #d8fff5; }
 .layer-type-dot {
   width: 7px; height: 7px; border-radius: 2px; flex-shrink: 0;
 }
