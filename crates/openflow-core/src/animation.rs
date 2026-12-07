@@ -154,3 +154,94 @@ fn ease_out_bounce(t: f64) -> f64 {
         N1 * t * t + 0.984375
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{EasingType, Keyframe, Point};
+
+    fn scalar(time: f64, value: f64, easing: EasingType) -> Keyframe<f64> {
+        Keyframe { time, value, easing }
+    }
+
+    #[test]
+    fn empty_and_single_keyframes_hold_their_value() {
+        assert_eq!(evaluate_keyframe::<f64>(&[], 3.0), None);
+
+        let single = [scalar(1.0, 2.0, EasingType::Linear)];
+        assert_eq!(evaluate_keyframe(&single, -5.0), Some(2.0));
+        assert_eq!(evaluate_keyframe(&single, 5.0), Some(2.0));
+    }
+
+    #[test]
+    fn linear_keyframes_interpolate_and_clamp_at_the_ends() {
+        let keys = [
+            scalar(0.0, 0.0, EasingType::Linear),
+            scalar(2.0, 10.0, EasingType::Linear),
+        ];
+        assert_eq!(evaluate_keyframe(&keys, -1.0), Some(0.0));
+        assert_eq!(evaluate_keyframe(&keys, 1.0), Some(5.0));
+        assert_eq!(evaluate_keyframe(&keys, 3.0), Some(10.0));
+    }
+
+    #[test]
+    fn easing_shapes_the_interpolation_curve() {
+        let keys = [
+            scalar(0.0, 0.0, EasingType::EaseInQuad),
+            scalar(1.0, 10.0, EasingType::Linear),
+        ];
+        // EaseInQuad at t = 0.5 is 0.25, so the value is a quarter of the way.
+        let value = evaluate_keyframe(&keys, 0.5).expect("two keyframes interpolate");
+        assert!((value - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn every_easing_reaches_both_endpoints() {
+        let variants = [
+            EasingType::Linear,
+            EasingType::EaseInQuad,
+            EasingType::EaseOutQuad,
+            EasingType::EaseInOutQuad,
+            EasingType::EaseInCubic,
+            EasingType::EaseOutCubic,
+            EasingType::EaseInOutCubic,
+            EasingType::EaseInExpo,
+            EasingType::EaseOutExpo,
+            EasingType::EaseInOutExpo,
+            EasingType::EaseInBack,
+            EasingType::EaseOutBack,
+            EasingType::EaseInOutBack,
+            EasingType::EaseInElastic,
+            EasingType::EaseOutElastic,
+            EasingType::EaseInOutElastic,
+            EasingType::EaseInBounce,
+            EasingType::EaseOutBounce,
+            EasingType::EaseInOutBounce,
+        ];
+        for easing in variants {
+            let start = apply_easing(0.0, &easing);
+            let end = apply_easing(1.0, &easing);
+            assert!(start.abs() < 1e-9, "{easing:?} should start at 0, got {start}");
+            assert!((end - 1.0).abs() < 1e-9, "{easing:?} should end at 1, got {end}");
+        }
+    }
+
+    #[test]
+    fn point_keyframes_interpolate_componentwise() {
+        let keys = [
+            Keyframe {
+                time: 0.0,
+                value: Point { x: 0.0, y: 10.0 },
+                easing: EasingType::Linear,
+            },
+            Keyframe {
+                time: 4.0,
+                value: Point { x: 8.0, y: -10.0 },
+                easing: EasingType::Linear,
+            },
+        ];
+        let mid = evaluate_keyframe(&keys, 2.0).expect("two keyframes interpolate");
+        assert!((mid.x - 4.0).abs() < 1e-9);
+        assert!(mid.y.abs() < 1e-9);
+    }
+}
