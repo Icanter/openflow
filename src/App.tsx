@@ -135,9 +135,27 @@ interface LayerDragState {
   layerIds: string[];
   startTimes: Map<string, number>;
   minStart: number;
+  // The grabbed layer supplies the edges snapping locks onto; every selected
+  // layer then moves by the same delta.
+  grabbedId: string;
+  grabbedDuration: number;
   moved: boolean;
   collapseOnClick: string | null;
 }
+
+interface TrimDragState {
+  original: Layer;
+  edge: "start" | "end";
+  startX: number;
+  bodyWidth: number;
+  compDuration: number;
+  moved: boolean;
+}
+
+// Screen-space snap radius. Converted to seconds with the track width so the
+// feel stays constant regardless of composition length.
+const SNAP_PX = 8;
+const MIN_LAYER_DURATION = 0.05;
 
 // ─── Export types ────────────────────────────────────────────────────────────
 type ExportQuality = "high" | "balanced" | "web";
@@ -180,6 +198,13 @@ const IconHand = () => (
 const IconZoom = () => (
   <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
     <path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85zm-5.242.656a5 5 0 1 1 0-10 5 5 0 0 1 0 10z" />
+  </svg>
+);
+const IconMagnet = () => (
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
+    <path d="M3 2v5a5 5 0 0 0 10 0V2" />
+    <path d="M3 2h3M10 2h3" />
+    <path d="M3 5h3M10 5h3" />
   </svg>
 );
 const IconPlay = () => (
@@ -458,6 +483,16 @@ function App() {
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [status, setStatus] = useState("");
   const [dragActive, setDragActive] = useState(false);
+  // Snapping is persisted across sessions; the guide is the time currently
+  // locked onto while a drag or trim is in progress.
+  const [snapEnabled, setSnapEnabled] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("openflow.snap") !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const [snapGuide, setSnapGuide] = useState<number | null>(null);
   const [autosave, setAutosave] = useState<AutosaveInfo | null>(null);
   const [missingMedia, setMissingMedia] = useState<MissingMedia[]>([]);
   const [busy, setBusy] = useState(false);
@@ -499,6 +534,7 @@ function App() {
   const selectionAnchorRef = useRef<string | null>(null);
   const clipboardRef = useRef<Layer[]>([]);
   const layerDragRef = useRef<LayerDragState | null>(null);
+  const trimDragRef = useRef<TrimDragState | null>(null);
   // Signature of the clips currently decoded by the Rust audio engine.
   const audioSigRef = useRef("");
   // Preview frame cache + request bookkeeping. Declared early so project
@@ -629,6 +665,20 @@ function App() {
   const flashStatus = useCallback((message: string) => {
     setStatus(message);
     window.setTimeout(() => setStatus(""), 2200);
+  }, []);
+
+  const toggleSnap = useCallback(() => {
+    setSnapEnabled(prev => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("openflow.snap", String(next));
+      } catch {
+        // Storage can be unavailable in private/embedded contexts; snapping
+        // still works for this session.
+      }
+      return next;
+    });
+    setSnapGuide(null);
   }, []);
 
   // ── Data sync ──────────────────────────────────────────────────────────────
@@ -1499,6 +1549,33 @@ function App() {
     }
   }, [selectedLayerIds, layers, applyProject, applyLayerSelection, flashStatus]);
 
+  const rippleDeleteSelectedLayers = useCallback(async () => {
+    if (selectedLayerIds.length === 0) return;
+    const selected = layers.filter(layer => selectedLayerIds.includes(layer.id));
+    const removable = selected.filter(layer => !layer.locked);
+    if (removable.length === 0) {
+      flashStatus("Layer is locked");
+      return;
+    }
+    const skipped = selected.length - removable.length;
+    try {
+      const p = await invoke<Project>("ripple_delete_layers", {
+        ids: removable.map(layer => layer.id),
+      });
+      applyProject(p);
+      // Locked selected layers survive the ripple; keep them selected.
+      const remaining = selected.filter(layer => layer.locked).map(layer => layer.id);
+      applyLayerSelection(remaining, remaining[0] ?? null);
+      const summary = removable.length > 1
+        ? `Ripple deleted ${removable.length} layers`
+        : "Layer ripple deleted";
+      flashStatus(skipped > 0 ? `${summary} · ${skipped} locked skipped` : summary);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not ripple delete layers");
+    }
+  }, [selectedLayerIds, layers, applyProject, applyLayerSelection, flashStatus]);
+
   const copySelectedLayers = useCallback(() => {
     const snapshot = cloneSelectedLayers();
     if (snapshot.length === 0) return;
@@ -1542,6 +1619,57 @@ function App() {
   const duplicateSelectedLayers = useCallback(() => {
     return insertLayerCopies(cloneSelectedLayers(), "Duplicate");
   }, [cloneSelectedLayers, insertLayerCopies]);
+
+  // ── Snapping ──────────────────────────────────────────────────────────────
+  // Candidate times an edge can lock onto. Clip edges, the playhead and the
+  // composition bounds outrank whole-second ruler marks when distances tie.
+  const collectSnapTargets = useCallback((excludeIds: Set<string>) => {
+    const targets: { time: number; priority: number }[] = [
+      { time: 0, priority: 0 },
+      { time: duration, priority: 0 },
+      { time: currentFrame / fps, priority: 0 },
+    ];
+    for (const candidate of layers) {
+      if (excludeIds.has(candidate.id)) continue;
+      targets.push({ time: candidate.startTime, priority: 0 });
+      targets.push({ time: candidate.startTime + candidate.duration, priority: 0 });
+    }
+    for (let second = 0; second <= duration; second += 1) {
+      targets.push({ time: second, priority: 1 });
+    }
+    return targets;
+  }, [currentFrame, duration, fps, layers]);
+
+  // Return the offset that pulls one of `edges` onto the nearest target. The
+  // caller applies the same offset to every moving layer.
+  const findSnap = useCallback((
+    edges: number[],
+    excludeIds: Set<string>,
+    pixelsPerSecond: number,
+  ): { delta: number; guide: number } | null => {
+    if (!snapEnabled || !Number.isFinite(pixelsPerSecond) || pixelsPerSecond <= 0) return null;
+    const threshold = SNAP_PX / pixelsPerSecond;
+    let best: { distance: number; priority: number; delta: number; guide: number } | null = null;
+    for (const target of collectSnapTargets(excludeIds)) {
+      for (const edge of edges) {
+        const distance = Math.abs(edge - target.time);
+        if (distance > threshold) continue;
+        if (
+          !best ||
+          distance < best.distance - 1e-9 ||
+          (Math.abs(distance - best.distance) <= 1e-9 && target.priority < best.priority)
+        ) {
+          best = {
+            distance,
+            priority: target.priority,
+            delta: target.time - edge,
+            guide: target.time,
+          };
+        }
+      }
+    }
+    return best ? { delta: best.delta, guide: best.guide } : null;
+  }, [collectSnapTargets, snapEnabled]);
 
   // ── Timeline drag ─────────────────────────────────────────────────────────
   // Move every selected layer by the same delta. The preview updates locally
@@ -1611,6 +1739,12 @@ function App() {
     const body = e.currentTarget.parentElement;
     if (startTimes.size === 0 || !Number.isFinite(minStart) || !body) return;
     const bodyWidth = body.getBoundingClientRect().width || 1;
+    // A locked grabbed layer cannot move, so fall back to another draggable
+    // layer for the snap edges; the group still shares one delta.
+    const grabbedId = draggable.includes(layer.id) ? layer.id : draggable[0];
+    const grabbedLayer = layers.find(candidate => candidate.id === grabbedId);
+    if (!grabbedLayer) return;
+    setSnapGuide(null);
     layerDragRef.current = {
       startX: e.clientX,
       bodyWidth,
@@ -1618,6 +1752,8 @@ function App() {
       layerIds: draggable,
       startTimes,
       minStart,
+      grabbedId,
+      grabbedDuration: grabbedLayer.duration,
       moved: false,
       collapseOnClick,
     };
@@ -1625,14 +1761,46 @@ function App() {
     e.preventDefault();
   }, [selectedLayerIds, resolveLayerSelection, applyLayerSelection, layers, duration, flashStatus]);
 
+  // Shared by pointermove and pointerup so the committed delta matches the
+  // last rendered preview, including any snap offset.
+  const computeLayerDragDelta = useCallback((
+    drag: LayerDragState,
+    clientX: number,
+  ): { delta: number; guide: number | null } => {
+    const rawDelta = ((clientX - drag.startX) / drag.bodyWidth) * drag.duration;
+    const grabbedStart = drag.startTimes.get(drag.grabbedId);
+    let delta = Math.max(rawDelta, -drag.minStart);
+    let guide: number | null = null;
+    if (grabbedStart !== undefined) {
+      // Snap using the grabbed clip's edges, then move the whole selection by
+      // the same delta so multi-select spacing is preserved.
+      const snap = findSnap(
+        [grabbedStart + rawDelta, grabbedStart + rawDelta + drag.grabbedDuration],
+        new Set(drag.layerIds),
+        drag.bodyWidth / drag.duration,
+      );
+      if (snap) {
+        delta = Math.max(rawDelta + snap.delta, -drag.minStart);
+        const snappedStart = grabbedStart + delta;
+        if (
+          Math.abs(snappedStart - snap.guide) < 1e-6 ||
+          Math.abs(snappedStart + drag.grabbedDuration - snap.guide) < 1e-6
+        ) {
+          guide = snap.guide;
+        }
+      }
+    }
+    return { delta, guide };
+  }, [findSnap]);
+
   const moveLayerDrag = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
     const drag = layerDragRef.current;
     if (!drag) return;
     const dx = e.clientX - drag.startX;
     if (!drag.moved && Math.abs(dx) < 3) return;
     drag.moved = true;
-    const rawDelta = (dx / drag.bodyWidth) * drag.duration;
-    const delta = Math.max(rawDelta, -drag.minStart);
+    const { delta, guide } = computeLayerDragDelta(drag, e.clientX);
+    setSnapGuide(guide);
     setLayers(prev => prev.map(layer => {
       const original = drag.startTimes.get(layer.id);
       if (original === undefined) return layer;
@@ -1640,7 +1808,7 @@ function App() {
       return startTime === layer.startTime ? layer : { ...layer, startTime };
     }));
     e.preventDefault();
-  }, []);
+  }, [computeLayerDragDelta]);
 
   const endLayerDrag = useCallback(async (e: ReactPointerEvent<HTMLDivElement>) => {
     const drag = layerDragRef.current;
@@ -1649,14 +1817,14 @@ function App() {
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
+    setSnapGuide(null);
     if (!drag.moved) {
       if (drag.collapseOnClick) {
         applyLayerSelection([drag.collapseOnClick], drag.collapseOnClick, drag.collapseOnClick);
       }
       return;
     }
-    const rawDelta = ((e.clientX - drag.startX) / drag.bodyWidth) * drag.duration;
-    const delta = Math.max(rawDelta, -drag.minStart);
+    const { delta } = computeLayerDragDelta(drag, e.clientX);
     if (Math.abs(delta) < 1e-4) return;
     try {
       const p = await invoke<Project>("move_layers", {
@@ -1669,7 +1837,7 @@ function App() {
       flashStatus("Could not move layers");
       await refresh();
     }
-  }, [applyLayerSelection, applyProject, refresh, flashStatus]);
+  }, [computeLayerDragDelta, applyLayerSelection, applyProject, refresh, flashStatus]);
 
   const cancelLayerDrag = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
     const drag = layerDragRef.current;
@@ -1678,11 +1846,142 @@ function App() {
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
+    setSnapGuide(null);
     setLayers(prev => prev.map(layer => {
       const original = drag.startTimes.get(layer.id);
       if (original === undefined || original === layer.startTime) return layer;
       return { ...layer, startTime: original };
     }));
+  }, []);
+
+  // ── Timeline trim handles ──────────────────────────────────────────────────
+  // Edge drags change the layer's timeline start/duration (and, for media, the
+  // source offset) in one optimistic pass. Snapping reuses the same targets as
+  // clip drags.
+  const beginTrimDrag = useCallback((
+    layer: Layer,
+    edge: "start" | "end",
+    e: ReactPointerEvent<HTMLSpanElement>,
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    if (layer.locked) {
+      flashStatus("Layer is locked");
+      return;
+    }
+    const body = e.currentTarget.closest(".track-body");
+    if (!(body instanceof HTMLElement)) return;
+    setSnapGuide(null);
+    trimDragRef.current = {
+      original: layer,
+      edge,
+      startX: e.clientX,
+      bodyWidth: body.getBoundingClientRect().width || 1,
+      compDuration: duration,
+      moved: false,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  }, [duration, flashStatus]);
+
+  const computeTrimPreview = useCallback((
+    drag: TrimDragState,
+    clientX: number,
+  ): { preview: Layer; delta: number; guide: number | null } => {
+    const original = drag.original;
+    const originalEnd = original.startTime + original.duration;
+    const rawDelta = ((clientX - drag.startX) / drag.bodyWidth) * drag.compDuration;
+    const isMedia = original.layerType === "Video" || original.layerType === "Audio";
+    const sourceOffset = original.mediaOffset ?? 0;
+    const sourceLength = isMedia ? original.mediaDuration ?? null : null;
+    let edgeTime: number;
+    let minTime: number;
+    let maxTime: number;
+    if (drag.edge === "start") {
+      edgeTime = original.startTime + rawDelta;
+      // The in point cannot cross the out point, and media cannot start before
+      // its source in point.
+      minTime = isMedia ? Math.max(0, original.startTime - sourceOffset) : 0;
+      maxTime = originalEnd - MIN_LAYER_DURATION;
+    } else {
+      edgeTime = originalEnd + rawDelta;
+      minTime = original.startTime + MIN_LAYER_DURATION;
+      const sourceEnd = isMedia && sourceLength !== null
+        ? original.startTime + Math.max(0, sourceLength - sourceOffset)
+        : drag.compDuration;
+      maxTime = Math.min(drag.compDuration, sourceEnd);
+    }
+    let snap: { delta: number; guide: number } | null = null;
+    if (snapEnabled) {
+      snap = findSnap(
+        [edgeTime],
+        new Set([original.id]),
+        drag.bodyWidth / drag.compDuration,
+      );
+      if (snap) edgeTime += snap.delta;
+    }
+    edgeTime = Math.max(minTime, Math.min(maxTime, edgeTime));
+    let guide: number | null = null;
+    if (snap && Math.abs(edgeTime - snap.guide) < 1e-6) guide = snap.guide;
+    const delta = edgeTime - (drag.edge === "start" ? original.startTime : originalEnd);
+    let preview: Layer;
+    if (drag.edge === "start") {
+      preview = {
+        ...original,
+        startTime: edgeTime,
+        duration: original.duration - delta,
+        mediaOffset: isMedia ? Math.max(0, sourceOffset + delta) : original.mediaOffset,
+      };
+    } else {
+      preview = { ...original, duration: edgeTime - original.startTime };
+    }
+    return { preview, delta, guide };
+  }, [findSnap, snapEnabled]);
+
+  const moveTrimDrag = useCallback((e: ReactPointerEvent<HTMLSpanElement>) => {
+    const drag = trimDragRef.current;
+    if (!drag) return;
+    const dx = e.clientX - drag.startX;
+    if (!drag.moved && Math.abs(dx) < 3) return;
+    drag.moved = true;
+    const { preview, guide } = computeTrimPreview(drag, e.clientX);
+    setSnapGuide(guide);
+    setLayers(prev => prev.map(layer => (layer.id === preview.id ? preview : layer)));
+    e.preventDefault();
+  }, [computeTrimPreview]);
+
+  const endTrimDrag = useCallback(async (e: ReactPointerEvent<HTMLSpanElement>) => {
+    const drag = trimDragRef.current;
+    if (!drag) return;
+    trimDragRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setSnapGuide(null);
+    const { preview, delta } = computeTrimPreview(drag, e.clientX);
+    if (!drag.moved || Math.abs(delta) < 1e-4) return;
+    try {
+      const updated = await invoke<Layer>("update_layer", { layer: preview });
+      replaceLayer(updated);
+      invalidatePreview();
+      audioSigRef.current = "";
+      await refresh();
+    } catch (err) {
+      console.error(err);
+      flashStatus("Could not trim layer");
+      await refresh();
+    }
+  }, [computeTrimPreview, replaceLayer, invalidatePreview, refresh, flashStatus]);
+
+  const cancelTrimDrag = useCallback((e: ReactPointerEvent<HTMLSpanElement>) => {
+    const drag = trimDragRef.current;
+    if (!drag) return;
+    trimDragRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setSnapGuide(null);
+    setLayers(prev => prev.map(layer => (layer.id === drag.original.id ? drag.original : layer)));
   }, []);
 
   // Multi-selection shortcuts. Kept separate from the transport/file handler so
@@ -1715,7 +2014,8 @@ function App() {
       if (!mod && (e.key === "Delete" || e.key === "Backspace")) {
         if (selectedLayerIds.length > 0) {
           e.preventDefault();
-          void deleteSelectedLayers();
+          if (e.shiftKey) void rippleDeleteSelectedLayers();
+          else void deleteSelectedLayers();
         }
         return;
       }
@@ -1731,6 +2031,7 @@ function App() {
     pasteLayers,
     duplicateSelectedLayers,
     deleteSelectedLayers,
+    rippleDeleteSelectedLayers,
     clearLayerSelection,
   ]);
 
@@ -2468,6 +2769,14 @@ function App() {
           <div className="timeline-toolbar">
             <button className="tl-tool active">Layers</button>
             <button className="tl-tool" disabled>Graph Editor</button>
+            <button
+              className={`tl-tool snap-toggle ${snapEnabled ? "active" : ""}`}
+              title={snapEnabled ? "Snapping on — click to disable" : "Snapping off — click to enable"}
+              onClick={toggleSnap}
+            >
+              <IconMagnet />
+              Snap
+            </button>
             <div className="tl-spacer" />
             <div className="add-layer-wrap">
               <button
@@ -2492,6 +2801,14 @@ function App() {
                 </div>
               )}
             </div>
+            <button
+              className="tl-tool danger"
+              title={allSelectedLocked ? "Selected layers are locked" : "Ripple delete selected layers (Shift+Delete)"}
+              disabled={selectedLayerIds.length === 0 || allSelectedLocked}
+              onClick={() => { void rippleDeleteSelectedLayers(); }}
+            >
+              Ripple Delete
+            </button>
             <button
               className="tl-tool danger"
               title={allSelectedLocked ? "Selected layers are locked" : "Delete selected layers (Delete)"}
@@ -2519,6 +2836,13 @@ function App() {
                 style={{ left: `${(currentFrame / durationFrames) * 100}%` }}
               />
             </div>
+
+            {snapGuide !== null && (
+              <div
+                className="snap-guide"
+                style={{ left: `${(snapGuide / duration) * 100}%` }}
+              />
+            )}
 
             <div
               className="layer-tracks"
@@ -2626,6 +2950,26 @@ function App() {
                         <span className="clip-label" style={{ color: colors.text }}>
                           {layer.blendMode !== "Normal" ? `${layer.blendMode} · ` : ""}{layer.name}
                         </span>
+                        {!layer.locked && (
+                          <>
+                            <span
+                              className="clip-trim-handle start"
+                              title="Trim layer start"
+                              onPointerDown={e => beginTrimDrag(layer, "start", e)}
+                              onPointerMove={moveTrimDrag}
+                              onPointerUp={e => { void endTrimDrag(e); }}
+                              onPointerCancel={cancelTrimDrag}
+                            />
+                            <span
+                              className="clip-trim-handle end"
+                              title="Trim layer end"
+                              onPointerDown={e => beginTrimDrag(layer, "end", e)}
+                              onPointerMove={moveTrimDrag}
+                              onPointerUp={e => { void endTrimDrag(e); }}
+                              onPointerCancel={cancelTrimDrag}
+                            />
+                          </>
+                        )}
                       </div>
                       {kfs.map(t => (
                         <span

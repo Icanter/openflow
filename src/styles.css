@@ -359,8 +359,18 @@ body {
 .tl-tool.active { background: #00d4aa22; color: #00d4aa; border-color: #00d4aa33; }
 .tl-spacer { flex: 1; }
 .tl-tool.primary { background: #00d4aa22; color: #00d4aa; border-color: #00d4aa33; }
+.tl-tool.snap-toggle { display: inline-flex; align-items: center; gap: 4px; }
 
-.timeline-body { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+.timeline-body { flex: 1; display: flex; flex-direction: column; overflow: hidden; position: relative; }
+
+/* Snapped-edge guide, drawn over the ruler and tracks. */
+.snap-guide {
+  position: absolute; top: 0; bottom: 0; width: 1px;
+  background: #ffd166;
+  box-shadow: 0 0 5px rgba(255, 209, 102, 0.85);
+  pointer-events: none;
+  z-index: 20;
+}
 
 /* Ruler */
 .timeline-ruler {
@@ -484,6 +494,20 @@ body {
 .master-volume input[type="range"] {
   width: 72px; accent-color: #00d4aa;
 }
+.clip-trim-handle {
+  position: absolute; top: 0; bottom: 0; width: 6px;
+  background: #00d4aa;
+  border-radius: 2px;
+  cursor: ew-resize;
+  opacity: 0;
+  z-index: 2;
+  transition: opacity .1s;
+}
+.clip-trim-handle.start { left: -1px; }
+.clip-trim-handle.end { right: -1px; }
+.clip-bar:hover .clip-trim-handle,
+.layer-track.selected .clip-trim-handle { opacity: 0.55; }
+.clip-trim-handle:hover { opacity: 0.9; }
 
 /* ═══════════════════════════════════════════════════════════════════════════
    RIGHT PANEL — Properties + Effects
