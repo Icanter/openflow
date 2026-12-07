@@ -97,11 +97,24 @@ fn ensure_output_folder(path: &Path) -> Result<(), String> {
 /// dropped instead of failing the export.
 fn build_mix_clips(project: &Project) -> Vec<MixClip> {
     let mut clips = Vec::new();
+    // Solo is contextual: as soon as one audible layer is soloed, every
+    // non-soloed layer is left out of the mix.
+    let any_solo = project.layers.iter().any(|layer| {
+        layer.solo
+            && layer.visible
+            && layer.enabled
+            && layer.media_path.is_some()
+            && matches!(&layer.layer_type, LayerType::Video | LayerType::Audio)
+    });
+    let master = project.composition.master_volume.clamp(0.0, 4.0);
     for layer in &project.layers {
         if !layer.visible || !layer.enabled || layer.duration <= 0.0 {
             continue;
         }
         if !matches!(&layer.layer_type, LayerType::Video | LayerType::Audio) {
+            continue;
+        }
+        if any_solo && !layer.solo {
             continue;
         }
         // Muted or zero-volume layers contribute nothing; skip the decode.
@@ -124,7 +137,7 @@ fn build_mix_clips(project: &Project) -> Vec<MixClip> {
                 sample_rate: audio.sample_rate.max(1) as f64,
                 start,
                 end: start + layer.duration,
-                gain: gain as f32,
+                gain: (gain * master) as f32,
             }),
             Ok(_) => {}
             Err(err) => eprintln!(

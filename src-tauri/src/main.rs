@@ -6,6 +6,7 @@ use openflow_core::{
     ActiveEffect, BlendMode, EasingType, Keyframe, Layer, LayerType, Point, Project,
 };
 use openflow_gpu::compositor::render_frame_scaled;
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,6 +34,9 @@ struct AppState {
     timeline: Mutex<Timeline>,
     history: Mutex<history::History>,
     prefetch: Arc<PrefetchState>,
+    /// Waveform peaks keyed by `path|offset|duration|buckets`. Decoding a clip's
+    /// audio is expensive, so the timeline only asks once per trim window.
+    waveforms: Mutex<HashMap<String, Arc<Vec<f32>>>>,
 }
 
 /// Remember the current project state so the next edit can be undone.
@@ -322,6 +326,9 @@ fn new_project(
     *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
     clear_history(&state);
     openflow_media::decoder::clear_preview_cache();
+    if let Ok(mut cache) = state.waveforms.lock() {
+        cache.clear();
+    }
     Ok(project)
 }
 
@@ -377,6 +384,9 @@ fn load_project(path: String, state: State<AppState>) -> Result<Project, String>
     *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
     clear_history(&state);
     openflow_media::decoder::clear_preview_cache();
+    if let Ok(mut cache) = state.waveforms.lock() {
+        cache.clear();
+    }
     Ok(project)
 }
 
@@ -709,6 +719,9 @@ fn restore_autosave(app: tauri::AppHandle, state: State<AppState>) -> Result<Pro
     *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
     clear_history(&state);
     openflow_media::decoder::clear_preview_cache();
+    if let Ok(mut cache) = state.waveforms.lock() {
+        cache.clear();
+    }
     Ok(project)
 }
 
@@ -1465,6 +1478,100 @@ fn get_timeline(state: State<AppState>) -> Result<TimelineState, String> {
     })
 }
 
+/// Set the master output gain applied after the per-layer mix.
+#[tauri::command]
+fn set_master_volume(volume: f64, state: State<AppState>) -> Result<Project, String> {
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    record_history(&state, project);
+    project.composition.master_volume = volume.clamp(0.0, 4.0);
+    project.touch();
+    Ok(project.clone())
+}
+
+/// Return normalized peak amplitudes (0..1) for a layer's audio, one value per
+/// bucket, so the timeline can draw a waveform without shipping decoded audio
+/// to the frontend.
+#[tauri::command]
+async fn layer_waveform(
+    layer_id: String,
+    buckets: Option<usize>,
+    state: State<'_, AppState>,
+) -> Result<Vec<f32>, String> {
+    let buckets = buckets.unwrap_or(240).clamp(32, 2000);
+    let (path, offset, duration, cache_key) = {
+        let guard = state.project.lock().map_err(|e| e.to_string())?;
+        let project = guard.as_ref().ok_or("No project loaded")?;
+        let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+        let layer = project.layer(id).ok_or("Layer not found")?;
+        if !matches!(&layer.layer_type, LayerType::Audio | LayerType::Video) {
+            return Err("Layer has no audio".to_string());
+        }
+        let path = layer.media_path.clone().ok_or("Layer has no media")?;
+        let offset = layer.media_offset.max(0.0);
+        let duration = layer.duration.max(0.0);
+        if duration <= 0.0 {
+            return Ok(Vec::new());
+        }
+        let key = format!("{path}|{offset:.3}|{duration:.3}|{buckets}");
+        (path, offset, duration, key)
+    };
+
+    if let Ok(cache) = state.waveforms.lock() {
+        if let Some(peaks) = cache.get(&cache_key) {
+            return Ok((**peaks).clone());
+        }
+    }
+
+    let peaks = tokio::task::spawn_blocking(move || {
+        openflow_media::audio::decode_audio_file_range(
+            std::path::Path::new(&path),
+            offset,
+            duration,
+        )
+        .map(|audio| compute_peaks(&audio, buckets))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    if let Ok(mut cache) = state.waveforms.lock() {
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(cache_key, Arc::new(peaks.clone()));
+    }
+    Ok(peaks)
+}
+
+/// Reduce interleaved PCM to per-bucket peak amplitudes for waveform drawing.
+fn compute_peaks(audio: &openflow_media::audio::DecodedAudio, buckets: usize) -> Vec<f32> {
+    let channels = audio.channels.max(1);
+    let total_frames = audio.samples.len() / channels;
+    let mut peaks = vec![0f32; buckets.max(1)];
+    if total_frames == 0 {
+        return peaks;
+    }
+    let buckets = peaks.len();
+    for (bucket, peak) in peaks.iter_mut().enumerate() {
+        let from = bucket * total_frames / buckets;
+        let to = ((bucket + 1) * total_frames / buckets)
+            .max(from + 1)
+            .min(total_frames);
+        let mut amplitude = 0f32;
+        for frame in from..to {
+            let base = frame * channels;
+            for channel in 0..channels {
+                if let Some(value) = audio.samples.get(base + channel) {
+                    amplitude = amplitude.max(value.abs());
+                }
+            }
+        }
+        *peak = amplitude.min(1.0);
+    }
+    peaks
+}
+
 /// Render the current frame as a base64 PNG data URL for canvas display.
 #[tauri::command]
 async fn render_frame_command(
@@ -1755,6 +1862,7 @@ fn main() {
             timeline: Mutex::new(Timeline::new()),
             history: Mutex::new(history::History::default()),
             prefetch: Arc::new(PrefetchState::default()),
+            waveforms: Mutex::new(HashMap::new()),
         })
         .manage(export::ExportState::default())
         .manage(audio::AudioState::default())
@@ -1798,6 +1906,8 @@ fn main() {
             toggle_play,
             set_playing,
             get_timeline,
+            set_master_volume,
+            layer_waveform,
             render_frame_command,
             prefetch_preview,
             import_media,
