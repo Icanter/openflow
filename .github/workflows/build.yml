@@ -8,6 +8,27 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Only the pure library crates are tested here. `openflow-app` (src-tauri)
+  # requires the frontend bundle, Tauri resources and app environment at
+  # runtime, so it is built (not tested) by the build-windows job below.
+  # libde265 is loaded at runtime via LoadLibraryW / OPENFLOW_LIBDE265, so the
+  # DLL is not a compile-time dependency and is not built in this job; the
+  # de265 test asserts the loader reports a helpful error when it is missing.
+  test-libs:
+    name: Test library crates
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: openflow-windows
+      - name: Run library tests
+        run: cargo test -p openflow-core -p openflow-gpu -p openflow-ml -p openflow-media --lib
+
   build-windows:
     runs-on: windows-latest
     steps:
@@ -23,6 +44,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          shared-key: openflow-windows
       - name: Install frontend dependencies
         run: npm install
       - name: Build libde265 (bundled HEVC decoder)
