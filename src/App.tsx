@@ -43,6 +43,16 @@ interface Layer {
   color?: string | null;
   shapeType?: string | null;
   fill?: string | null;
+  fontFamily?: string | null;
+  bold?: boolean | null;
+  italic?: boolean | null;
+  textAlign?: string | null;
+  lineHeight?: number | null;
+  strokeColor?: string | null;
+  strokeWidth?: number | null;
+  shadowColor?: string | null;
+  shadowBlur?: number | null;
+  shadowOffset?: Point | null;
   effects?: ActiveEffect[];
 }
 interface Composition {
@@ -373,6 +383,31 @@ function normalizeShapeType(value?: string | null): string {
   const normalized = (value ?? "").trim().toLowerCase();
   return SHAPE_TYPES.some(shape => shape.value === normalized) ? normalized : "rectangle";
 }
+
+const FONT_FAMILIES = [
+  "Segoe UI",
+  "Arial",
+  "Georgia",
+  "Verdana",
+  "Times New Roman",
+  "Courier New",
+  "Consolas",
+  "Impact",
+] as const;
+
+const TEXT_ALIGNS: { value: string; label: string }[] = [
+  { value: "left", label: "Left" },
+  { value: "center", label: "Center" },
+  { value: "right", label: "Right" },
+];
+
+function normalizeTextAlign(value?: string | null): string {
+  const normalized = (value ?? "").trim().toLowerCase();
+  return TEXT_ALIGNS.some(align => align.value === normalized) ? normalized : "center";
+}
+
+const DEFAULT_FONT_FAMILY = "Segoe UI";
+const DEFAULT_LINE_HEIGHT = 1.2;
 
 const CLIP_COLORS: Record<string, { bg: string; border: string; text: string }> = {
   Video: { bg: "#243447", border: "#3a5a7a", text: "#8ab4c8" },
@@ -2741,7 +2776,21 @@ function App() {
                       />
                     </div>
                     <div className="prop-row">
-                      <span className="prop-label">Font Size</span>
+                      <span className="prop-label">Font</span>
+                      <select
+                        className="prop-select"
+                        value={selectedLayer.fontFamily ?? DEFAULT_FONT_FAMILY}
+                        disabled={selectedLayer.locked}
+                        title={selectedLayer.locked ? "Layer is locked" : "Font family"}
+                        onChange={e => updateLayerField(selectedLayer, { fontFamily: e.target.value })}
+                      >
+                        {FONT_FAMILIES.map(family => (
+                          <option key={family} value={family}>{family}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Size</span>
                       <input
                         type="number"
                         className="prop-number-input"
@@ -2757,7 +2806,64 @@ function App() {
                       />
                     </div>
                     <div className="prop-row">
-                      <span className="prop-label">Color</span>
+                      <span className="prop-label">Style</span>
+                      <div className="text-btn-group">
+                        <button
+                          type="button"
+                          className={`prop-toggle text-style-btn text-bold ${selectedLayer.bold ? "on" : ""}`}
+                          disabled={selectedLayer.locked}
+                          title={selectedLayer.locked ? "Layer is locked" : "Bold"}
+                          onClick={() => updateLayerField(selectedLayer, { bold: !selectedLayer.bold })}
+                        >
+                          B
+                        </button>
+                        <button
+                          type="button"
+                          className={`prop-toggle text-style-btn text-italic ${selectedLayer.italic ? "on" : ""}`}
+                          disabled={selectedLayer.locked}
+                          title={selectedLayer.locked ? "Layer is locked" : "Italic"}
+                          onClick={() => updateLayerField(selectedLayer, { italic: !selectedLayer.italic })}
+                        >
+                          I
+                        </button>
+                      </div>
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Align</span>
+                      <div className="text-btn-group">
+                        {TEXT_ALIGNS.map(align => (
+                          <button
+                            key={align.value}
+                            type="button"
+                            className={`prop-toggle text-style-btn ${normalizeTextAlign(selectedLayer.textAlign) === align.value ? "on" : ""}`}
+                            disabled={selectedLayer.locked}
+                            title={selectedLayer.locked ? "Layer is locked" : `Align ${align.label.toLowerCase()}`}
+                            onClick={() => updateLayerField(selectedLayer, { textAlign: align.value })}
+                          >
+                            {align.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Line Height</span>
+                      <input
+                        type="number"
+                        className="prop-number-input"
+                        min={0.5}
+                        max={4}
+                        step={0.05}
+                        value={selectedLayer.lineHeight ?? DEFAULT_LINE_HEIGHT}
+                        disabled={selectedLayer.locked}
+                        onChange={e =>
+                          updateLayerField(selectedLayer, {
+                            lineHeight: parseFloat(e.target.value) || DEFAULT_LINE_HEIGHT,
+                          }, true)
+                        }
+                      />
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Fill</span>
                       <input
                         type="color"
                         className="prop-color-input"
@@ -2765,6 +2871,97 @@ function App() {
                         disabled={selectedLayer.locked}
                         onChange={e => updateLayerField(selectedLayer, { color: e.target.value })}
                       />
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Stroke</span>
+                      <div className="text-btn-group">
+                        <input
+                          type="color"
+                          className="prop-color-input"
+                          value={selectedLayer.strokeColor ?? "#000000"}
+                          disabled={selectedLayer.locked}
+                          onChange={e => updateLayerField(selectedLayer, { strokeColor: e.target.value })}
+                        />
+                        <input
+                          type="number"
+                          className="prop-number-input text-narrow-input"
+                          min={0}
+                          max={40}
+                          step={0.5}
+                          value={selectedLayer.strokeWidth ?? 0}
+                          disabled={selectedLayer.locked}
+                          title="Stroke width"
+                          onChange={e =>
+                            updateLayerField(selectedLayer, {
+                              strokeWidth: Math.max(0, parseFloat(e.target.value) || 0),
+                            }, true)
+                          }
+                        />
+                      </div>
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Shadow</span>
+                      <div className="text-btn-group">
+                        <input
+                          type="color"
+                          className="prop-color-input"
+                          value={selectedLayer.shadowColor ?? "#000000"}
+                          disabled={selectedLayer.locked}
+                          onChange={e => updateLayerField(selectedLayer, { shadowColor: e.target.value })}
+                        />
+                        <input
+                          type="number"
+                          className="prop-number-input text-narrow-input"
+                          min={0}
+                          max={64}
+                          step={0.5}
+                          value={selectedLayer.shadowBlur ?? 0}
+                          disabled={selectedLayer.locked}
+                          title="Shadow blur"
+                          onChange={e =>
+                            updateLayerField(selectedLayer, {
+                              shadowBlur: Math.max(0, parseFloat(e.target.value) || 0),
+                            }, true)
+                          }
+                        />
+                      </div>
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Shadow Offset</span>
+                      <div className="text-btn-group">
+                        <input
+                          type="number"
+                          className="prop-number-input text-narrow-input"
+                          step={1}
+                          value={selectedLayer.shadowOffset?.x ?? 0}
+                          disabled={selectedLayer.locked}
+                          title="Shadow offset X"
+                          onChange={e =>
+                            updateLayerField(selectedLayer, {
+                              shadowOffset: {
+                                x: parseFloat(e.target.value) || 0,
+                                y: selectedLayer.shadowOffset?.y ?? 0,
+                              },
+                            }, true)
+                          }
+                        />
+                        <input
+                          type="number"
+                          className="prop-number-input text-narrow-input"
+                          step={1}
+                          value={selectedLayer.shadowOffset?.y ?? 0}
+                          disabled={selectedLayer.locked}
+                          title="Shadow offset Y"
+                          onChange={e =>
+                            updateLayerField(selectedLayer, {
+                              shadowOffset: {
+                                x: selectedLayer.shadowOffset?.x ?? 0,
+                                y: parseFloat(e.target.value) || 0,
+                              },
+                            }, true)
+                          }
+                        />
+                      </div>
                     </div>
                   </div>
                 )}
