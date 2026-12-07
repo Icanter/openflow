@@ -12,6 +12,23 @@ fn default_master_volume() -> f64 {
     1.0
 }
 
+fn default_speed() -> f64 {
+    1.0
+}
+/// Slowest and fastest playback speed a layer may use.
+pub const MIN_SPEED: f64 = 0.1;
+pub const MAX_SPEED: f64 = 8.0;
+
+/// Clamp a requested speed into the supported range, falling back to normal
+/// speed for non-finite values (e.g. a NaN that slipped in from JSON).
+pub fn clamp_speed(speed: f64) -> f64 {
+    if speed.is_finite() {
+        speed.clamp(MIN_SPEED, MAX_SPEED)
+    } else {
+        1.0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Point {
     pub x: f64,
@@ -104,6 +121,11 @@ pub struct Layer {
     /// Audition flag. When any layer is soloed, only soloed layers are mixed.
     #[serde(default)]
     pub solo: bool,
+    /// Playback speed / time-remap factor. `1.0` is normal speed. Values are
+    /// clamped to `0.1..=8.0` when read. Audio is resampled by the mixer, so
+    /// changing the speed also shifts pitch (expected for this editor).
+    #[serde(default = "default_speed")]
+    pub speed: f64,
     pub text_content: Option<String>,
     pub font_size: Option<f64>,
     pub color: Option<String>,
@@ -140,6 +162,7 @@ impl Layer {
             volume: default_volume(),
             muted: false,
             solo: false,
+            speed: default_speed(),
             text_content: None,
             font_size: None,
             color: None,
@@ -158,9 +181,53 @@ impl Layer {
     ///
     /// The local playhead is clamped to the layer's on-timeline window so
     /// callers never read before the source in point or past its out point.
+    /// Playback speed stretches timeline time into source time, so one second
+    /// of timeline consumes `speed` seconds of the source.
     pub fn source_time_at(&self, timeline_time: f64) -> f64 {
+        self.source_time(timeline_time)
+    }
+
+    /// Map a timeline time into the source: `media_offset + (t - start) * speed`.
+    ///
+    /// `t` is clamped to the layer's window and the result is clamped to the
+    /// known source length when `media_duration` is set, so a decode request can
+    /// never run past the end of the file.
+    pub fn source_time(&self, timeline_time: f64) -> f64 {
         let local = (timeline_time - self.start_time).clamp(0.0, self.duration.max(0.0));
-        self.media_offset.max(0.0) + local
+        self.source_time_from_local(local)
+    }
+
+    /// Map a local offset from the layer's in point into source time.
+    ///
+    /// `source = media_offset + local * speed`, with `local` clamped to the
+    /// layer's duration and the result clamped to the known source length.
+    pub fn source_time_from_local(&self, local_seconds: f64) -> f64 {
+        let local = local_seconds.clamp(0.0, self.duration.max(0.0));
+        let source = self.media_offset.max(0.0) + local * self.effective_speed();
+        match self.media_duration.filter(|seconds| *seconds > 0.0) {
+            // Stay strictly inside the source so the decoder keeps a frame.
+            Some(length) => source.min((length - 1e-6).max(0.0)),
+            None => source,
+        }
+    }
+
+    /// Speed clamped to the supported range.
+    pub fn effective_speed(&self) -> f64 {
+        clamp_speed(self.speed)
+    }
+
+    /// Source range `(in, out)` consumed by this layer.
+    ///
+    /// The layer occupies `duration` seconds on the timeline but consumes
+    /// `duration * speed` seconds of the source. The out point is clamped to
+    /// `media_duration` when it is known.
+    pub fn source_span(&self) -> (f64, f64) {
+        let start = self.media_offset.max(0.0);
+        let mut end = start + self.duration.max(0.0) * self.effective_speed();
+        if let Some(length) = self.media_duration.filter(|seconds| *seconds > 0.0) {
+            end = end.min(length);
+        }
+        (start, end)
     }
 
     /// Audio gain after muting, clamped to a sane mixer range.
@@ -347,12 +414,51 @@ mod tests {
         old.remove("mediaDuration");
         old.remove("volume");
         old.remove("muted");
+        old.remove("speed");
         old.remove("effects");
         let parsed: Layer = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
         assert_eq!(parsed.media_offset, 0.0);
         assert_eq!(parsed.media_duration, None);
         assert_eq!(parsed.volume, 1.0);
+        assert_eq!(parsed.speed, 1.0);
         assert!(!parsed.muted);
         assert!(parsed.effects.is_empty());
+    }
+
+    #[test]
+    fn speed_maps_timeline_time_into_source() {
+        let mut layer = video_layer();
+        layer.speed = 2.0;
+        // Two seconds of timeline consume four seconds of source.
+        assert_eq!(layer.source_time_at(1.0), 2.0);
+        assert_eq!(layer.source_time_at(2.0), 4.0);
+        assert_eq!(layer.source_time_at(3.5), 7.0);
+        // Past the layer out point the playhead is clamped to the last frame.
+        assert_eq!(layer.source_time_at(20.0), 12.0);
+
+        // Slower speeds consume less source per timeline second.
+        layer.speed = 0.5;
+        assert_eq!(layer.source_time_at(3.0), 3.0);
+
+        // Speeds outside the supported range are clamped.
+        layer.speed = 100.0;
+        assert_eq!(layer.effective_speed(), MAX_SPEED);
+        layer.speed = 0.0;
+        assert_eq!(layer.effective_speed(), MIN_SPEED);
+    }
+
+    #[test]
+    fn source_span_scales_with_speed_and_source_length() {
+        let mut layer = video_layer();
+        layer.media_offset = 1.0;
+        layer.duration = 2.0;
+        layer.speed = 2.0;
+        assert_eq!(layer.source_span(), (1.0, 5.0));
+
+        // The span never runs past the known source length.
+        layer.media_duration = Some(4.0);
+        assert_eq!(layer.source_span(), (1.0, 4.0));
+        // The mapped source time is clamped to the same length.
+        assert!((layer.source_time_at(10.0) - (4.0 - 1e-6)).abs() < 1e-9);
     }
 }

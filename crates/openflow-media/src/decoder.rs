@@ -44,6 +44,10 @@ struct CacheEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct VideoCacheKey {
     path: PathBuf,
+    /// Mapped **source** timestamp, not timeline time. Callers apply the
+    /// layer's speed before asking for a frame, so the speed is already baked
+    /// into this key and two layers sharing a source frame can share the cache
+    /// entry.
     time_ms: i64,
     width: u32,
 }

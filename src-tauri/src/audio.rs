@@ -19,6 +19,8 @@ struct Clip {
     start: f64,
     end: f64,
     gain: f32,
+    /// Source seconds consumed per timeline second. `1.0` is normal speed.
+    speed: f64,
 }
 
 struct MixState {
@@ -248,8 +250,15 @@ fn mix(clips: &[Clip], time: f64) -> (f32, f32) {
         }
         let channels = clip.channels.max(1);
         // The decoded buffer already begins at the source in point, so the
-        // local timeline position maps straight into it.
-        let source = (time - clip.start) * clip.sample_rate;
+        // local timeline position maps straight into it. Speed advances the
+        // read head faster or slower; linear interpolation resamples, which
+        // also shifts pitch (expected for this editor).
+        let speed = if clip.speed.is_finite() {
+            clip.speed.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+        let source = (time - clip.start) * speed * clip.sample_rate;
         let index = source.floor() as usize;
         let frac = (source - index as f64) as f32;
         let total_frames = clip.samples.len() / channels;
@@ -287,9 +296,21 @@ pub struct AudioClipSpec {
     pub offset: f64,
     #[serde(default = "default_gain")]
     pub gain: f64,
+    /// Playback speed: `duration` timeline seconds consume `duration * speed`
+    /// seconds of source. Older callers omit this and get normal speed.
+    #[serde(default = "default_speed")]
+    pub speed: f64,
+    /// Full source length when known, used to clamp the decode window so the
+    /// mixer never asks for samples past the end of the file.
+    #[serde(default)]
+    pub source_duration: Option<f64>,
 }
 
 fn default_gain() -> f64 {
+    1.0
+}
+
+fn default_speed() -> f64 {
     1.0
 }
 
@@ -302,7 +323,22 @@ fn decode_clips(specs: Vec<AudioClipSpec>) -> Vec<Clip> {
         let path = std::path::PathBuf::from(&spec.path);
         // Only the trimmed window is needed, starting at the source in point.
         let offset = spec.offset.max(0.0);
-        let max_seconds = spec.duration.max(0.1);
+        let speed = if spec.speed.is_finite() {
+            spec.speed.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+        // Speed stretches the consumed source window. Clamp it to the known
+        // source length so we never request beyond `media_duration`.
+        let wanted = spec.duration.max(0.0) * speed;
+        let available = match spec.source_duration.filter(|seconds| *seconds > 0.0) {
+            Some(length) => (length - offset).max(0.0),
+            None => wanted,
+        };
+        let max_seconds = wanted.min(available);
+        if max_seconds <= 0.0 {
+            continue;
+        }
         match openflow_media::audio::decode_audio_file_range(&path, offset, max_seconds) {
             Ok(audio) if !audio.samples.is_empty() => clips.push(Clip {
                 samples: audio.samples,
@@ -311,6 +347,7 @@ fn decode_clips(specs: Vec<AudioClipSpec>) -> Vec<Clip> {
                 start: spec.start.max(0.0),
                 end: spec.start.max(0.0) + spec.duration,
                 gain: spec.gain.clamp(0.0, 4.0) as f32,
+                speed,
             }),
             Ok(_) => {}
             Err(err) => eprintln!("audio: could not decode {}: {err}", spec.path),
