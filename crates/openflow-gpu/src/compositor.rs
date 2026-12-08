@@ -255,35 +255,109 @@ fn draw_layer(
             // Render real glyphs when a system font is available. Text is
             // rasterized at the layer's effective on-screen size (font size
             // scaled by layer scale and output resolution) so exported
-            // frames stay sharp at any composition size.
+            // frames stay sharp at any composition size. Styling (alignment,
+            // weight, outline, shadow) is baked into the RGBA block so the
+            // preview and export share exactly the same pixels.
             let content = layer.text_content.as_deref().unwrap_or("");
             let base_px = layer.font_size.unwrap_or(72.0).max(4.0);
             let resolution = h as f64 / comp_h;
             let px = (base_px * sy * resolution) as f32;
-            let drew_text = match crate::text::layout_mask(content, px) {
-                Some(mask) => {
-                    let rgba = crate::text::tint(
-                        &mask,
-                        to_u8(text_color.0),
-                        to_u8(text_color.1),
-                        to_u8(text_color.2),
-                    );
+            // Widths inside the mask are at the vertical resolution; the
+            // horizontal stretch is applied when the block is drawn.
+            let box_width = (layer.width * sy * resolution).max(0.0) as f32;
+            let fill_rgb = (
+                to_u8(text_color.0),
+                to_u8(text_color.1),
+                to_u8(text_color.2),
+            );
+
+            let stroke_width = layer.stroke_width.unwrap_or(0.0).max(0.0) * sy * resolution;
+            let stroke = if stroke_width > 0.0 {
+                let color = layer
+                    .stroke_color
+                    .as_deref()
+                    .and_then(hex_color)
+                    .unwrap_or((0.0, 0.0, 0.0));
+                Some((
+                    (to_u8(color.0), to_u8(color.1), to_u8(color.2)),
+                    stroke_width as f32,
+                ))
+            } else {
+                None
+            };
+
+            let shadow_blur = layer.shadow_blur.unwrap_or(0.0).max(0.0) * sy * resolution;
+            let (shadow_dx, shadow_dy) = layer
+                .shadow_offset
+                .as_ref()
+                .map(|offset| (offset.x * sy * resolution, offset.y * sy * resolution))
+                .unwrap_or((0.0, 0.0));
+            let shadow_color = layer
+                .shadow_color
+                .as_deref()
+                .and_then(hex_color)
+                .unwrap_or((0.0, 0.0, 0.0));
+            let shadow = if shadow_blur > 0.0 || shadow_dx != 0.0 || shadow_dy != 0.0 {
+                Some((
+                    (
+                        to_u8(shadow_color.0),
+                        to_u8(shadow_color.1),
+                        to_u8(shadow_color.2),
+                    ),
+                    shadow_blur as f32,
+                    shadow_dx as f32,
+                    shadow_dy as f32,
+                ))
+            } else {
+                None
+            };
+
+            let align = crate::text::TextAlign::parse(layer.text_align.as_deref());
+            let options = crate::text::TextOptions {
+                text: content,
+                family: layer.font_family.as_deref(),
+                px,
+                align,
+                line_height: layer.line_height,
+                bold: layer.bold,
+                italic: layer.italic,
+                box_width,
+                fill: fill_rgb,
+                stroke,
+                shadow,
+            };
+
+            let drew_text = match crate::text::render_text(&options) {
+                Some(image) => {
                     // The mask is rasterized at the scaled height, so only
                     // the X/Y scale ratio still needs applying.
                     let stretch_x = sx / sy.max(0.0001);
+                    // Left/right alignment is relative to the layer box. The
+                    // mask is centred on the layer, so shift it by the
+                    // difference between the aligned block and the box.
+                    let block_width = image.block_width as f64;
+                    let delta = match align {
+                        crate::text::TextAlign::Left => {
+                            (block_width - box_width as f64) * stretch_x / 2.0
+                        }
+                        crate::text::TextAlign::Right => {
+                            (box_width as f64 - block_width) * stretch_x / 2.0
+                        }
+                        crate::text::TextAlign::Center => 0.0,
+                    };
                     draw_rgba_block(
                         buf,
                         w,
                         h,
-                        cx,
+                        cx + delta,
                         cy,
-                        mask.width as f64 * stretch_x / 2.0,
-                        mask.height as f64 / 2.0,
+                        image.width as f64 * stretch_x / 2.0,
+                        image.height as f64 / 2.0,
                         angle,
                         alpha,
-                        mask.width,
-                        mask.height,
-                        &rgba,
+                        image.width,
+                        image.height,
+                        &image.rgba,
                     );
                     true
                 }

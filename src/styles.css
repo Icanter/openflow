@@ -593,6 +593,12 @@ body {
   width: 48px; height: 20px; padding: 1px 2px; background: #1e1e1e;
   border: 1px solid #3e3e42; border-radius: 4px; cursor: pointer;
 }
+/* Text styling controls */
+.text-btn-group { display: flex; align-items: center; gap: 4px; }
+.text-style-btn { min-width: 30px; padding: 3px 7px; }
+.text-bold { font-weight: 700; }
+.text-italic { font-style: italic; }
+.text-narrow-input { width: 58px; }
 .kf-dot {
   width: 7px; height: 7px;
   background: #00d4aa;

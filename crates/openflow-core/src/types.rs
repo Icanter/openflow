@@ -12,6 +12,14 @@ fn default_master_volume() -> f64 {
     1.0
 }
 
+/// UI default for text layers. The renderer falls back to its bundled /
+/// system font when this family cannot be resolved.
+pub const DEFAULT_FONT_FAMILY: &str = "Segoe UI";
+/// UI default horizontal alignment for text layers.
+pub const DEFAULT_TEXT_ALIGN: &str = "center";
+/// UI default line-height multiplier for text layers.
+pub const DEFAULT_LINE_HEIGHT: f64 = 1.2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Point {
     pub x: f64,
@@ -109,6 +117,39 @@ pub struct Layer {
     pub color: Option<String>,
     pub shape_type: Option<String>,
     pub fill: Option<String>,
+    /// Font family used to rasterize text layers. `None` keeps the renderer's
+    /// historical default so older projects load unchanged.
+    #[serde(default)]
+    pub font_family: Option<String>,
+    /// Synthetic bold weight for text layers.
+    #[serde(default)]
+    pub bold: bool,
+    /// Synthetic italic (shear) for text layers.
+    #[serde(default)]
+    pub italic: bool,
+    /// `"left"`, `"center"`, or `"right"`. `None` keeps the legacy centred
+    /// layout.
+    #[serde(default)]
+    pub text_align: Option<String>,
+    /// Line-height multiplier relative to the font size. `None` keeps the
+    /// font's natural line spacing.
+    #[serde(default)]
+    pub line_height: Option<f64>,
+    /// Outline colour for text. Only used when `stroke_width > 0`.
+    #[serde(default)]
+    pub stroke_color: Option<String>,
+    /// Outline thickness in composition pixels; `0`/`None` disables it.
+    #[serde(default)]
+    pub stroke_width: Option<f64>,
+    /// Drop-shadow colour for text.
+    #[serde(default)]
+    pub shadow_color: Option<String>,
+    /// Drop-shadow blur radius in composition pixels.
+    #[serde(default)]
+    pub shadow_blur: Option<f64>,
+    /// Drop-shadow offset in composition pixels.
+    #[serde(default)]
+    pub shadow_offset: Option<Point>,
     /// Effects that apply to this layer only. Older projects without this
     /// field load with an empty list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -145,6 +186,16 @@ impl Layer {
             color: None,
             shape_type: None,
             fill: None,
+            font_family: None,
+            bold: false,
+            italic: false,
+            text_align: None,
+            line_height: None,
+            stroke_color: None,
+            stroke_width: None,
+            shadow_color: None,
+            shadow_blur: None,
+            shadow_offset: None,
             effects: Vec::new(),
         }
     }
@@ -354,5 +405,38 @@ mod tests {
         assert_eq!(parsed.volume, 1.0);
         assert!(!parsed.muted);
         assert!(parsed.effects.is_empty());
+    }
+
+    #[test]
+    fn old_layer_json_defaults_text_style_fields() {
+        let layer = Layer::new("Title", LayerType::Text);
+        let json = serde_json::to_value(&layer).unwrap();
+        // Remove every styling field so the JSON matches a pre-styling project.
+        let mut old = json.as_object().unwrap().clone();
+        for key in [
+            "fontFamily",
+            "bold",
+            "italic",
+            "textAlign",
+            "lineHeight",
+            "strokeColor",
+            "strokeWidth",
+            "shadowColor",
+            "shadowBlur",
+            "shadowOffset",
+        ] {
+            old.remove(key);
+        }
+        let parsed: Layer = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
+        assert_eq!(parsed.font_family, None);
+        assert!(!parsed.bold);
+        assert!(!parsed.italic);
+        assert_eq!(parsed.text_align, None);
+        assert_eq!(parsed.line_height, None);
+        assert_eq!(parsed.stroke_color, None);
+        assert_eq!(parsed.stroke_width, None);
+        assert_eq!(parsed.shadow_color, None);
+        assert_eq!(parsed.shadow_blur, None);
+        assert!(parsed.shadow_offset.is_none());
     }
 }
