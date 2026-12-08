@@ -16,13 +16,16 @@ pub struct MixClip {
     pub start: f64,
     pub end: f64,
     pub gain: f32,
+    /// Source seconds consumed per timeline second. `1.0` is normal speed.
+    pub speed: f64,
 }
 
 /// Mix every clip covering `time` into a stereo pair.
 ///
 /// Mirrors the preview mixer: a clip is silent outside `[start, end)`, linear
-/// interpolation resamples the source to the timeline, mono sources feed both
-/// channels, and the summed result is clamped to `[-1.0, 1.0]`.
+/// interpolation resamples the source to the timeline (advancing `speed` source
+/// seconds per timeline second), mono sources feed both channels, and the
+/// summed result is clamped to `[-1.0, 1.0]`.
 pub fn mix_at(clips: &[MixClip], time: f64) -> (f32, f32) {
     let mut left = 0.0f32;
     let mut right = 0.0f32;
@@ -31,7 +34,12 @@ pub fn mix_at(clips: &[MixClip], time: f64) -> (f32, f32) {
             continue;
         }
         let channels = clip.channels.max(1);
-        let source = (time - clip.start) * clip.sample_rate;
+        let speed = if clip.speed.is_finite() {
+            clip.speed.clamp(0.1, 8.0)
+        } else {
+            1.0
+        };
+        let source = (time - clip.start) * speed * clip.sample_rate;
         let index = source.floor() as usize;
         let frac = (source - index as f64) as f32;
         let total_frames = clip.samples.len() / channels;
@@ -102,6 +110,7 @@ mod tests {
             start,
             end,
             gain: 1.0,
+            speed: 1.0,
         }
     }
 
@@ -129,5 +138,24 @@ mod tests {
         let (left, _) = mix_at(&clips, 0.25);
         assert!(left.abs() > 0.4);
         assert!(left <= 1.0);
+    }
+
+    #[test]
+    fn speed_advances_the_source_faster() {
+        // Mono ramp at 10 Hz; sample `i` has value `i * 0.01`.
+        let sample_rate = 10.0;
+        let samples: Vec<f32> = (0..40).map(|i| i as f32 * 0.01).collect();
+        let clip = MixClip {
+            samples,
+            channels: 1,
+            sample_rate,
+            start: 0.0,
+            end: 2.0,
+            gain: 1.0,
+            speed: 2.0,
+        };
+        // Half a timeline second consumes one source second (frame 10).
+        let (left, _) = mix_at(&[clip], 0.5);
+        assert!((left - 0.1).abs() < 1e-4);
     }
 }

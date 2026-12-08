@@ -128,9 +128,19 @@ fn build_mix_clips(project: &Project) -> Vec<MixClip> {
         let path = PathBuf::from(raw);
         let start = layer.start_time.max(0.0);
         // Only the trimmed source window is needed; the decoded buffer starts
-        // at the layer's source in point, matching the preview mixer.
+        // at the layer's source in point, matching the preview mixer. Speed
+        // stretches the consumed window: `duration` timeline seconds play
+        // `duration * speed` source seconds.
         let offset = layer.media_offset.max(0.0);
-        match decode_audio_file_range(&path, offset, layer.duration) {
+        let speed = layer.effective_speed();
+        // `source_span` already clamps the out point to `media_duration`, so
+        // the decode window never runs past the end of the source.
+        let (_, source_end) = layer.source_span();
+        let max_seconds = (source_end - offset).max(0.0);
+        if max_seconds <= 0.0 {
+            continue;
+        }
+        match decode_audio_file_range(&path, offset, max_seconds) {
             Ok(audio) if !audio.samples.is_empty() => clips.push(MixClip {
                 samples: audio.samples,
                 channels: audio.channels.max(1),
@@ -138,6 +148,7 @@ fn build_mix_clips(project: &Project) -> Vec<MixClip> {
                 start,
                 end: start + layer.duration,
                 gain: (gain * master) as f32,
+                speed,
             }),
             Ok(_) => {}
             Err(err) => eprintln!(

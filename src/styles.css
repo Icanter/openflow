@@ -588,6 +588,17 @@ body {
 }
 .prop-toggle:hover { border-color: #555; color: #ccc; }
 .prop-toggle.on { border-color: #00d4aa; color: #00d4aa; }
+.prop-preset-row {
+  display: flex; gap: 4px; padding: 0 6px 6px; flex-wrap: wrap;
+}
+.prop-preset {
+  flex: 1 1 0; min-width: 0; padding: 3px 4px; font-size: 10px;
+  background: #1e1e1e; border: 1px solid #3e3e42; border-radius: 4px;
+  color: #999; cursor: pointer; font-variant-numeric: tabular-nums;
+}
+.prop-preset:hover:not(:disabled) { border-color: #555; color: #ccc; }
+.prop-preset.on { border-color: #00d4aa; color: #00d4aa; }
+.prop-preset:disabled { opacity: 0.4; cursor: not-allowed; }
 .prop-number-input:focus { border-color: #00d4aa; }
 .prop-color-input {
   width: 48px; height: 20px; padding: 1px 2px; background: #1e1e1e;

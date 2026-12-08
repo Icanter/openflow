@@ -38,6 +38,7 @@ interface Layer {
   volume?: number | null;
   muted?: boolean | null;
   solo?: boolean | null;
+  speed?: number | null;
   textContent?: string | null;
   fontSize?: number | null;
   color?: string | null;
@@ -98,6 +99,8 @@ interface AudioClipSpec {
   duration: number;
   offset: number;
   gain: number;
+  speed: number;
+  sourceDuration: number | null;
 }
 interface EvaluatedTransform {
   x: number; y: number;
@@ -118,6 +121,16 @@ const EASING_OPTIONS = [
   "EaseInElastic", "EaseOutElastic", "EaseInOutElastic",
   "EaseInBounce", "EaseOutBounce", "EaseInOutBounce",
 ] as const;
+
+// Per-layer playback speed range, mirrored by `openflow-core`.
+const MIN_SPEED = 0.1;
+const MAX_SPEED = 8.0;
+const SPEED_PRESETS = [0.25, 0.5, 1, 2, 4] as const;
+
+function clampSpeed(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  return Math.min(MAX_SPEED, Math.max(MIN_SPEED, value));
+}
 
 interface KeyframePatch {
   x?: number;
@@ -546,6 +559,12 @@ function App() {
     field: "in" | "out";
     value: string;
   } | null>(null);
+  // Same idea for the speed input: let the user type "0.5" without the field
+  // snapping to a clamped value after the first character.
+  const [speedDraft, setSpeedDraft] = useState<{
+    layerId: string;
+    value: string;
+  } | null>(null);
 
   // ── Export / render queue ──────────────────────────────────────────────────
   const [exportOpen, setExportOpen] = useState(false);
@@ -597,9 +616,14 @@ function App() {
   const activeEffects = effectScope === "layer"
     ? (selectedLayer?.effects ?? [])
     : (project?.effects ?? []);
-  // Source trim window shown in the properties panel.
+  // Source trim window shown in the properties panel. The out point follows
+  // the speed: `duration` timeline seconds consume `duration * speed` source
+  // seconds.
   const sourceIn = selectedLayer?.mediaOffset ?? 0;
-  const sourceOut = sourceIn + (selectedLayer?.duration ?? 0);
+  const sourceOut = Math.min(
+    sourceIn + (selectedLayer?.duration ?? 0) * clampSpeed(selectedLayer?.speed ?? 1),
+    selectedLayer?.mediaDuration ?? Number.POSITIVE_INFINITY,
+  );
 
   // Layer scope only makes sense while at least one layer is selected.
   useEffect(() => {
@@ -621,6 +645,8 @@ function App() {
     id: string;
     volume?: number;
     muted?: boolean;
+    speed?: number;
+    duration?: number;
   }): AudioClipSpec[] => {
     const clips: AudioClipSpec[] = [];
     // Solo is contextual: as soon as one audible layer is soloed, every
@@ -642,12 +668,20 @@ function App() {
         ? override.muted
         : layer.muted ?? false;
       const soloed = !anySolo || !!layer.solo;
+      const speed = override?.id === layer.id && override.speed !== undefined
+        ? override.speed
+        : clampSpeed(layer.speed ?? 1);
+      const duration = override?.id === layer.id && override.duration !== undefined
+        ? override.duration
+        : layer.duration;
       clips.push({
         path: layer.mediaPath,
         start: layer.startTime,
-        duration: layer.duration,
+        duration,
         offset: layer.mediaOffset ?? 0,
         gain: muted || !soloed ? 0 : Math.max(0, Math.min(4, volume)) * master,
+        speed,
+        sourceDuration: layer.mediaDuration ?? null,
       });
     }
     return clips;
@@ -1057,7 +1091,7 @@ function App() {
         const clips = buildAudioClips();
         // Gain is deliberately excluded: a volume change must not force a
         // re-decode of every clip.
-        const sig = JSON.stringify(clips.map(c => [c.path, c.start, c.duration, c.offset]));
+        const sig = JSON.stringify(clips.map(c => [c.path, c.start, c.duration, c.offset, c.speed]));
         if (sig !== audioSigRef.current) {
           await invoke("audio_sync", { clips });
           audioSigRef.current = sig;
@@ -2124,6 +2158,44 @@ function App() {
     invoke("set_master_volume", { volume }).catch(console.error);
   }, []);
 
+  // ── Playback speed ─────────────────────────────────────────────────────────
+  // Changing the speed keeps the timeline duration where possible, but the
+  // consumed source window is `duration * speed`. When that would run past the
+  // media, shorten the clip so it never asks for samples past the source end.
+  const setLayerSpeed = useCallback((layer: Layer, rawSpeed: number) => {
+    if (layer.locked) {
+      flashStatus("Layer is locked");
+      return;
+    }
+    if (!Number.isFinite(rawSpeed)) return;
+    const speed = clampSpeed(rawSpeed);
+    let nextDuration = layer.duration;
+    let message = "";
+    const sourceLength = layer.mediaDuration ?? null;
+    const offset = layer.mediaOffset ?? 0;
+    if (sourceLength !== null && sourceLength > 0) {
+      const available = Math.max(0, sourceLength - offset);
+      if (nextDuration * speed > available + 1e-9) {
+        nextDuration = Math.max(0.05, available / speed);
+        message = `Speed ${round(speed, 2)}x — clip shortened to ${round(nextDuration, 2)}s to fit source`;
+      }
+    }
+
+    updateLayerField(layer, { speed, duration: nextDuration });
+    // The mapped source timestamp changed, so cached frames and decoded audio
+    // are stale. Re-sync the mixer if playback is running.
+    invalidatePreview();
+    audioSigRef.current = "";
+    if (playingRef.current) {
+      const clips = buildAudioClips({ id: layer.id, speed, duration: nextDuration });
+      const sig = JSON.stringify(clips.map(c => [c.path, c.start, c.duration, c.offset, c.speed]));
+      invoke("audio_sync", { clips })
+        .then(() => { audioSigRef.current = sig; })
+        .catch(() => {});
+    }
+    if (message) flashStatus(message);
+  }, [updateLayerField, invalidatePreview, buildAudioClips, flashStatus]);
+
   // ── Source trimming ────────────────────────────────────────────────────────
   // Move the source in/out window of a media layer. The backend clamps the
   // request to the source length and returns the updated layer.
@@ -2154,23 +2226,26 @@ function App() {
   // Changing the source in point keeps the current out point where possible.
   const trimSourceIn = useCallback((layer: Layer, value: number) => {
     if (!Number.isFinite(value)) return;
+    const speed = clampSpeed(layer.speed ?? 1);
     const sourceLength = layer.mediaDuration ?? null;
-    const currentOut = (layer.mediaOffset ?? 0) + layer.duration;
+    const currentOut = (layer.mediaOffset ?? 0) + layer.duration * speed;
     let offset = Math.max(0, value);
-    if (sourceLength !== null) offset = Math.min(offset, Math.max(0, sourceLength - 0.05));
-    let out = Math.max(currentOut, offset + 0.05);
+    if (sourceLength !== null) offset = Math.min(offset, Math.max(0, sourceLength - 0.05 * speed));
+    let out = Math.max(currentOut, offset + 0.05 * speed);
     if (sourceLength !== null) out = Math.min(out, sourceLength);
-    void setLayerTrim(layer, offset, Math.max(0.05, out - offset));
+    // `duration` is timeline seconds; the source window is `duration * speed`.
+    void setLayerTrim(layer, offset, Math.max(0.05, (out - offset) / speed));
   }, [setLayerTrim]);
 
   const trimSourceOut = useCallback((layer: Layer, value: number) => {
     if (!Number.isFinite(value)) return;
+    const speed = clampSpeed(layer.speed ?? 1);
     const sourceLength = layer.mediaDuration ?? null;
     const offset = layer.mediaOffset ?? 0;
     let out = Math.max(0, value);
     if (sourceLength !== null) out = Math.min(out, sourceLength);
-    out = Math.max(out, offset + 0.05);
-    void setLayerTrim(layer, offset, out - offset);
+    out = Math.max(out, offset + 0.05 * speed);
+    void setLayerTrim(layer, offset, (out - offset) / speed);
   }, [setLayerTrim]);
 
   const trimFieldValue = (layerId: string, field: "in" | "out", current: number): string => {
@@ -3306,6 +3381,79 @@ function App() {
                           }
                         />
                       </div>
+                    </div>
+                  </div>
+                )}
+
+                {(selectedLayer.layerType === "Video" || selectedLayer.layerType === "Audio") && (
+                  <div className="prop-section">
+                    <div className="prop-section-title">Playback</div>
+                    <div className="prop-row">
+                      <span className="prop-label">Speed</span>
+                      <input
+                        type="number"
+                        className="prop-number-input"
+                        min={MIN_SPEED}
+                        max={MAX_SPEED}
+                        step={0.05}
+                        value={
+                          speedDraft && speedDraft.layerId === selectedLayer.id
+                            ? speedDraft.value
+                            : String(round(clampSpeed(selectedLayer.speed ?? 1), 2))
+                        }
+                        disabled={selectedLayer.locked}
+                        title={selectedLayer.locked ? "Layer is locked" : "Playback speed"}
+                        onChange={e =>
+                          setSpeedDraft({ layerId: selectedLayer.id, value: e.target.value })
+                        }
+                        onBlur={() => {
+                          const draft = speedDraft;
+                          setSpeedDraft(null);
+                          if (!draft || draft.layerId !== selectedLayer.id) return;
+                          const value = parseFloat(draft.value);
+                          if (Number.isFinite(value)) setLayerSpeed(selectedLayer, value);
+                        }}
+                        onKeyDown={e => {
+                          if (e.key === "Enter") e.currentTarget.blur();
+                        }}
+                      />
+                    </div>
+                    <div className="prop-preset-row">
+                      {SPEED_PRESETS.map(preset => {
+                        const active =
+                          Math.abs(clampSpeed(selectedLayer.speed ?? 1) - preset) < 1e-6;
+                        return (
+                          <button
+                            key={preset}
+                            className={`prop-preset ${active ? "on" : ""}`}
+                            disabled={selectedLayer.locked}
+                            title={
+                              selectedLayer.locked
+                                ? "Layer is locked"
+                                : `Set speed to ${preset}x`
+                            }
+                            onClick={() => {
+                              setSpeedDraft(null);
+                              setLayerSpeed(selectedLayer, preset);
+                            }}
+                          >
+                            {preset}x
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Source Range</span>
+                      <span className="prop-value">
+                        {`${round(selectedLayer.mediaOffset ?? 0, 2)}s–${round(
+                          Math.min(
+                            (selectedLayer.mediaOffset ?? 0) +
+                              selectedLayer.duration * clampSpeed(selectedLayer.speed ?? 1),
+                            selectedLayer.mediaDuration ?? Number.POSITIVE_INFINITY,
+                          ),
+                          2,
+                        )}s of source`}
+                      </span>
                     </div>
                   </div>
                 )}

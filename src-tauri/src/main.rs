@@ -816,7 +816,7 @@ fn add_layer(spec: NewLayerSpec, state: State<AppState>) -> Result<Layer, String
 }
 
 #[tauri::command]
-fn update_layer(layer: Layer, state: State<AppState>) -> Result<Layer, String> {
+fn update_layer(mut layer: Layer, state: State<AppState>) -> Result<Layer, String> {
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
     let existing = project
@@ -827,6 +827,9 @@ fn update_layer(layer: Layer, state: State<AppState>) -> Result<Layer, String> {
     if existing.locked && layer.locked {
         return Err("Layer is locked".to_string());
     }
+    // Keep stored speeds inside the supported range even when a caller skips
+    // the frontend clamp.
+    layer.speed = openflow_core::clamp_speed(layer.speed);
     record_history(&state, project);
     let slot = project
         .layer_mut(layer.id)
@@ -859,9 +862,14 @@ fn set_layer_trim(
     let layer = project
         .layer_mut(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
-    let (offset, duration) = Layer::clamp_trim(offset, duration, layer.media_duration);
+    // `duration` is timeline time but the clamp works in source seconds, so
+    // scale by the playback speed before and after. At speed 1.0 this is the
+    // original trim behaviour.
+    let speed = layer.effective_speed();
+    let (offset, source_duration) =
+        Layer::clamp_trim(offset, duration * speed, layer.media_duration);
     layer.media_offset = offset;
-    layer.duration = duration;
+    layer.duration = source_duration / speed;
     let layer = layer.clone();
     project.touch();
     Ok(layer)
@@ -1700,7 +1708,7 @@ fn prefetch_preview(
                     let Some(path) = layer.media_path.as_deref() else {
                         continue;
                     };
-                    let source = (time - layer.start_time) + layer.media_offset.max(0.0);
+                    let source = layer.source_time_at(time);
                     if source < 0.0 {
                         continue;
                     }

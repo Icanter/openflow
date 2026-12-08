@@ -395,8 +395,9 @@ fn draw_layer(
         }
         LayerType::Video | LayerType::Image => {
             let is_video = matches!(layer.layer_type, LayerType::Video);
-            // Video playback starts at the layer's source in point.
-            let source_time = elapsed + layer.media_offset.max(0.0);
+            // Video playback starts at the layer's source in point and advances
+            // `speed` source seconds per timeline second.
+            let source_time = layer.source_time_from_local(elapsed);
             let decoded = layer.media_path.as_deref().map(Path::new).and_then(|p| {
                 if is_video {
                     if media_width > 704 {
