@@ -460,7 +460,7 @@ const CLIP_COLORS: Record<string, { bg: string; border: string; text: string }> 
 /// Cache key for a layer's waveform: the trim window is part of the key so a
 /// source in/out change fetches peaks for the new range.
 function waveformKey(layer: Layer): string {
-  return `${layer.id}|${(layer.mediaOffset ?? 0).toFixed(3)}|${layer.duration.toFixed(3)}`;
+  return `${layer.id}|${(layer.mediaOffset ?? 0).toFixed(3)}|${layer.duration.toFixed(3)}|${clampSpeed(layer.speed ?? 1).toFixed(3)}`;
 }
 
 /// Build a symmetric filled waveform outline in a 100x100 viewBox.

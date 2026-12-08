@@ -1565,7 +1565,12 @@ async fn layer_waveform(
         }
         let path = layer.media_path.clone().ok_or("Layer has no media")?;
         let offset = layer.media_offset.max(0.0);
-        let duration = layer.duration.max(0.0);
+        // The audible source window is `duration * speed`; drawing only
+        // `duration` seconds would cut the waveform short for sped-up clips.
+        let mut duration = layer.duration.max(0.0) * layer.effective_speed();
+        if let Some(source) = layer.media_duration {
+            duration = duration.min((source - offset).max(0.0));
+        }
         if duration <= 0.0 {
             return Ok(Vec::new());
         }
