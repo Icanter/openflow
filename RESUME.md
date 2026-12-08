@@ -6,7 +6,9 @@
 Local clone: `D:\Opencode\openflow`
 
 The repo is the source of truth. Every push to `main` triggers a Windows build
-(GitHub Actions) producing MSI + NSIS installers.
+(GitHub Actions) producing MSI + NSIS installers. CI now also runs a separate
+`Test library crates` job (`cargo test -p openflow-core -p openflow-gpu
+-p openflow-ml -p openflow-media --lib`) before the installer job.
 
 ## Current State
 
@@ -71,6 +73,43 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   the primary layer. Delete/Backspace removes the selection in one undo step,
   Ctrl+C / Ctrl+V and Ctrl+D paste/duplicate with fresh ids at +0.5 s, and
   dragging a selected clip moves the whole selection in one batch.
+- **Playback engine** (`feat/playback`): decode-ahead prefetch runs one decode
+  at a time behind the playhead (`prefetch_preview`, 30 frames at 640 px,
+  re-anchored every 200 ms and cancelled with `frames: 0`), an LRU preview
+  cache holds 64 decoded frames, the MF forward-decode window is 30 frames, and
+  the viewer renders at 640 px while playing / 960 px paused.
+- **Portable projects & relinking** (`feat/relink`): `save_project` writes media
+  paths relative to the `.ofproj` when the media lives beside it (in-memory
+  paths stay absolute; autosave stays absolute). `load_project` resolves them
+  back. A non-blocking banner lists missing media with per-file relink and a
+  depth-limited folder search (`missing_media`, `relink_media`,
+  `relink_folder`, `choose_media_path`, `choose_folder`).
+- **Compositor controls** (`feat/compositor-controls`): all 16 blend modes
+  (W3C/PDF separable + non-separable Hue/Saturation/Color/Luminosity),
+  Rectangle/Ellipse/Triangle/Star shape types with 2×2 supersampled edges, and
+  enforced layer locking across update, trim, keyframes, effects, delete, and
+  multi-layer move.
+- **Audio mix** (`feat/audio-mix`): timeline waveform peaks per clip
+  (`layer_waveform`, 64-entry cache, decodes the speed-scaled source window),
+  per-layer Solo (contextual, excludes non-soloed layers), and a master volume
+  bus (`Composition.master_volume`) applied in both preview and export.
+- **Snapping & ripple** (`feat/snapping`): timeline magnet toggle (persisted in
+  `localStorage["openflow.snap"]`), 8 px snapping of clip edges to the playhead,
+  timeline bounds, other clip edges, and whole-second ruler marks, with a
+  vertical snap guide and timeline edge trim handles. `Shift+Delete` (and a
+  toolbar button) ripple-deletes the selection and closes the gap in one undo
+  step (`ripple_delete_layers`); locked layers are never deleted or shifted.
+- **Text styling** (`feat/text-styling`): `font_family`, `bold`, `italic`,
+  `text_align`, `line_height`, `stroke_color/width`, and
+  `shadow_color/blur/offset` on `Layer`, rendered by `crates/openflow-gpu/src/text.rs`
+  (multi-line, alignment, synthetic bold/italic, outline, blurred shadow, font
+  family lookup with safe fallbacks). Unset fields reproduce the previous
+  output exactly.
+- **Speed / time remapping** (`feat/speed-remap`): `Layer.speed` (0.1–8.0,
+  default 1.0) maps timeline time to source time (`source_time_at`,
+  `source_span`). Preview, prefetch, export video, audio decode, and the export
+  mixer all honor it; audio is resampled (pitch shift expected). The properties
+  panel exposes a speed field, presets, and the consumed source range.
 - **Undo/redo** (`src-tauri/src/history.rs`): every mutating command snapshots
   the project first; rapid edits (slider drags, typing) coalesce into one step.
   Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y and titlebar buttons. 100 steps max.
@@ -209,10 +248,9 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   the slider does not re-decode clips; export applies the same gain.
 
 ### ⏳ Not yet real
-- Full-motion playback still decodes per requested frame (now through MF or the
-  bundled software decoders) rather than a streaming ring buffer; RAF
-  back-pressure (commit `945e42b`) prevents frame-queue buildup during video
-  playback: the compositor advances only when idle
+- Full-motion playback uses a decode-ahead window plus a 64-frame preview cache
+  rather than a streaming ring buffer; RAF back-pressure (commit `945e42b`)
+  keeps the queue bounded.
 - `openflow-ml` ONNX inference is stubbed
 - GPU/wgpu renderer is still a scaffold (software path is used for preview
   and export)
@@ -242,17 +280,17 @@ present in CI).
 
 ## Next Steps (suggested order)
 
-1. **Audio track support** — Opus/AC-3/E-AC-3/DTS decode (needs a codec decision)
-2. **Grouping and pre-comps** — the multi-select foundation now exists
-3. **Masks and transitions**
-4. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
-5. **ML effects** — convert TFLite models from the APK to ONNX
+1. **Grouping and pre-comps** — the multi-select foundation exists
+2. **Masks** — per-layer shape masks with feather/opacity
+3. **Transitions** — cross-dissolve/wipes between adjacent clips
+4. **Audio scrubbing** and Opus/AC-3 decode (needs a codec decision)
+5. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
+6. **ML effects** — convert TFLite models from the APK to ONNX
 
-Done recently: audio export (AAC muxed into the MP4), source in/out trimming,
-audio-clock preview sync, per-layer volume/mute, the five remaining effect
-presets (Curves, Depth of Field, Tilt Shift, Fish Eye, Warp), undo/redo,
-drag-and-drop import, autosave/recovery, the bundled H.264 fallback, per-layer
-effects, and multi-select/clipboard — see the handoff section below.
+Done recently: playback decode-ahead/cache, portable projects and relinking,
+blend modes/shapes/lock enforcement, waveforms/solo/master bus, timeline
+snapping and ripple delete, full text styling, per-layer speed, and library
+tests in CI — see Tasks 9–13 below.
 
 ## Architecture Decisions
 
@@ -266,9 +304,23 @@ effects, and multi-select/clipboard — see the handoff section below.
 Do NOT copy KeyFlow's exact layout XMLs, drawables, icons, fonts, or shader source
 verbatim. Feature-level inspiration with original implementation is fine.
 
-## Handoff for the next agent (updated 2026-12-03)
+## Handoff for the next agent (updated 2026-12-08)
 
 ### Verified state
+- Feature wave (playback, relink, compositor controls, audio mix, snapping,
+  text styling, speed) is merged into `main` as `e3a44c9`; each branch passed
+  `build-windows` + the new `Test library crates` job, and the integrated tree
+  is validated by main run `48042763624`.
+- Playback is **green**: run `47281402332` (`b0c830b`) passed all steps and
+  merged as `f60e153`.
+- Relink is **green**: run `47284041593` (`7ccb2b0`, rebased) passed all steps
+  and merged as `54092c3`.
+- Compositor controls are **green**: run `47287020947` (`4a3c48a`, rebased)
+  passed all steps and merged as `4490032`.
+- Audio mix is **green**: run `47747228009` (`8a75d41`) passed all steps and
+  merged as `8602e4d` (together with the CI test job, run `47749025511`).
+- Snapping (`1c54473`), text styling (`ec1cdf4`), and speed (`794c70e`) each
+  passed both CI jobs before the integration merge.
 - Per-layer effects are **green**: run `47268137307` (`95480ae`) passed all
   steps and merged as `0fa7c42`.
 - Multi-select/clipboard is **green**: run `47271387632` (`227824b`, rebased on
@@ -300,8 +352,11 @@ verbatim. Feature-level inspiration with original implementation is fine.
 - Audio preview (symphonia decode + cpal/WASAPI playback, `audio_sync` /
   `audio_play` / `audio_pause` / `audio_seek` / `audio_position`) is merged and
   compiles in CI. `tsc --noEmit` and `vite build` also pass locally.
-- **No other feature work is in progress on the remote.** The only branches are
-  `feat/source-trim` and `feat/audio-export`, both already merged into `main`.
+- **No other feature work is in progress on the remote.** Remote feature
+  branches kept on GitHub for history: `feat/playback`, `feat/relink`,
+  `feat/compositor-controls`, `feat/audio-mix`, `feat/ci-tests`,
+  `feat/snapping`, `feat/text-styling`, `feat/speed-remap` (all merged into
+  `main`), plus the older `feat/source-trim` and `feat/audio-export`.
 - The repo is cloned at `D:\Opencode\openflow` again (fresh clone on
   2026-12-01); `npm install` has been run.
 
@@ -429,20 +484,70 @@ the compositor fallbacks, so newly applied effects are visible immediately.
   effects, trim and audio fields survive copy/paste.
 - Grouping/pre-comps remain out of scope.
 
+### Task 9: playback engine — DONE (2026-12-07)
+- `prefetch_preview(time_seconds, fps, frames, max_width)` warms a decode-ahead
+  window one decode at a time (max 120 frames), `frames: 0` cancels an in-flight
+  pass; the frontend requests 30 frames at 640 px, throttled to 200 ms and
+  re-anchored as the playhead moves.
+- `openflow-media` keeps a 64-entry LRU preview cache (`clear_preview_cache` on
+  project reset/load/restore) and the MF SourceReader forward window grew from 8
+  to 30 frames.
+- The viewer renders at 640 px while playing and 960 px paused, and prunes the
+  frontend frame cache by distance from the playhead.
+
+### Task 10: portable projects and relinking — DONE (2026-12-07)
+- `save_project` relativizes media paths that live under the project directory
+  (forward slashes, case-insensitive Windows comparison); the in-memory project
+  and autosave stay absolute. `load_project` resolves relative paths against the
+  `.ofproj` parent.
+- New commands: `missing_media`, `relink_media`, `relink_folder` (depth 4,
+  case-insensitive filename match, one undo step), `choose_media_path`,
+  `choose_folder`. The UI shows a non-blocking banner plus per-layer warning
+  badges and dimmed names.
+
+### Task 11: compositor controls — DONE (2026-12-07)
+- 16 blend modes implemented with W3C/PDF math (separable: Multiply, Screen,
+  Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight,
+  Difference, Exclusion; non-separable: Hue, Saturation, Color, Luminosity).
+  `Normal` with no effects keeps the original direct-draw path.
+- Shapes: Rectangle (byte-identical legacy path), Ellipse, Triangle, and a
+  5-point Star with 2×2 supersampled anti-aliasing.
+- Lock is enforced on update/trim/keyframes/effects/delete/move; locked layers
+  survive `delete_layers` and are excluded from `move_layers` deltas.
+
+### Task 12: audio mix — DONE (2026-12-07)
+- `layer_waveform(layer_id, buckets)` returns per-bucket peak amplitudes from a
+  64-entry cache; peaks decode the speed-scaled source window and draw inside
+  clip bars (symmetric `waveformPath` in a 100×100 viewBox).
+- `Layer.solo` (contextual: any audible solo excludes non-soloed layers) and
+  `Composition.master_volume` (0–4, default 1.0) applied by preview gains and
+  the export mixer (`set_master_volume`).
+
+### Task 13: editing polish — DONE (2026-12-08)
+- Snapping (`localStorage["openflow.snap"]`, 8 px): clip drag and trim edges snap
+  to playhead/timeline bounds/clip edges/whole seconds, with a snap guide;
+  multi-select drag uses one offset. Timeline trim handles added.
+- Ripple delete (`Shift+Delete`, toolbar button) closes the deleted span in one
+  history step without touching locked layers (`ripple_delete_layers`).
+- Text styling fields and renderer (multi-line, alignment, bold/italic, stroke,
+  shadow, family fallback) with byte-identical output when unset.
+- `Layer.speed` 0.1–8.0 with `source_time_at`/`source_span` mapping across
+  preview, prefetch, export video, audio decode, and export mix; trim handles,
+  waveform peaks, and the properties Speed panel are speed-aware.
+- CI runs `cargo test` for the pure library crates in a separate job.
+
 ### Other known gaps
 - MKV audio codecs Opus, AC-3, E-AC-3 and DTS are not supported by the enabled
-  symphonia features; those files preview silently. Note: symphonia 0.5 has no
-  Opus decoder at all — a pure-Rust option (`symphonia-opus`) requires a 0.5 →
-  0.6 upgrade, and the alternative is bundling native libopus.
-- Preview decode is per requested frame (no ring buffer), capped at 640 px.
-- `shape_type`, `blend_mode` and `locked` are ignored by the renderer.
-- Still missing: grouping, pre-comps, masks, transitions, waveforms, and audio
-  scrubbing. Volume/mute exist per layer but there is no solo or master bus.
-- Per-layer effects are a full-canvas isolate pass, so a 4K layer with effects
-  allocates one full-size RGBA buffer per frame; depth-of-field remains a radial
-  approximation, not true depth-based focus.
+  symphonia features; those files preview silently unless a native decoder is
+  added (licensing decision).
+- Preview decode is still per requested frame (decode-ahead + LRU cache, no
+  streaming ring buffer).
+- Still missing: grouping, pre-comps, masks, transitions, audio scrubbing, and
+  snapping on the project panel.
+- Per-layer effects are a full-canvas isolate pass; depth-of-field remains a
+  radial approximation.
 - `openflow-ml` ONNX inference and the wgpu renderer are scaffolds.
-- CI builds but never runs `cargo test`; there is no code signing.
+- No code signing; `cargo test` covers library crates only (not `src-tauri`).
 
 ### Build, push and CI recipe
 Pushing `main` triggers CI automatically. Pushing a feature branch does **not**
