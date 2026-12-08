@@ -1961,6 +1961,7 @@ function App() {
     const originalEnd = original.startTime + original.duration;
     const rawDelta = ((clientX - drag.startX) / drag.bodyWidth) * drag.compDuration;
     const isMedia = original.layerType === "Video" || original.layerType === "Audio";
+    const speed = clampSpeed(original.speed ?? 1);
     const sourceOffset = original.mediaOffset ?? 0;
     const sourceLength = isMedia ? original.mediaDuration ?? null : null;
     let edgeTime: number;
@@ -1969,14 +1970,14 @@ function App() {
     if (drag.edge === "start") {
       edgeTime = original.startTime + rawDelta;
       // The in point cannot cross the out point, and media cannot start before
-      // its source in point.
-      minTime = isMedia ? Math.max(0, original.startTime - sourceOffset) : 0;
+      // its source in point. Source seconds are timeline seconds x speed.
+      minTime = isMedia ? Math.max(0, original.startTime - sourceOffset / speed) : 0;
       maxTime = originalEnd - MIN_LAYER_DURATION;
     } else {
       edgeTime = originalEnd + rawDelta;
       minTime = original.startTime + MIN_LAYER_DURATION;
       const sourceEnd = isMedia && sourceLength !== null
-        ? original.startTime + Math.max(0, sourceLength - sourceOffset)
+        ? original.startTime + Math.max(0, sourceLength - sourceOffset) / speed
         : drag.compDuration;
       maxTime = Math.min(drag.compDuration, sourceEnd);
     }
@@ -1999,7 +2000,7 @@ function App() {
         ...original,
         startTime: edgeTime,
         duration: original.duration - delta,
-        mediaOffset: isMedia ? Math.max(0, sourceOffset + delta) : original.mediaOffset,
+        mediaOffset: isMedia ? Math.max(0, sourceOffset + delta * speed) : original.mediaOffset,
       };
     } else {
       preview = { ...original, duration: edgeTime - original.startTime };
