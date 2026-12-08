@@ -904,6 +904,54 @@ fn delete_layers(ids: Vec<String>, state: State<AppState>) -> Result<Project, St
     Ok(project.clone())
 }
 
+/// Delete several layers and close the gap they leave on the timeline.
+///
+/// The affected span runs from the earliest deleted start to the latest deleted
+/// end. Every unlocked layer that starts at or after the span end is pulled left
+/// by the span length, clamped at zero. Locked layers are neither deleted nor
+/// moved. The whole operation is one history step.
+#[tauri::command]
+fn ripple_delete_layers(ids: Vec<String>, state: State<AppState>) -> Result<Project, String> {
+    let mut parsed = Vec::with_capacity(ids.len());
+    for id in ids {
+        parsed.push(Uuid::parse_str(&id).map_err(|e| e.to_string())?);
+    }
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let existing: Vec<Uuid> = parsed
+        .into_iter()
+        .filter(|id| project.layer(*id).map(|layer| !layer.locked).unwrap_or(false))
+        .collect();
+    if existing.is_empty() {
+        return Ok(project.clone());
+    }
+
+    // The gap is bounded by the first start and last end among the layers that
+    // are actually going away.
+    let mut span_start = f64::INFINITY;
+    let mut span_end = f64::NEG_INFINITY;
+    for id in &existing {
+        if let Some(layer) = project.layer(*id) {
+            span_start = span_start.min(layer.start_time);
+            span_end = span_end.max(layer.start_time + layer.duration);
+        }
+    }
+    let span = (span_end - span_start).max(0.0);
+
+    record_history(&state, project);
+    project.layers.retain(|layer| !existing.contains(&layer.id));
+    for layer in &mut project.layers {
+        if layer.locked {
+            continue;
+        }
+        if layer.start_time >= span_end {
+            layer.start_time = (layer.start_time - span).max(0.0);
+        }
+    }
+    project.touch();
+    Ok(project.clone())
+}
+
 /// Insert copies of layers with fresh ids, offset half a second later.
 ///
 /// Used by paste and duplicate. The clipboard lives in the frontend; this
@@ -1888,6 +1936,7 @@ fn main() {
             set_layer_trim,
             delete_layer,
             delete_layers,
+            ripple_delete_layers,
             insert_layers,
             move_layers,
             add_keyframe,
