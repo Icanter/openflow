@@ -1,6 +1,8 @@
 use anyhow::Result;
-use openflow_core::animation::evaluate_keyframe;
-use openflow_core::{ActiveEffect, BlendMode, Layer, LayerType, Point, Project};
+use openflow_core::animation::{ease, evaluate_keyframe};
+use openflow_core::{
+    ActiveEffect, BlendMode, Layer, LayerType, Point, Project, TransitionEdge, TransitionSpec,
+};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -85,22 +87,25 @@ pub fn render_frame_rgba(
         }
         let elapsed = time_seconds - layer.start_time;
         let has_effects = layer.effects.iter().any(|effect| effect.enabled);
+        let has_transition =
+            layer.transition_in.is_some() || layer.transition_out.is_some();
         let is_normal_blend = matches!(layer.blend_mode, BlendMode::Normal);
         // A mask must clip the layer's alpha after drawing (and after its
-        // effects), so masked layers always use the isolated buffer.
+        // effects), so masked layers always use the isolated buffer. Clip
+        // transitions also need that buffer to modify the finished layer.
         let has_mask = layer.mask.as_ref().is_some_and(|mask| mask.enabled);
-        if has_effects || !is_normal_blend || has_mask {
+        if has_effects || !is_normal_blend || has_mask || has_transition {
             // Render the layer in isolation on a transparent full-canvas
             // buffer, run its effect passes there, then composite the result
             // into the frame. This keeps layer effects from touching other
             // layers while still giving them the same full-frame pass
             // behaviour as project effects.
             //
-            // Non-Normal blend modes use the same isolated buffer: the layer
-            // and its effects are rendered exactly once, then the finished
-            // buffer is blended against the backdrop. Normal layers without
-            // effects keep the direct-draw fast path, which is byte-identical
-            // to the pre-blend implementation.
+            // Non-Normal blend modes and transitions use the same isolated
+            // buffer: the layer and its effects are rendered exactly once,
+            // then the finished buffer is blended against the backdrop. Normal
+            // layers without effects/transitions keep the direct-draw fast
+            // path, which is byte-identical to the pre-blend implementation.
             let mut layer_buf = vec![0u8; w * h * 4];
             draw_layer(
                 &mut layer_buf,
@@ -116,8 +121,10 @@ pub fn render_frame_rgba(
                     apply_effect_pass(&mut layer_buf, w, h, effect);
                 }
             }
-            // Mask last: effect blur passes must not smear outside the mask.
+            // Mask before the transition: effect blur must not smear outside
+            // the mask, and the transition then reveals what remains.
             apply_layer_mask(&mut layer_buf, w, h, layer, elapsed, project);
+            apply_transitions(&mut layer_buf, w, h, layer, elapsed);
             composite_layer_buffer_blend(&mut buf, &layer_buf, &layer.blend_mode);
         } else {
             draw_layer(
@@ -603,8 +610,163 @@ fn blend_pixel(buf: &mut [u8], idx: usize, r: u8, g: u8, b: u8, a: u8) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Blend modes
+// Clip transitions
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Transition kinds understood by the compositor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransitionKind {
+    Fade,
+    DipToBlack,
+    WipeLeft,
+    WipeRight,
+    WipeUp,
+    WipeDown,
+    Iris,
+}
+
+/// Parse a transition kind. Unknown/missing values fall back to `fade` so a
+/// hand-edited project still renders.
+fn transition_kind(raw: &str) -> TransitionKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "diptoblack" => TransitionKind::DipToBlack,
+        "wipeleft" => TransitionKind::WipeLeft,
+        "wiperight" => TransitionKind::WipeRight,
+        "wipeup" => TransitionKind::WipeUp,
+        "wipedown" => TransitionKind::WipeDown,
+        "iris" => TransitionKind::Iris,
+        // "fade" and any unknown value.
+        _ => TransitionKind::Fade,
+    }
+}
+
+/// Apply the layer's in and out transitions to an isolated straight-alpha
+/// buffer.
+///
+/// Each edge is evaluated with its own kind, duration and easing. Alpha-based
+/// effects (fade, wipes, iris) compose multiplicatively, so when both edges
+/// overlap the result matches the `min(in_p, out_p)` coverage described by the
+/// data model. Transitions with no spec are skipped, keeping the fast path
+/// untouched for projects that never use them.
+fn apply_transitions(buf: &mut [u8], w: usize, h: usize, layer: &Layer, elapsed: f64) {
+    if let Some(spec) = layer.transition_in.as_ref() {
+        let progress = layer.transition_progress(elapsed, TransitionEdge::In);
+        apply_transition_pass(buf, w, h, spec, progress);
+    }
+    if let Some(spec) = layer.transition_out.as_ref() {
+        let progress = layer.transition_progress(elapsed, TransitionEdge::Out);
+        apply_transition_pass(buf, w, h, spec, progress);
+    }
+}
+
+/// Run one transition over the layer buffer.
+///
+/// `progress` is the raw `0..=1` edge progress; easing is applied here so both
+/// edges can use different curves. At full progress the pass is the identity
+/// and returns without touching a pixel.
+fn apply_transition_pass(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    spec: &TransitionSpec,
+    progress: f64,
+) {
+    let p = ease(progress.clamp(0.0, 1.0), &spec.easing_type());
+    if p >= 1.0 {
+        return;
+    }
+
+    match transition_kind(&spec.kind) {
+        TransitionKind::Fade => {
+            for pix in buf.chunks_exact_mut(4) {
+                pix[3] = (pix[3] as f64 * p).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        TransitionKind::DipToBlack => {
+            // `p` is the reveal coverage, so the clip is fully black at the
+            // start of an in edge and at the end of an out edge. Colour is
+            // darkened instead of alpha, which keeps the clip opaque over the
+            // backdrop while it dips through black.
+            for pix in buf.chunks_exact_mut(4) {
+                if pix[3] == 0 {
+                    continue;
+                }
+                pix[0] = (pix[0] as f64 * p).round().clamp(0.0, 255.0) as u8;
+                pix[1] = (pix[1] as f64 * p).round().clamp(0.0, 255.0) as u8;
+                pix[2] = (pix[2] as f64 * p).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        TransitionKind::WipeLeft
+        | TransitionKind::WipeRight
+        | TransitionKind::WipeUp
+        | TransitionKind::WipeDown => apply_wipe(buf, w, h, p, transition_kind(&spec.kind)),
+        TransitionKind::Iris => apply_iris(buf, w, h, p),
+    }
+}
+
+/// Reveal a linear gradient band along one edge.
+///
+/// `p` is the fraction of the frame covered by the wipe. The soft edge is 2% of
+/// the wipe axis with a 1.5 px minimum, which keeps the front smooth even on
+/// tiny previews.
+fn apply_wipe(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    p: f64,
+    kind: TransitionKind,
+) {
+    let horizontal = matches!(kind, TransitionKind::WipeLeft | TransitionKind::WipeRight);
+    let reversed = matches!(kind, TransitionKind::WipeLeft | TransitionKind::WipeUp);
+    let extent = if horizontal { w } else { h } as f64;
+    let soft = (0.02 * extent).max(1.5);
+    let front = p.clamp(0.0, 1.0) * (extent + soft);
+
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let o = (row + x) * 4;
+            let alpha = buf[o + 3];
+            if alpha == 0 {
+                continue;
+            }
+            let coord = if horizontal {
+                x as f64 + 0.5
+            } else {
+                y as f64 + 0.5
+            };
+            let coord = if reversed { extent - coord } else { coord };
+            let coverage = smoothstep((front - coord) / soft);
+            buf[o + 3] = (alpha as f64 * coverage).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Reveal from the centre outwards with a feathered circular edge.
+fn apply_iris(buf: &mut [u8], w: usize, h: usize, p: f64) {
+    let cx = w as f64 / 2.0;
+    let cy = h as f64 / 2.0;
+    let max_r = (cx * cx + cy * cy).sqrt();
+    let feather = (0.02 * w.min(h) as f64).max(1.5);
+    let reveal = p.clamp(0.0, 1.0) * (max_r + feather);
+
+    for y in 0..h {
+        let dy = y as f64 + 0.5 - cy;
+        let row = y * w;
+        for x in 0..w {
+            let o = (row + x) * 4;
+            let alpha = buf[o + 3];
+            if alpha == 0 {
+                continue;
+            }
+            let dx = x as f64 + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let coverage = smoothstep((reveal - dist) / feather);
+            buf[o + 3] = (alpha as f64 * coverage).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
 
 /// Composite an isolated straight-alpha RGBA8 layer buffer into `dst` using a
 /// W3C/PDF blend mode.

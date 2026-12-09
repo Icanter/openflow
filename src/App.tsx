@@ -30,6 +30,13 @@ interface Mask {
   opacity: number;
   inverted: boolean;
 }
+// Mirrors `openflow_core::TransitionSpec`. `duration` is clamped to
+// 0.05..=min(5, layer.duration) by the renderer.
+interface TransitionSpec {
+  kind: string;
+  duration: number;
+  easing?: string | null;
+}
 interface Layer {
   id: string;
   name: string;
@@ -68,6 +75,8 @@ interface Layer {
   shadowOffset?: Point | null;
   effects?: ActiveEffect[];
   mask?: Mask | null;
+  transitionIn?: TransitionSpec | null;
+  transitionOut?: TransitionSpec | null;
 }
 interface Composition {
   width: number;
@@ -474,6 +483,33 @@ function normalizeMask(mask?: Mask | null): Mask {
 
 // Mask controls only make sense for visual layers.
 function supportsMask(layer: Layer): boolean {
+  return isVisualLayer(layer);
+}
+
+// Empty value means "no transition" and is stored as `null` so older renders
+// keep the fast path.
+const TRANSITION_KINDS: { value: string; label: string }[] = [
+  { value: "", label: "None" },
+  { value: "fade", label: "Fade" },
+  { value: "dipToBlack", label: "Dip to Black" },
+  { value: "wipeLeft", label: "Wipe Left" },
+  { value: "wipeRight", label: "Wipe Right" },
+  { value: "wipeUp", label: "Wipe Up" },
+  { value: "wipeDown", label: "Wipe Down" },
+  { value: "iris", label: "Iris" },
+];
+
+const DEFAULT_TRANSITION_DURATION = 0.5;
+const MIN_TRANSITION_DURATION = 0.05;
+const MAX_TRANSITION_DURATION = 5;
+
+// Clip transitions only apply to visual layers, matching the renderer.
+function supportsTransition(layer: Layer): boolean {
+  return isVisualLayer(layer);
+}
+
+// Masks and clip transitions apply to the same visual layer types.
+function isVisualLayer(layer: Layer): boolean {
   return (
     layer.layerType === "Video" ||
     layer.layerType === "Image" ||
@@ -673,6 +709,8 @@ function App() {
   const selectedLayer = layers.find(l => l.id === primaryLayerId) ?? null;
   const selectedMask = selectedLayer ? normalizeMask(selectedLayer.mask) : null;
   const activeMask = selectedMask ?? DEFAULT_MASK;
+  const transitionIn = selectedLayer?.transitionIn ?? null;
+  const transitionOut = selectedLayer?.transitionOut ?? null;
   // Effects list shown by the Effects panel for the active scope. Layer scope
   // follows the primary selection.
   const activeEffects = effectScope === "layer"
@@ -2274,6 +2312,25 @@ function App() {
     if (message) flashStatus(message);
   }, [updateLayerField, invalidatePreview, buildAudioClips, flashStatus]);
 
+  // Set or clear one edge's clip transition. Clearing writes `null` so the
+  // project behaves exactly like one created before transitions existed.
+  const setTransition = useCallback((edge: "in" | "out", spec: TransitionSpec | null) => {
+    const layer = layers.find(l => l.id === primaryLayerId);
+    if (!layer) return;
+    updateLayerField(
+      layer,
+      edge === "in" ? { transitionIn: spec } : { transitionOut: spec },
+      true,
+    );
+  }, [layers, primaryLayerId, updateLayerField]);
+
+  // Clamp a typed duration to the renderer's supported window for this layer.
+  const clampTransitionDuration = useCallback((raw: number, layer: Layer) => {
+    const upper = Math.min(MAX_TRANSITION_DURATION, Math.max(MIN_TRANSITION_DURATION, layer.duration));
+    if (!Number.isFinite(raw)) return DEFAULT_TRANSITION_DURATION;
+    return Math.min(upper, Math.max(MIN_TRANSITION_DURATION, raw));
+  }, []);
+
   // ── Source trimming ────────────────────────────────────────────────────────
   // Move the source in/out window of a media layer. The backend clamps the
   // request to the source length and returns the updated layer.
@@ -3135,6 +3192,18 @@ function App() {
                             <path d={waveformPath(peaks)} fill={colors.text} />
                           </svg>
                         )}
+                        {transitionIn && (
+                          <span
+                            className="clip-transition in"
+                            style={{ width: `${Math.min(100, (transitionIn.duration / Math.max(0.01, layer.duration)) * 100)}%` }}
+                          />
+                        )}
+                        {transitionOut && (
+                          <span
+                            className="clip-transition out"
+                            style={{ width: `${Math.min(100, (transitionOut.duration / Math.max(0.01, layer.duration)) * 100)}%` }}
+                          />
+                        )}
                         <span className="clip-label" style={{ color: colors.text }}>
                           {layer.blendMode !== "Normal" ? `${layer.blendMode} · ` : ""}{layer.name}
                         </span>
@@ -3582,6 +3651,136 @@ function App() {
                         Reset
                       </button>
                     </div>
+                  </div>
+                )}
+
+                {supportsTransition(selectedLayer) && (
+                  <div className="prop-section">
+                    <div className="prop-section-title">Transitions</div>
+                    <div className="prop-row">
+                      <span className="prop-label">In</span>
+                      <select
+                        className="prop-select"
+                        value={transitionIn?.kind ?? ""}
+                        disabled={selectedLayer.locked}
+                        title={selectedLayer.locked ? "Layer is locked" : "Transition as the clip enters"}
+                        onChange={e => {
+                          const kind = e.target.value;
+                          if (!kind) {
+                            setTransition("in", null);
+                            return;
+                          }
+                          setTransition("in", {
+                            kind,
+                            duration: transitionIn?.duration ?? DEFAULT_TRANSITION_DURATION,
+                            easing: transitionIn?.easing ?? "Linear",
+                          });
+                        }}
+                      >
+                        {TRANSITION_KINDS.map(entry => (
+                          <option key={entry.value} value={entry.value}>{entry.label}</option>
+                        ))}
+                      </select>
+                    </div>
+                    {transitionIn && (
+                      <>
+                        <div className="prop-row">
+                          <span className="prop-label">Duration</span>
+                          <input
+                            type="number"
+                            className="prop-number-input"
+                            min={MIN_TRANSITION_DURATION}
+                            max={Math.min(MAX_TRANSITION_DURATION, selectedLayer.duration)}
+                            step={0.05}
+                            value={transitionIn.duration}
+                            disabled={selectedLayer.locked}
+                            title="In transition length in seconds"
+                            onChange={e =>
+                              setTransition("in", {
+                                ...transitionIn,
+                                duration: clampTransitionDuration(parseFloat(e.target.value), selectedLayer),
+                              })
+                            }
+                          />
+                        </div>
+                        <div className="prop-row">
+                          <span className="prop-label">Easing</span>
+                          <select
+                            className="prop-select"
+                            value={transitionIn.easing ?? "Linear"}
+                            disabled={selectedLayer.locked}
+                            title="In transition easing curve"
+                            onChange={e => setTransition("in", { ...transitionIn, easing: e.target.value })}
+                          >
+                            {EASING_OPTIONS.map(option => (
+                              <option key={option} value={option}>{option}</option>
+                            ))}
+                          </select>
+                        </div>
+                      </>
+                    )}
+                    <div className="prop-row">
+                      <span className="prop-label">Out</span>
+                      <select
+                        className="prop-select"
+                        value={transitionOut?.kind ?? ""}
+                        disabled={selectedLayer.locked}
+                        title={selectedLayer.locked ? "Layer is locked" : "Transition as the clip leaves"}
+                        onChange={e => {
+                          const kind = e.target.value;
+                          if (!kind) {
+                            setTransition("out", null);
+                            return;
+                          }
+                          setTransition("out", {
+                            kind,
+                            duration: transitionOut?.duration ?? DEFAULT_TRANSITION_DURATION,
+                            easing: transitionOut?.easing ?? "Linear",
+                          });
+                        }}
+                      >
+                        {TRANSITION_KINDS.map(entry => (
+                          <option key={entry.value} value={entry.value}>{entry.label}</option>
+                        ))}
+                      </select>
+                    </div>
+                    {transitionOut && (
+                      <>
+                        <div className="prop-row">
+                          <span className="prop-label">Duration</span>
+                          <input
+                            type="number"
+                            className="prop-number-input"
+                            min={MIN_TRANSITION_DURATION}
+                            max={Math.min(MAX_TRANSITION_DURATION, selectedLayer.duration)}
+                            step={0.05}
+                            value={transitionOut.duration}
+                            disabled={selectedLayer.locked}
+                            title="Out transition length in seconds"
+                            onChange={e =>
+                              setTransition("out", {
+                                ...transitionOut,
+                                duration: clampTransitionDuration(parseFloat(e.target.value), selectedLayer),
+                              })
+                            }
+                          />
+                        </div>
+                        <div className="prop-row">
+                          <span className="prop-label">Easing</span>
+                          <select
+                            className="prop-select"
+                            value={transitionOut.easing ?? "Linear"}
+                            disabled={selectedLayer.locked}
+                            title="Out transition easing curve"
+                            onChange={e => setTransition("out", { ...transitionOut, easing: e.target.value })}
+                          >
+                            {EASING_OPTIONS.map(option => (
+                              <option key={option} value={option}>{option}</option>
+                            ))}
+                          </select>
+                        </div>
+                      </>
+                    )}
                   </div>
                 )}
 
