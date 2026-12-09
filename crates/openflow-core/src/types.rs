@@ -97,6 +97,52 @@ pub enum LayerType {
     Video, Image, Text, Shape, Audio, Null,
 }
 
+/// A per-layer alpha mask.
+///
+/// Position and size are expressed in normalised layer-box space: `(0, 0)` is
+/// the box's top-left corner and `(1, 1)` its bottom-right corner. The mask
+/// inherits the layer's scale and rotation, with `rotation` adding an extra
+/// rotation around the mask's own centre.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Mask {
+    /// Disabled masks are ignored by the compositor.
+    pub enabled: bool,
+    /// `"rectangle"` or `"ellipse"`. Unknown values fall back to rectangle.
+    pub kind: String,
+    /// Mask centre in normalised layer-box space.
+    pub x: f64,
+    pub y: f64,
+    /// Width/height as a fraction of the layer box.
+    pub w: f64,
+    pub h: f64,
+    /// Extra rotation in degrees around the mask centre.
+    pub rotation: f64,
+    /// Soft edge width in composition pixels.
+    pub feather: f64,
+    /// Mask strength, `0.0..=1.0`.
+    pub opacity: f64,
+    /// Invert the coverage so the outside of the shape is kept.
+    pub inverted: bool,
+}
+
+impl Default for Mask {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            kind: "rectangle".to_string(),
+            x: 0.5,
+            y: 0.5,
+            w: 1.0,
+            h: 1.0,
+            rotation: 0.0,
+            feather: 0.0,
+            opacity: 1.0,
+            inverted: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Layer {
@@ -176,6 +222,9 @@ pub struct Layer {
     /// field load with an empty list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<ActiveEffect>,
+    /// Optional alpha mask. Older projects without this field load unmasked.
+    #[serde(default)]
+    pub mask: Option<Mask>,
 }
 
 impl Layer {
@@ -220,6 +269,7 @@ impl Layer {
             shadow_blur: None,
             shadow_offset: None,
             effects: Vec::new(),
+            mask: None,
         }
     }
 
@@ -507,6 +557,37 @@ mod tests {
         assert_eq!(parsed.shadow_color, None);
         assert_eq!(parsed.shadow_blur, None);
         assert!(parsed.shadow_offset.is_none());
+    }
+
+    #[test]
+    fn old_layer_json_defaults_mask_to_none() {
+        let layer = video_layer();
+        let json = serde_json::to_value(&layer).unwrap();
+        // Older builds wrote layers without a mask field.
+        let mut old = json.as_object().unwrap().clone();
+        old.remove("mask");
+        let parsed: Layer = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
+        assert!(parsed.mask.is_none());
+    }
+
+    #[test]
+    fn mask_round_trips_through_json() {
+        let mut layer = video_layer();
+        layer.mask = Some(Mask {
+            enabled: false,
+            kind: "ellipse".to_string(),
+            x: 0.25,
+            y: 0.75,
+            w: 0.5,
+            h: 0.4,
+            rotation: 30.0,
+            feather: 8.0,
+            opacity: 0.6,
+            inverted: true,
+        });
+        let json = serde_json::to_string(&layer).unwrap();
+        let parsed: Layer = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.mask, layer.mask);
     }
 
     #[test]
