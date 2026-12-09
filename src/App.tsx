@@ -153,8 +153,9 @@ interface LayerSelection {
 
 interface LayerDragState {
   startX: number;
-  bodyWidth: number;
-  duration: number;
+  // Timeline pixels per composition second captured at pointer-down, so a
+  // pointer delta converts to seconds at the zoom level the drag started at.
+  pixelsPerSecond: number;
   layerIds: string[];
   startTimes: Map<string, number>;
   minStart: number;
@@ -170,15 +171,20 @@ interface TrimDragState {
   original: Layer;
   edge: "start" | "end";
   startX: number;
-  bodyWidth: number;
+  pixelsPerSecond: number;
   compDuration: number;
   moved: boolean;
 }
 
-// Screen-space snap radius. Converted to seconds with the track width so the
-// feel stays constant regardless of composition length.
+// Screen-space snap radius. Converted to seconds with the current pixels per
+// second so the feel stays constant at any zoom level.
 const SNAP_PX = 8;
 const MIN_LAYER_DURATION = 0.05;
+
+// Timeline zoom is a multiplier over "fit composition". At 1 the whole
+// composition fills the clip viewport; 20 shows 1/20th of it.
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 20;
 
 // ─── Export types ────────────────────────────────────────────────────────────
 type ExportQuality = "high" | "balanced" | "web";
@@ -497,6 +503,23 @@ function round(n: number, digits = 1): string {
   return String(Math.round(n * f) / f);
 }
 
+// Pick the next step from the 1/2/5 sequence at or above `target`. Used by the
+// timeline ruler so label spacing grows with the time-per-pixel scale.
+function niceRulerStep(target: number): number {
+  if (!Number.isFinite(target) || target <= 0) return 1;
+  const power = Math.pow(10, Math.floor(Math.log10(target)));
+  const normalized = target / power;
+  const multiplier = normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10;
+  return multiplier * power;
+}
+
+function formatRulerLabel(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds));
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
 function keyframeTimes(layer: Layer): number[] {
   const all = [
     ...layer.animation.position.map(k => k.time),
@@ -541,6 +564,12 @@ function App() {
     }
   });
   const [snapGuide, setSnapGuide] = useState<number | null>(null);
+  // Timeline zoom and horizontal scroll. `zoom` 1 fits the whole composition;
+  // `scrollTime` is the composition second at the left edge of the viewport.
+  const [zoom, setZoom] = useState(MIN_ZOOM);
+  const [scrollTime, setScrollTime] = useState(0);
+  // Content width of the clip viewport, measured in a ResizeObserver.
+  const [viewportWidth, setViewportWidth] = useState(0);
   const [autosave, setAutosave] = useState<AutosaveInfo | null>(null);
   const [missingMedia, setMissingMedia] = useState<MissingMedia[]>([]);
   const [busy, setBusy] = useState(false);
@@ -589,6 +618,10 @@ function App() {
   const clipboardRef = useRef<Layer[]>([]);
   const layerDragRef = useRef<LayerDragState | null>(null);
   const trimDragRef = useRef<TrimDragState | null>(null);
+  // Timeline wheel input listens on the body, while widths/geometry come from
+  // the clip viewport so the ruler and clips share one pixel scale.
+  const timelineBodyRef = useRef<HTMLDivElement | null>(null);
+  const timelineViewportRef = useRef<HTMLDivElement | null>(null);
   // Signature of the clips currently decoded by the Rust audio engine.
   const audioSigRef = useRef("");
   // Preview frame cache + request bookkeeping. Declared early so project
@@ -610,6 +643,142 @@ function App() {
   const duration = project?.composition.duration ?? 10;
   const masterVolume = project?.composition.masterVolume ?? 1;
   const durationFrames = Math.max(1, Math.round(duration * fps));
+
+  // ── Timeline zoom / horizontal scroll ─────────────────────────────────────
+  // Every piece of timeline geometry goes through these helpers so the ruler,
+  // clip bars, playhead, keyframe markers and snap guide share one coordinate
+  // space. `zoom` 1 maps the whole composition to the clip viewport; larger
+  // values shrink the visible window. `scrollTime` is the composition second
+  // shown at the left edge.
+  // Fall back to a sane width for the first paint, before the ResizeObserver
+  // has measured the viewport, so clips never collapse to a few pixels.
+  const timelineWidth = viewportWidth > 0 ? viewportWidth : 800;
+  const pixelsPerSecond = (timelineWidth / Math.max(duration, 1e-6)) * zoom;
+  const visibleDuration = Math.max(1e-6, duration / zoom);
+  const maxScrollTime = Math.max(0, duration - visibleDuration);
+  const clampedScrollTime = Math.min(maxScrollTime, Math.max(0, scrollTime));
+  const timeToPx = useCallback(
+    (time: number) => (time - clampedScrollTime) * pixelsPerSecond,
+    [clampedScrollTime, pixelsPerSecond],
+  );
+  const pxToTime = useCallback(
+    (px: number) => clampedScrollTime + px / pixelsPerSecond,
+    [clampedScrollTime, pixelsPerSecond],
+  );
+
+  // Zoom while keeping the composition time under `anchorPx` pinned to the
+  // same screen position.
+  const applyZoom = useCallback((nextZoom: number, anchorPx: number) => {
+    const clampedZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, nextZoom));
+    if (Math.abs(clampedZoom - zoom) < 1e-6) return;
+    const width = viewportWidth > 0 ? viewportWidth : 1;
+    const anchorTime = clampedScrollTime + anchorPx / pixelsPerSecond;
+    const nextPps = (width / Math.max(duration, 1e-6)) * clampedZoom;
+    const nextMaxScroll = Math.max(0, duration - width / nextPps);
+    setZoom(clampedZoom);
+    setScrollTime(Math.min(nextMaxScroll, Math.max(0, anchorTime - anchorPx / nextPps)));
+  }, [duration, viewportWidth, clampedScrollTime, pixelsPerSecond, zoom]);
+
+  const zoomAroundPlayhead = useCallback((nextZoom: number) => {
+    const width = viewportWidth > 0 ? viewportWidth : 1;
+    const playheadPx = timeToPx(currentFrame / fps);
+    // When the playhead is off-screen, zoom around the viewport centre.
+    const anchorPx = playheadPx >= 0 && playheadPx <= width ? playheadPx : width / 2;
+    applyZoom(nextZoom, anchorPx);
+  }, [viewportWidth, timeToPx, currentFrame, fps, applyZoom]);
+
+  const fitTimeline = useCallback(() => {
+    setZoom(MIN_ZOOM);
+    setScrollTime(0);
+  }, []);
+
+  // Clamp the window when the composition duration or zoom changes, so a
+  // shorter project (or fitting) never leaves `scrollTime` past the end.
+  useEffect(() => {
+    setScrollTime(current => Math.min(maxScrollTime, Math.max(0, current)));
+  }, [maxScrollTime]);
+
+  // Measure the clip viewport. `.layer-tracks` owns the vertical scrollbar, so
+  // its content width (not the ruler's border-box width) is the true clip area.
+  useEffect(() => {
+    const el = timelineViewportRef.current;
+    if (!el) return;
+    const measure = () => setViewportWidth(el.clientWidth);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [project?.id]);
+
+  // Wheel over the timeline: Ctrl/Cmd zooms around the pointer, plain wheel or
+  // Shift+wheel scrolls horizontally. A native listener is required because
+  // React registers `onWheel` as passive and `preventDefault` would be ignored
+  // (which would let the page scroll).
+  useEffect(() => {
+    const el = timelineBodyRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const rect = timelineViewportRef.current?.getBoundingClientRect()
+          ?? el.getBoundingClientRect();
+        const anchorPx = Math.min(viewportWidth, Math.max(0, e.clientX - rect.left));
+        applyZoom(zoom * Math.exp(-e.deltaY * 0.002), anchorPx);
+        return;
+      }
+      e.preventDefault();
+      const deltaPx = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      setScrollTime(current =>
+        Math.min(maxScrollTime, Math.max(0, current + deltaPx / pixelsPerSecond)));
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [applyZoom, zoom, viewportWidth, maxScrollTime, pixelsPerSecond]);
+
+  // Auto-follow: while playing, page the window forward when the playhead
+  // leaves it (and back to the start when playback loops).
+  useEffect(() => {
+    if (!playing || viewportWidth <= 0) return;
+    const playheadTime = currentFrame / fps;
+    if (
+      playheadTime < clampedScrollTime ||
+      playheadTime >= clampedScrollTime + visibleDuration
+    ) {
+      const target = playheadTime - visibleDuration * 0.1;
+      setScrollTime(Math.min(maxScrollTime, Math.max(0, target)));
+    }
+  }, [
+    playing,
+    currentFrame,
+    fps,
+    viewportWidth,
+    clampedScrollTime,
+    visibleDuration,
+    maxScrollTime,
+  ]);
+
+  // + / - zoom around the playhead, 0 fits, matching the typing guard used by
+  // the other global editor shortcuts.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (isTypingTarget(e.target)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        zoomAroundPlayhead(zoom * 1.5);
+      } else if (e.key === "-" || e.key === "_") {
+        e.preventDefault();
+        zoomAroundPlayhead(zoom / 1.5);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        fitTimeline();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [zoom, zoomAroundPlayhead, fitTimeline]);
+
   const selectedLayer = layers.find(l => l.id === primaryLayerId) ?? null;
   // Effects list shown by the Effects panel for the active scope. Layer scope
   // follows the primary selection.
@@ -1807,7 +1976,6 @@ function App() {
     }
     const body = e.currentTarget.parentElement;
     if (startTimes.size === 0 || !Number.isFinite(minStart) || !body) return;
-    const bodyWidth = body.getBoundingClientRect().width || 1;
     // A locked grabbed layer cannot move, so fall back to another draggable
     // layer for the snap edges; the group still shares one delta.
     const grabbedId = draggable.includes(layer.id) ? layer.id : draggable[0];
@@ -1816,8 +1984,7 @@ function App() {
     setSnapGuide(null);
     layerDragRef.current = {
       startX: e.clientX,
-      bodyWidth,
-      duration,
+      pixelsPerSecond,
       layerIds: draggable,
       startTimes,
       minStart,
@@ -1828,7 +1995,7 @@ function App() {
     };
     e.currentTarget.setPointerCapture(e.pointerId);
     e.preventDefault();
-  }, [selectedLayerIds, resolveLayerSelection, applyLayerSelection, layers, duration, flashStatus]);
+  }, [selectedLayerIds, resolveLayerSelection, applyLayerSelection, layers, pixelsPerSecond, flashStatus]);
 
   // Shared by pointermove and pointerup so the committed delta matches the
   // last rendered preview, including any snap offset.
@@ -1836,7 +2003,7 @@ function App() {
     drag: LayerDragState,
     clientX: number,
   ): { delta: number; guide: number | null } => {
-    const rawDelta = ((clientX - drag.startX) / drag.bodyWidth) * drag.duration;
+    const rawDelta = (clientX - drag.startX) / drag.pixelsPerSecond;
     const grabbedStart = drag.startTimes.get(drag.grabbedId);
     let delta = Math.max(rawDelta, -drag.minStart);
     let guide: number | null = null;
@@ -1846,7 +2013,7 @@ function App() {
       const snap = findSnap(
         [grabbedStart + rawDelta, grabbedStart + rawDelta + drag.grabbedDuration],
         new Set(drag.layerIds),
-        drag.bodyWidth / drag.duration,
+        drag.pixelsPerSecond,
       );
       if (snap) {
         delta = Math.max(rawDelta + snap.delta, -drag.minStart);
@@ -1946,12 +2113,12 @@ function App() {
       original: layer,
       edge,
       startX: e.clientX,
-      bodyWidth: body.getBoundingClientRect().width || 1,
+      pixelsPerSecond,
       compDuration: duration,
       moved: false,
     };
     e.currentTarget.setPointerCapture(e.pointerId);
-  }, [duration, flashStatus]);
+  }, [duration, pixelsPerSecond, flashStatus]);
 
   const computeTrimPreview = useCallback((
     drag: TrimDragState,
@@ -1959,7 +2126,7 @@ function App() {
   ): { preview: Layer; delta: number; guide: number | null } => {
     const original = drag.original;
     const originalEnd = original.startTime + original.duration;
-    const rawDelta = ((clientX - drag.startX) / drag.bodyWidth) * drag.compDuration;
+    const rawDelta = (clientX - drag.startX) / drag.pixelsPerSecond;
     const isMedia = original.layerType === "Video" || original.layerType === "Audio";
     const speed = clampSpeed(original.speed ?? 1);
     const sourceOffset = original.mediaOffset ?? 0;
@@ -1986,7 +2153,7 @@ function App() {
       snap = findSnap(
         [edgeTime],
         new Set([original.id]),
-        drag.bodyWidth / drag.compDuration,
+        drag.pixelsPerSecond,
       );
       if (snap) edgeTime += snap.delta;
     }
@@ -2504,11 +2671,13 @@ function App() {
   }, [effectScope, selectedLayer, replaceLayer, invalidatePreview]);
 
   // ── Timeline ruler ─────────────────────────────────────────────────────────
+  // The ruler and the tracks share the same left origin, so a pointer position
+  // converts through the same px → time helper used for clip geometry.
   const scrubRuler = useCallback((clientX: number, element: HTMLElement) => {
     const rect = element.getBoundingClientRect();
-    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-    seekToFrame(ratio * durationFrames);
-  }, [durationFrames, seekToFrame]);
+    const time = Math.min(duration, Math.max(0, pxToTime(clientX - rect.left)));
+    seekToFrame(time * fps);
+  }, [pxToTime, duration, fps, seekToFrame]);
 
   const onRulerPointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
@@ -2528,9 +2697,22 @@ function App() {
     }
   }, []);
 
-  const rulerStep = duration <= 10 ? 1 : duration <= 30 ? 2 : 5;
+  // Adaptive ruler density: at least ~44px between labels, chosen from the
+  // 1/2/5 sequence. Labels are mm:ss, so the step never goes below one second.
+  const rulerStep = Math.max(1, niceRulerStep(44 / Math.max(pixelsPerSecond, 1e-6)));
   const rulerMarks: number[] = [];
-  for (let s = 0; s <= duration; s += rulerStep) rulerMarks.push(s);
+  {
+    const first = Math.floor(clampedScrollTime / rulerStep) * rulerStep;
+    const last = clampedScrollTime + visibleDuration;
+    for (
+      let s = first;
+      s <= last + rulerStep * 1e-6 && rulerMarks.length < 400;
+      s += rulerStep
+    ) {
+      if (s < -1e-9 || s > duration + 1e-9) continue;
+      rulerMarks.push(Math.round(s * 1e6) / 1e6);
+    }
+  }
 
   const filteredLayers = layers.filter(l =>
     l.name.toLowerCase().includes(projectFilter.toLowerCase())
@@ -2889,6 +3071,30 @@ function App() {
               Snap
             </button>
             <div className="tl-spacer" />
+            <button
+              className="tl-tool"
+              title="Zoom out (-)"
+              disabled={zoom <= MIN_ZOOM}
+              onClick={() => zoomAroundPlayhead(zoom / 1.5)}
+            >
+              −
+            </button>
+            <button
+              className="tl-tool"
+              title="Zoom in (+)"
+              disabled={zoom >= MAX_ZOOM}
+              onClick={() => zoomAroundPlayhead(zoom * 1.5)}
+            >
+              +
+            </button>
+            <button
+              className="tl-tool"
+              title="Fit the whole composition (0)"
+              disabled={zoom === MIN_ZOOM && clampedScrollTime === 0}
+              onClick={fitTimeline}
+            >
+              Fit
+            </button>
             <div className="add-layer-wrap">
               <button
                 className="tl-tool primary"
@@ -2930,7 +3136,7 @@ function App() {
             </button>
           </div>
 
-          <div className="timeline-body">
+          <div className="timeline-body" ref={timelineBodyRef}>
             <div
               className="timeline-ruler"
               onPointerDown={onRulerPointerDown}
@@ -2938,25 +3144,26 @@ function App() {
               onPointerUp={onRulerPointerUp}
             >
               {rulerMarks.map(s => (
-                <span key={s} className="ruler-mark" style={{ left: `${(s / duration) * 100}%` }}>
-                  {s}s
+                <span key={s} className="ruler-mark" style={{ left: timeToPx(s) }}>
+                  {formatRulerLabel(s)}
                 </span>
               ))}
               <div
                 className="playhead"
-                style={{ left: `${(currentFrame / durationFrames) * 100}%` }}
+                style={{ left: timeToPx(currentFrame / fps) }}
               />
             </div>
 
             {snapGuide !== null && (
               <div
                 className="snap-guide"
-                style={{ left: `${(snapGuide / duration) * 100}%` }}
+                style={{ left: timeToPx(snapGuide) }}
               />
             )}
 
             <div
               className="layer-tracks"
+              ref={timelineViewportRef}
               onClick={e => {
                 const target = e.target;
                 if (target instanceof HTMLElement && !target.closest(".layer-track")) {
@@ -2971,8 +3178,6 @@ function App() {
               )}
               {layerOrder.map(layer => {
                 const colors = CLIP_COLORS[layer.layerType] ?? CLIP_COLORS.Null;
-                const clipLeft = (layer.startTime / duration) * 100;
-                const clipWidth = Math.min(100 - clipLeft, (layer.duration / duration) * 100);
                 const kfs = keyframeTimes(layer);
                 const peaks = waveforms[waveformKey(layer)];
                 return (
@@ -3041,7 +3246,7 @@ function App() {
                       <div
                         className={`clip-bar ${layer.blendMode !== "Normal" ? "blend-special" : ""}`}
                         title={layer.locked ? "Locked — unlock to move" : "Drag to move"}
-                        style={{ left: `${clipLeft}%`, width: `${clipWidth}%`, background: colors.bg, borderColor: colors.border, cursor: layer.locked ? "not-allowed" : undefined }}
+                        style={{ left: timeToPx(layer.startTime), width: Math.max(0, layer.duration * pixelsPerSecond), background: colors.bg, borderColor: colors.border, cursor: layer.locked ? "not-allowed" : undefined }}
                         onPointerDown={e => beginLayerDrag(layer, e, timelineIds)}
                         onPointerMove={moveLayerDrag}
                         onPointerUp={e => { void endLayerDrag(e); }}
@@ -3086,7 +3291,7 @@ function App() {
                         <span
                           key={t}
                           className="kf-marker"
-                          style={{ left: `${(t / duration) * 100}%` }}
+                          style={{ left: timeToPx(t) }}
                           title={layer.locked ? "Layer is locked" : `Keyframe @ ${round(t, 2)}s — double-click to remove`}
                           onDoubleClick={e => { e.stopPropagation(); void removeKeyframesAt(layer, t); }}
                         >
@@ -3098,6 +3303,20 @@ function App() {
                 );
               })}
             </div>
+
+            {maxScrollTime > 0 && (
+              <div className="timeline-hscroll">
+                <input
+                  type="range"
+                  min={0}
+                  max={maxScrollTime}
+                  step={Math.max(0.001, maxScrollTime / 1000)}
+                  value={clampedScrollTime}
+                  onChange={e => setScrollTime(Number(e.target.value))}
+                  title="Timeline horizontal scroll"
+                />
+              </div>
+            )}
           </div>
         </section>
 
