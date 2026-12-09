@@ -2,7 +2,9 @@ use crate::AppState;
 use openflow_core::{LayerType, Project};
 use openflow_gpu::compositor::{render_frame_png, render_frame_rgba};
 use openflow_media::audio::decode_audio_file_range;
-use openflow_media::encoder::{AudioSpec, VideoEncoder};
+use openflow_media::encoder::{
+    bitrate_bps_from_mbps, AudioSpec, EncodeOptions, VideoCodec, VideoEncoder,
+};
 use openflow_media::mix::{render_block, MixClip};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -51,6 +53,18 @@ struct ExportProgress {
     width: u32,
     height: u32,
     output: String,
+}
+
+/// Result of a finished export.
+///
+/// `codec` is the encoder that actually ran, which differs from the request
+/// when HEVC was unavailable and the encoder fell back to H.264. `fallback`
+/// carries the user-facing explanation in that case.
+#[derive(Clone, Serialize)]
+pub struct ExportResult {
+    pub output: String,
+    pub codec: String,
+    pub fallback: Option<String>,
 }
 
 /// Keeps the "export active" flag true for as long as the command runs,
@@ -204,8 +218,14 @@ pub async fn choose_export_path(
     }
 }
 
-/// Render the whole composition to an H.264 MP4 with the in-process Media
-/// Foundation encoder.
+/// Render the whole composition to an H.264/HEVC MP4 with the in-process
+/// Media Foundation encoder.
+///
+/// `codec` is optional so older callers keep exporting H.264; unknown values
+/// also fall back to H.264. `bitrate_mbps` is optional and clamped to
+/// 1–100 Mbps; leaving it empty keeps the CRF-derived bitrate. HEVC requests
+/// silently fall back to H.264 when the Windows HEVC encoder is missing, and
+/// the result reports the codec that actually ran.
 ///
 /// Rendering and encoding both happen off the UI thread. Progress is emitted
 /// as `export-progress` events and the render can be stopped with
@@ -217,10 +237,12 @@ pub async fn export_video(
     crf: Option<u8>,
     preset: Option<String>,
     include_audio: Option<bool>,
+    codec: Option<String>,
+    bitrate_mbps: Option<f64>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     export_state: State<'_, ExportState>,
-) -> Result<String, String> {
+) -> Result<ExportResult, String> {
     if export_state
         .active
         .swap(true, Ordering::SeqCst)
@@ -242,6 +264,12 @@ pub async fn export_video(
     } else {
         "medium".into()
     };
+    // Unknown codec strings keep the historical H.264 behaviour. The bitrate
+    // helper clamps to 1–100 Mbps and treats malformed input as "automatic".
+    let encode_options = EncodeOptions {
+        codec: VideoCodec::parse(codec.as_deref()),
+        bitrate_bps: bitrate_mbps.and_then(bitrate_bps_from_mbps),
+    };
 
     let fps = project.composition.fps.clamp(1.0, 240.0);
     let total = ((project.composition.duration.max(0.0) * fps).round() as u64).max(1);
@@ -251,11 +279,13 @@ pub async fn export_video(
     let cancel = export_state.cancel.clone();
     let output_label = output.to_string_lossy().to_string();
 
-    let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
+    let result = tokio::task::spawn_blocking(move || -> Result<ExportResult, String> {
         let emit_every = (total / 500).max(1);
         let mut encoder: Option<VideoEncoder> = None;
         let mut last_width = target_width;
         let mut last_height = 0u32;
+        let mut codec_used = encode_options.codec;
+        let mut fallback_note: Option<String> = None;
 
         // Decode the timeline audio once before rendering. An empty list means
         // there is nothing to mux and the file stays video-only.
@@ -276,7 +306,7 @@ pub async fn export_video(
         let mut audio_pending: Vec<f32> = Vec::new();
         let chunk_samples = AUDIO_CHUNK_FRAMES * EXPORT_AUDIO_CHANNELS;
 
-        let mut run = || -> Result<String, String> {
+        let mut run = || -> Result<ExportResult, String> {
             for frame in 0..total {
                 if cancel.load(Ordering::SeqCst) {
                     return Err(CANCELLED.to_string());
@@ -291,9 +321,16 @@ pub async fn export_video(
                 if encoder.is_none() {
                     let width = rendered.width;
                     let height = rendered.height;
-                    encoder = Some(if audio_active {
-                        match VideoEncoder::create_with_audio(
-                            &output, width, height, fps, crf, &preset, audio_spec,
+                    let created = if audio_active {
+                        match VideoEncoder::create_with_audio_and_options(
+                            &output,
+                            width,
+                            height,
+                            fps,
+                            crf,
+                            &preset,
+                            audio_spec,
+                            encode_options,
                         ) {
                             Ok(encoder) => encoder,
                             Err(err) => {
@@ -304,14 +341,35 @@ pub async fn export_video(
                                 );
                                 audio_active = false;
                                 audio_pending.clear();
-                                VideoEncoder::create(&output, width, height, fps, crf, &preset)
-                                    .map_err(|e| e.to_string())?
+                                VideoEncoder::create_with_options(
+                                    &output,
+                                    width,
+                                    height,
+                                    fps,
+                                    crf,
+                                    &preset,
+                                    encode_options,
+                                )
+                                .map_err(|e| e.to_string())?
                             }
                         }
                     } else {
-                        VideoEncoder::create(&output, width, height, fps, crf, &preset)
-                            .map_err(|e| e.to_string())?
-                    });
+                        VideoEncoder::create_with_options(
+                            &output,
+                            width,
+                            height,
+                            fps,
+                            crf,
+                            &preset,
+                            encode_options,
+                        )
+                        .map_err(|e| e.to_string())?
+                    };
+                    // Report the codec that really ran (HEVC may have fallen
+                    // back to H.264) instead of echoing the request.
+                    codec_used = created.codec_used();
+                    fallback_note = created.fallback_note().map(str::to_string);
+                    encoder = Some(created);
                 }
                 if let Some(encoder) = encoder.as_mut() {
                     encoder
@@ -389,7 +447,11 @@ pub async fn export_video(
                     output: output_label.clone(),
                 },
             );
-            Ok(output_label.clone())
+            Ok(ExportResult {
+                output: output_label.clone(),
+                codec: codec_used.label().to_string(),
+                fallback: fallback_note,
+            })
         };
 
         let outcome = run();

@@ -1,9 +1,14 @@
-//! In-process H.264/MP4 encoding through Windows Media Foundation.
+//! In-process H.264/HEVC/MP4 encoding through Windows Media Foundation.
 //!
 //! Media Foundation ships with Windows, so exports no longer need an external
 //! encoder process. The sink writer accepts RGBA frames (converted to bottom-up
 //! BGRA here), inserts the OS colour converter, and encodes with the built-in
-//! H.264 encoder MFT.
+//! codec MFT.
+//!
+//! H.264 is always present. HEVC encoding additionally requires the optional
+//! "HEVC Video Extensions" package; [`crate::encoder::VideoEncoder`] probes for
+//! it and falls back to H.264 when it is missing, so this module simply returns
+//! an error if the HEVC MFT cannot be found or used.
 //!
 //! Every call runs on the export worker thread. Media Foundation is started
 //! once per process; COM is initialized per thread because apartment state is
@@ -15,18 +20,22 @@ use std::sync::OnceLock;
 
 use windows::core::{GUID, HSTRING, Interface};
 use windows::Win32::Media::MediaFoundation::{
-    eAVEncH264VProfile_High, IMFAttributes, IMFByteStream, IMFCollection, IMFMediaType,
-    IMFSinkWriter, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFStartup,
-    MFTranscodeGetAudioOutputAvailableTypes, MFVideoFormat_H264, MFVideoFormat_RGB32,
-    MFVideoInterlace_Progressive, MFT_ENUM_FLAG_ALL, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
+    eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8, IMFActivate, IMFAttributes,
+    IMFByteStream, IMFCollection, IMFMediaType, IMFSinkWriter, MFAudioFormat_AAC,
+    MFAudioFormat_PCM, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFStartup,
+    MFTranscodeGetAudioOutputAvailableTypes, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_RGB32, MFVideoInterlace_Progressive, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_FLAG_ALL, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
     MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
     MF_MT_SUBTYPE, MFSTARTUP_FULL, MF_VERSION,
 };
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
+
+use crate::encoder::VideoCodec;
 
 /// Audio format requested for the muxed track. Export always asks for
 /// 48 kHz stereo, the AAC encoder's preferred layout.
@@ -36,9 +45,9 @@ pub struct AudioSpec {
     pub channels: u16,
 }
 
-/// Streaming H.264/MP4 encoder backed by the Windows Media Foundation sink
-/// writer. When an [`AudioSpec`] is supplied the writer also carries an AAC
-/// track fed by interleaved 16-bit PCM.
+/// Streaming H.264/HEVC/MP4 encoder backed by the Windows Media Foundation
+/// sink writer. When an [`AudioSpec`] is supplied the writer also carries an
+/// AAC track fed by interleaved 16-bit PCM.
 pub struct MfVideoEncoder {
     writer: IMFSinkWriter,
     stream: u32,
@@ -56,12 +65,13 @@ pub struct MfVideoEncoder {
 impl MfVideoEncoder {
     /// Open an MP4 sink writer and configure an RGB32 input feeding the H.264
     /// encoder. Returns an error when Media Foundation is unavailable or the
-    /// requested resolution/codec is unsupported.
+    /// requested resolution is unsupported.
     pub fn create(path: &Path, width: u32, height: u32, fps: f64, bitrate: u64) -> Result<Self> {
-        Self::create_with_audio(path, width, height, fps, bitrate, None)
+        Self::create_with_audio(path, width, height, fps, bitrate, None, VideoCodec::H264)
     }
 
-    /// Same as [`Self::create`], optionally adding an AAC audio stream.
+    /// Same as [`Self::create`], optionally adding an AAC audio stream and
+    /// selecting the video codec.
     ///
     /// The audio input is interleaved 16-bit PCM at `audio.sample_rate`; the
     /// sink writer inserts the Media Foundation AAC encoder and muxes both
@@ -73,6 +83,7 @@ impl MfVideoEncoder {
         fps: f64,
         bitrate: u64,
         audio: Option<AudioSpec>,
+        codec: VideoCodec,
     ) -> Result<Self> {
         ensure_com();
         ensure_platform()?;
@@ -83,9 +94,22 @@ impl MfVideoEncoder {
         let (rate_num, rate_den) = frame_rate(fps);
         let bitrate = bitrate.clamp(1_000_000, u32::MAX as u64) as u32;
 
+        // HEVC encoding is an optional Windows component. Probe the encoder
+        // catalogue first so a missing HEVC MFT produces a clean error for the
+        // caller's H.264 fallback instead of a half-configured sink writer.
+        if codec == VideoCodec::Hevc && !hevc_encoder_available() {
+            return Err(anyhow!(
+                "HEVC encoder is not installed (the HEVC Video Extensions package is missing)"
+            ));
+        }
+
         let output = create_media_type()?;
         set_guid(&output, &MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        set_guid(&output, &MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+        let subtype = match codec {
+            VideoCodec::H264 => MFVideoFormat_H264,
+            VideoCodec::Hevc => MFVideoFormat_HEVC,
+        };
+        set_guid(&output, &MF_MT_SUBTYPE, &subtype)?;
         set_u32(&output, &MF_MT_AVG_BITRATE, bitrate)?;
         set_u32(
             &output,
@@ -95,7 +119,15 @@ impl MfVideoEncoder {
         set_u64(&output, &MF_MT_FRAME_SIZE, pack_size(width, height))?;
         set_u64(&output, &MF_MT_FRAME_RATE, pack_rate(rate_num, rate_den))?;
         set_u64(&output, &MF_MT_PIXEL_ASPECT_RATIO, pack_rate(1, 1))?;
-        set_u32(&output, &MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+        // Both encoder MFTs want a profile on the output type. H.264 keeps its
+        // historical High profile; HEVC uses Main 4:2:0 8-bit, which matches
+        // the RGB32 -> NV12 converter. The level is left unset so the encoder
+        // derives it from the resolution and frame rate.
+        let profile = match codec {
+            VideoCodec::H264 => eAVEncH264VProfile_High.0 as u32,
+            VideoCodec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
+        };
+        set_u32(&output, &MF_MT_MPEG2_PROFILE, profile)?;
 
         let url = HSTRING::from(path);
         let writer = win("MFCreateSinkWriterFromURL", unsafe {
@@ -442,6 +474,40 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
         b = remainder;
     }
     a.max(1)
+}
+
+/// Probe the Media Foundation encoder catalogue for an HEVC encoder MFT.
+///
+/// Windows does not include an HEVC encoder out of the box: it arrives with
+/// the optional "HEVC Video Extensions" package (or an OEM equivalent). The
+/// sink writer chooses the actual encoder, so this only checks that at least
+/// one video-encoder MFT advertises an HEVC output type. If enumeration itself
+/// fails we assume the encoder may exist and let `AddStream` decide; a real
+/// failure is handled by the H.264 fallback in `encoder.rs`.
+fn hevc_encoder_available() -> bool {
+    let output = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_HEVC,
+    };
+    let mut activates: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    let result = unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_ALL,
+            None,
+            Some(&output as *const MFT_REGISTER_TYPE_INFO),
+            &mut activates,
+            &mut count,
+        )
+    };
+    if !activates.is_null() {
+        unsafe { CoTaskMemFree(Some(activates as *const core::ffi::c_void)) };
+    }
+    match result {
+        Ok(()) => count > 0,
+        Err(_) => true,
+    }
 }
 
 /// Media Foundation startup is process-wide and reference counted; call it
