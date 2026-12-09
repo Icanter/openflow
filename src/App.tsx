@@ -182,6 +182,7 @@ const MIN_LAYER_DURATION = 0.05;
 
 // ─── Export types ────────────────────────────────────────────────────────────
 type ExportQuality = "high" | "balanced" | "web";
+type ExportCodec = "h264" | "hevc";
 
 const EXPORT_QUALITY: Record<ExportQuality, { crf: number; preset: string; label: string }> = {
   high: { crf: 16, preset: "slow", label: "High quality" },
@@ -198,12 +199,19 @@ interface ExportProgress {
   output: string;
 }
 
+interface ExportResult {
+  output: string;
+  codec: string;
+  fallback: string | null;
+}
+
 interface ExportJob {
   id: number;
   path: string;
   width: number;
   height: number;
   frames: number;
+  codec?: string;
   status: "done" | "cancelled" | "failed";
 }
 
@@ -572,6 +580,14 @@ function App() {
   const [exportScale, setExportScale] = useState(1);
   const [exportQuality, setExportQuality] = useState<ExportQuality>("balanced");
   const [exportAudio, setExportAudio] = useState(true);
+  // Codec and bitrate persist across sessions, mirroring the snap toggle.
+  const [exportCodec, setExportCodec] = useState<ExportCodec>(() =>
+    window.localStorage.getItem("openflow.exportCodec") === "hevc" ? "hevc" : "h264"
+  );
+  const [exportBitrate, setExportBitrate] = useState(
+    () => window.localStorage.getItem("openflow.exportBitrate") ?? ""
+  );
+  const [exportFallback, setExportFallback] = useState("");
   const [exportRunning, setExportRunning] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
   const [exportError, setExportError] = useState("");
@@ -1161,8 +1177,19 @@ function App() {
 
   const openExport = useCallback(() => {
     setExportError("");
+    setExportFallback("");
     setExportProgress(null);
     setExportOpen(true);
+  }, []);
+
+  const chooseExportCodec = useCallback((codec: ExportCodec) => {
+    setExportCodec(codec);
+    window.localStorage.setItem("openflow.exportCodec", codec);
+  }, []);
+
+  const changeExportBitrate = useCallback((value: string) => {
+    setExportBitrate(value);
+    window.localStorage.setItem("openflow.exportBitrate", value);
   }, []);
 
   const pickExportPath = useCallback(async () => {
@@ -1193,9 +1220,15 @@ function App() {
     const width = Math.round(comp.width * exportScale);
     const height = Math.round(comp.height * exportScale);
     const frames = Math.max(1, Math.round(comp.duration * comp.fps));
+    const parsedBitrate = Number(exportBitrate);
+    const bitrateMbps =
+      exportBitrate.trim() !== "" && Number.isFinite(parsedBitrate)
+        ? parsedBitrate
+        : undefined;
 
     pauseBackend();
     setExportError("");
+    setExportFallback("");
     setExportRunning(true);
     setExportProgress({
       frame: 0,
@@ -1207,18 +1240,31 @@ function App() {
     });
 
     try {
-      const output = await invoke<string>("export_video", {
+      const result = await invoke<ExportResult>("export_video", {
         path: exportPath,
         scale: exportScale,
         crf: quality.crf,
         preset: quality.preset,
         includeAudio: exportAudio,
+        codec: exportCodec,
+        bitrateMbps,
       });
+      const output = result.output;
+      const fallback = result.fallback ?? "";
+      setExportFallback(fallback);
       setExportJobs(jobs => [
-        { id: ++exportJobIdRef.current, path: output, width, height, frames, status: "done" as ExportJob["status"] },
+        {
+          id: ++exportJobIdRef.current,
+          path: output,
+          width,
+          height,
+          frames,
+          codec: result.codec,
+          status: "done" as ExportJob["status"],
+        },
         ...jobs,
       ].slice(0, 8));
-      flashStatus(`Exported ${output.split(/[\\/]/).pop()}`);
+      flashStatus(fallback || `Exported ${output.split(/[\\/]/).pop()} (${result.codec})`);
     } catch (e) {
       const message = String(e);
       const cancelled = message.toLowerCase().includes("cancel");
@@ -1242,7 +1288,7 @@ function App() {
     } finally {
       setExportRunning(false);
     }
-  }, [project, exportRunning, exportPath, exportQuality, exportScale, exportAudio, flashStatus, pauseBackend]);
+  }, [project, exportRunning, exportPath, exportQuality, exportScale, exportAudio, exportCodec, exportBitrate, flashStatus, pauseBackend]);
 
   const cancelExport = useCallback(() => {
     invoke("cancel_export").catch(console.error);
@@ -3765,10 +3811,37 @@ function App() {
                       title={`${q.label}: H.264 encoded by Windows Media Foundation`}
                     >
                       <span className="quality-label">{q.label}</span>
-                      <span className="quality-meta">H.264 · MP4</span>
+                      <span className="quality-meta">{exportCodec === "hevc" ? "HEVC" : "H.264"} · MP4</span>
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div className="export-field">
+                <label>Video codec</label>
+                <select
+                  className="prop-select"
+                  value={exportCodec}
+                  onChange={e => chooseExportCodec(e.target.value as ExportCodec)}
+                >
+                  <option value="h264">H.264 / AVC (always available)</option>
+                  <option value="hevc">HEVC / H.265 (falls back to H.264 if unsupported)</option>
+                </select>
+              </div>
+
+              <div className="export-field">
+                <label>Bitrate (Mbps, empty = automatic)</label>
+                <input
+                  className="export-path-input"
+                  type="number"
+                  min={1}
+                  max={100}
+                  step={0.5}
+                  placeholder="Auto"
+                  value={exportBitrate}
+                  onChange={e => changeExportBitrate(e.target.value)}
+                  title="Average bitrate between 1 and 100 Mbps; empty keeps the quality-derived rate"
+                />
               </div>
 
               <div className="export-field">
@@ -3814,6 +3887,10 @@ function App() {
                 </div>
               )}
 
+              {exportFallback && (
+                <div className="export-fallback-note">{exportFallback}</div>
+              )}
+
               {exportJobs.length > 0 && (
                 <div className="export-jobs">
                   <div className="export-jobs-title">Recent exports</div>
@@ -3823,7 +3900,7 @@ function App() {
                         {job.status === "done" ? "✓" : job.status === "cancelled" ? "✗" : "!"}
                       </span>
                       <span className="job-path">{job.path.split(/[\\/]/).pop()}</span>
-                      <span className="job-meta">{job.width}×{job.height} · {job.frames}f</span>
+                      <span className="job-meta">{job.width}×{job.height} · {job.frames}f{job.codec ? ` · ${job.codec}` : ""}</span>
                     </div>
                   ))}
                 </div>

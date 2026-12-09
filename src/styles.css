@@ -961,6 +961,12 @@ button.tree-item.missing-media.selected .tree-layer-name { color: #d8fff5; }
   justify-content: space-between;
 }
 .export-error-text { color: #e84040; }
+/* HEVC → H.264 fallback explanation from the export command. */
+.export-fallback-note {
+  margin-top: 6px; padding: 6px 8px; font-size: 11px; line-height: 1.4;
+  color: #e0b050; background: rgba(224, 176, 80, 0.10);
+  border: 1px solid rgba(224, 176, 80, 0.35); border-radius: 4px;
+}
 
 /* Job history */
 .export-jobs { margin-top: 4px; }
