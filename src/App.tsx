@@ -484,13 +484,17 @@ const MASK_PERCENT_FIELDS: { key: "x" | "y" | "w" | "h"; label: string }[] = [
   { key: "h", label: "Height" },
 ];
 
-// Old projects (and freshly created layers) have no mask; the panel shows the
-// defaults without writing anything until the user edits a control.
+// Old projects (and freshly created layers) have no mask. The renderer only
+// applies a mask when one is stored *and* enabled, so a missing mask must be
+// presented as disabled even though the rest of the defaults (full-frame
+// rectangle) are shown for editing. Reporting `enabled: true` here made the
+// panel claim a mask was active while the compositor ignored it.
 function normalizeMask(mask?: Mask | null): Mask {
   const merged = { ...DEFAULT_MASK, ...(mask ?? {}) };
   const kind = (merged.kind ?? "").trim().toLowerCase();
   return {
     ...merged,
+    enabled: mask ? merged.enabled : false,
     kind: MASK_KINDS.some(entry => entry.value === kind) ? kind : "rectangle",
   };
 }
@@ -698,6 +702,14 @@ function App() {
     layerId: string;
     value: string;
   } | null>(null);
+  // Same idea for the transition duration fields: keep the raw text while the
+  // user is typing so clearing the field or entering a leading "0" is not
+  // clamped back to the minimum on the first keystroke.
+  const [transitionDraft, setTransitionDraft] = useState<{
+    layerId: string;
+    edge: "in" | "out";
+    value: string;
+  } | null>(null);
 
   // ── Export / render queue ──────────────────────────────────────────────────
   const [exportOpen, setExportOpen] = useState(false);
@@ -783,13 +795,15 @@ function App() {
   const applyZoom = useCallback((nextZoom: number, anchorPx: number) => {
     const clampedZoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, nextZoom));
     if (Math.abs(clampedZoom - zoom) < 1e-6) return;
-    const width = viewportWidth > 0 ? viewportWidth : 1;
+    // Use the same fallback width as `pixelsPerSecond`; using 1px here made the
+    // first wheel-zoom (before the ResizeObserver reports) jump the scrollbar.
+    const width = timelineWidth;
     const anchorTime = clampedScrollTime + anchorPx / pixelsPerSecond;
     const nextPps = (width / Math.max(duration, 1e-6)) * clampedZoom;
     const nextMaxScroll = Math.max(0, duration - width / nextPps);
     setZoom(clampedZoom);
     setScrollTime(Math.min(nextMaxScroll, Math.max(0, anchorTime - anchorPx / nextPps)));
-  }, [duration, viewportWidth, clampedScrollTime, pixelsPerSecond, zoom]);
+  }, [duration, timelineWidth, clampedScrollTime, pixelsPerSecond, zoom]);
 
   const zoomAroundPlayhead = useCallback((nextZoom: number) => {
     const width = viewportWidth > 0 ? viewportWidth : 1;
@@ -2462,11 +2476,15 @@ function App() {
   }, [refresh, flashStatus]);
 
   // Update the selected layer's mask. Reads the current layer from state so
-  // consecutive slider edits always build on the latest mask object.
+  // consecutive slider edits always build on the latest mask object. Editing a
+  // control on a layer with no mask creates one and enables it: otherwise the
+  // edit would be stored in a disabled mask and the layer would not change.
   const updateSelectedMask = useCallback((patch: Partial<Mask>) => {
     const layer = layers.find(l => l.id === primaryLayerId);
     if (!layer) return;
+    const hadMask = layer.mask != null;
     const mask = { ...normalizeMask(layer.mask), ...patch };
+    if (!hadMask && !("enabled" in patch)) mask.enabled = true;
     updateLayerField(layer, { mask });
   }, [layers, primaryLayerId, updateLayerField]);
 
@@ -2543,6 +2561,22 @@ function App() {
     if (!Number.isFinite(raw)) return DEFAULT_TRANSITION_DURATION;
     return Math.min(upper, Math.max(MIN_TRANSITION_DURATION, raw));
   }, []);
+
+  // Store the raw text while typing and only commit finite, positive values.
+  // The previous implementation clamped `parseFloat("")` to the default on
+  // every keystroke, so the field could not be cleared or typed into.
+  const changeTransitionDuration = useCallback((
+    edge: "in" | "out",
+    layer: Layer,
+    current: TransitionSpec,
+    raw: string,
+  ) => {
+    setTransitionDraft({ layerId: layer.id, edge, value: raw });
+    const parsed = parseFloat(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      setTransition(edge, { ...current, duration: clampTransitionDuration(parsed, layer) });
+    }
+  }, [setTransition, clampTransitionDuration]);
 
   // ── Source trimming ────────────────────────────────────────────────────────
   // Move the source in/out window of a media layer. The backend clamps the
@@ -3957,15 +3991,19 @@ function App() {
                             min={MIN_TRANSITION_DURATION}
                             max={Math.min(MAX_TRANSITION_DURATION, selectedLayer.duration)}
                             step={0.05}
-                            value={transitionIn.duration}
+                            value={
+                              transitionDraft
+                              && transitionDraft.layerId === selectedLayer.id
+                              && transitionDraft.edge === "in"
+                                ? transitionDraft.value
+                                : transitionIn.duration
+                            }
                             disabled={selectedLayer.locked}
                             title="In transition length in seconds"
                             onChange={e =>
-                              setTransition("in", {
-                                ...transitionIn,
-                                duration: clampTransitionDuration(parseFloat(e.target.value), selectedLayer),
-                              })
+                              changeTransitionDuration("in", selectedLayer, transitionIn, e.target.value)
                             }
+                            onBlur={() => setTransitionDraft(null)}
                           />
                         </div>
                         <div className="prop-row">
@@ -4019,15 +4057,19 @@ function App() {
                             min={MIN_TRANSITION_DURATION}
                             max={Math.min(MAX_TRANSITION_DURATION, selectedLayer.duration)}
                             step={0.05}
-                            value={transitionOut.duration}
+                            value={
+                              transitionDraft
+                              && transitionDraft.layerId === selectedLayer.id
+                              && transitionDraft.edge === "out"
+                                ? transitionDraft.value
+                                : transitionOut.duration
+                            }
                             disabled={selectedLayer.locked}
                             title="Out transition length in seconds"
                             onChange={e =>
-                              setTransition("out", {
-                                ...transitionOut,
-                                duration: clampTransitionDuration(parseFloat(e.target.value), selectedLayer),
-                              })
+                              changeTransitionDuration("out", selectedLayer, transitionOut, e.target.value)
                             }
+                            onBlur={() => setTransitionDraft(null)}
                           />
                         </div>
                         <div className="prop-row">
@@ -4425,7 +4467,7 @@ function App() {
                       key={key}
                       className={`quality-btn ${exportQuality === key ? "active" : ""}`}
                       onClick={() => setExportQuality(key)}
-                      title={`${q.label}: H.264 encoded by Windows Media Foundation`}
+                      title={`${q.label}: ${exportCodec === "hevc" ? "HEVC" : "H.264"} encoded by Windows Media Foundation`}
                     >
                       <span className="quality-label">{q.label}</span>
                       <span className="quality-meta">{exportCodec === "hevc" ? "HEVC" : "H.264"} · MP4</span>
