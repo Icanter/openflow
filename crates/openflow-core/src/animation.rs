@@ -28,6 +28,14 @@ pub fn evaluate_keyframe<T: Clone + std::ops::Add<Output = T> + std::ops::Sub<Ou
     Some(prev.value.clone() + (next.value.clone() - prev.value.clone()) * eased)
 }
 
+/// Public easing entry point.
+///
+/// Keyframe interpolation and clip transitions share this function so both use
+/// exactly the same curve maths. Input is clamped to `0..=1`.
+pub fn ease(t: f64, easing: &EasingType) -> f64 {
+    apply_easing(t.clamp(0.0, 1.0), easing)
+}
+
 fn apply_easing(t: f64, easing: &EasingType) -> f64 {
     match easing {
         EasingType::Linear => t,
@@ -243,5 +251,13 @@ mod tests {
         let mid = evaluate_keyframe(&keys, 2.0).expect("two keyframes interpolate");
         assert!((mid.x - 4.0).abs() < 1e-9);
         assert!(mid.y.abs() < 1e-9);
+    }
+
+    #[test]
+    fn public_ease_clamps_input_and_matches_keyframe_curves() {
+        assert_eq!(ease(-1.0, &EasingType::Linear), 0.0);
+        assert_eq!(ease(2.0, &EasingType::Linear), 1.0);
+        assert!((ease(0.5, &EasingType::EaseInQuad) - 0.25).abs() < 1e-9);
+        assert!((ease(0.5, &EasingType::EaseInOutQuad) - 0.5).abs() < 1e-9);
     }
 }

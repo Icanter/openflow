@@ -64,7 +64,7 @@ impl std::ops::Mul<f64> for Point {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EasingType {
     Linear,
     EaseInQuad, EaseOutQuad, EaseInOutQuad,
@@ -73,6 +73,38 @@ pub enum EasingType {
     EaseInBack, EaseOutBack, EaseInOutBack,
     EaseInElastic, EaseOutElastic, EaseInOutElastic,
     EaseInBounce, EaseOutBounce, EaseInOutBounce,
+}
+
+impl EasingType {
+    /// Resolve an easing curve from its serialized name.
+    ///
+    /// Matching is case-insensitive so project files and the UI can use the
+    /// historical `EaseInOutQuad` spelling. Unknown names fall back to
+    /// [`EasingType::Linear`], which keeps transitions predictable.
+    pub fn from_name(name: &str) -> EasingType {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "linear" => EasingType::Linear,
+            "easeinquad" => EasingType::EaseInQuad,
+            "easeoutquad" => EasingType::EaseOutQuad,
+            "easeinoutquad" => EasingType::EaseInOutQuad,
+            "easeincubic" => EasingType::EaseInCubic,
+            "easeoutcubic" => EasingType::EaseOutCubic,
+            "easeinoutcubic" => EasingType::EaseInOutCubic,
+            "easeinexpo" => EasingType::EaseInExpo,
+            "easeoutexpo" => EasingType::EaseOutExpo,
+            "easeinoutexpo" => EasingType::EaseInOutExpo,
+            "easeinback" => EasingType::EaseInBack,
+            "easeoutback" => EasingType::EaseOutBack,
+            "easeinoutback" => EasingType::EaseInOutBack,
+            "easeinelastic" => EasingType::EaseInElastic,
+            "easeoutelastic" => EasingType::EaseOutElastic,
+            "easeinoutelastic" => EasingType::EaseInOutElastic,
+            "easeinbounce" => EasingType::EaseInBounce,
+            "easeoutbounce" => EasingType::EaseOutBounce,
+            "easeinoutbounce" => EasingType::EaseInOutBounce,
+            _ => EasingType::Linear,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +127,108 @@ pub struct LayerAnimation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum LayerType {
     Video, Image, Text, Shape, Audio, Null,
+}
+
+/// Shortest and longest clip transition, in seconds.
+pub const MIN_TRANSITION_DURATION: f64 = 0.05;
+pub const MAX_TRANSITION_DURATION: f64 = 5.0;
+
+fn default_transition_kind() -> String {
+    "fade".to_string()
+}
+
+fn default_transition_duration() -> f64 {
+    0.5
+}
+
+/// A transition on one edge of a clip.
+///
+/// `kind` is one of `fade`, `dipToBlack`, `wipeLeft`, `wipeRight`, `wipeUp`,
+/// `wipeDown`, or `iris`; unknown values render as `fade`. `easing` reuses the
+/// [`EasingType`] names and defaults to linear when unset. `duration` is
+/// clamped to `0.05..=min(5.0, layer.duration)` when the frame is rendered.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransitionSpec {
+    #[serde(default = "default_transition_kind")]
+    pub kind: String,
+    #[serde(default = "default_transition_duration")]
+    pub duration: f64,
+    #[serde(default)]
+    pub easing: Option<String>,
+}
+
+impl Default for TransitionSpec {
+    fn default() -> Self {
+        Self {
+            kind: default_transition_kind(),
+            duration: default_transition_duration(),
+            easing: None,
+        }
+    }
+}
+
+impl TransitionSpec {
+    /// Transition length clamped to the supported range and the layer length.
+    ///
+    /// Non-finite durations fall back to the minimum so a corrupt project can
+    /// never produce a NaN progress value.
+    pub fn clamped_duration(&self, layer_duration: f64) -> f64 {
+        let upper = if layer_duration.is_finite() {
+            layer_duration.clamp(MIN_TRANSITION_DURATION, MAX_TRANSITION_DURATION)
+        } else {
+            MAX_TRANSITION_DURATION
+        };
+        if self.duration.is_finite() {
+            self.duration.clamp(MIN_TRANSITION_DURATION, upper)
+        } else {
+            MIN_TRANSITION_DURATION
+        }
+    }
+
+    /// Easing curve for this transition, defaulting to linear.
+    pub fn easing_type(&self) -> EasingType {
+        self.easing
+            .as_deref()
+            .map(EasingType::from_name)
+            .unwrap_or(EasingType::Linear)
+    }
+}
+
+/// Which edge of a clip a transition belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransitionEdge {
+    In,
+    Out,
+}
+
+/// Progress of a clip transition at `elapsed` seconds into the layer.
+///
+/// Returns `1.0` (the identity value) when the edge has no transition, which
+/// is why layers without transitions render exactly as they did before the
+/// feature existed. Within the transition window the value ramps linearly from
+/// `0.0` to `1.0` for an in edge and from `1.0` to `0.0` for an out edge.
+pub fn transition_progress(
+    elapsed: f64,
+    layer_duration: f64,
+    spec: Option<&TransitionSpec>,
+    edge: TransitionEdge,
+) -> f64 {
+    let Some(spec) = spec else {
+        return 1.0;
+    };
+    let duration = spec.clamped_duration(layer_duration);
+    let layer_duration = if layer_duration.is_finite() {
+        layer_duration.max(0.0)
+    } else {
+        0.0
+    };
+    let elapsed = if elapsed.is_finite() { elapsed } else { 0.0 };
+    let raw = match edge {
+        TransitionEdge::In => elapsed / duration,
+        TransitionEdge::Out => (layer_duration - elapsed) / duration,
+    };
+    raw.clamp(0.0, 1.0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,6 +310,12 @@ pub struct Layer {
     /// field load with an empty list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<ActiveEffect>,
+    /// Transition applied as the layer enters its timeline window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_in: Option<TransitionSpec>,
+    /// Transition applied as the layer leaves its timeline window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_out: Option<TransitionSpec>,
 }
 
 impl Layer {
@@ -220,7 +360,18 @@ impl Layer {
             shadow_blur: None,
             shadow_offset: None,
             effects: Vec::new(),
+            transition_in: None,
+            transition_out: None,
         }
+    }
+
+    /// Progress of the transition on `edge` at `elapsed` seconds into the clip.
+    pub fn transition_progress(&self, elapsed: f64, edge: TransitionEdge) -> f64 {
+        let spec = match edge {
+            TransitionEdge::In => self.transition_in.as_ref(),
+            TransitionEdge::Out => self.transition_out.as_ref(),
+        };
+        transition_progress(elapsed, self.duration, spec, edge)
     }
 
     /// Frames covered by this layer at the given fps.
@@ -544,5 +695,106 @@ mod tests {
         assert_eq!(layer.source_span(), (1.0, 4.0));
         // The mapped source time is clamped to the same length.
         assert!((layer.source_time_at(10.0) - (4.0 - 1e-6)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn old_layer_json_defaults_transitions_to_none() {
+        let layer = video_layer();
+        let json = serde_json::to_value(&layer).unwrap();
+        let mut old = json.as_object().unwrap().clone();
+        old.remove("transitionIn");
+        old.remove("transitionOut");
+        let parsed: Layer = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
+        assert!(parsed.transition_in.is_none());
+        assert!(parsed.transition_out.is_none());
+    }
+
+    #[test]
+    fn transition_spec_round_trips_through_json() {
+        let mut layer = video_layer();
+        layer.transition_in = Some(TransitionSpec {
+            kind: "wipeLeft".to_string(),
+            duration: 1.25,
+            easing: Some("EaseOutQuad".to_string()),
+        });
+        layer.transition_out = Some(TransitionSpec {
+            kind: "dipToBlack".to_string(),
+            duration: 0.75,
+            easing: None,
+        });
+
+        let json = serde_json::to_value(&layer).unwrap();
+        let parsed: Layer = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.transition_in, layer.transition_in);
+        assert_eq!(parsed.transition_out, layer.transition_out);
+
+        // The wire format is camelCase, matching the frontend interface.
+        let spec = serde_json::to_value(&layer.transition_in).unwrap();
+        assert_eq!(spec["kind"], "wipeLeft");
+        assert_eq!(spec["duration"], 1.25);
+        assert_eq!(spec["easing"], "EaseOutQuad");
+    }
+
+    #[test]
+    fn transition_duration_and_progress_are_clamped() {
+        let long = TransitionSpec {
+            kind: "fade".to_string(),
+            duration: 100.0,
+            easing: None,
+        };
+        assert_eq!(long.clamped_duration(5.0), MAX_TRANSITION_DURATION);
+        assert_eq!(long.clamped_duration(1.0), 1.0);
+
+        let short = TransitionSpec {
+            kind: "fade".to_string(),
+            duration: 0.0,
+            easing: None,
+        };
+        assert_eq!(short.clamped_duration(5.0), MIN_TRANSITION_DURATION);
+
+        let nan = TransitionSpec {
+            kind: "fade".to_string(),
+            duration: f64::NAN,
+            easing: None,
+        };
+        assert_eq!(nan.clamped_duration(5.0), MIN_TRANSITION_DURATION);
+
+        let mut layer = video_layer(); // duration = 5.0
+        layer.transition_in = Some(TransitionSpec {
+            kind: "fade".to_string(),
+            duration: 1.0,
+            easing: None,
+        });
+        assert_eq!(layer.transition_progress(0.0, TransitionEdge::In), 0.0);
+        assert_eq!(layer.transition_progress(0.5, TransitionEdge::In), 0.5);
+        assert_eq!(layer.transition_progress(2.0, TransitionEdge::In), 1.0);
+        assert_eq!(layer.transition_progress(-1.0, TransitionEdge::In), 0.0);
+        // No transition on the out edge is the identity.
+        assert_eq!(layer.transition_progress(0.0, TransitionEdge::Out), 1.0);
+
+        layer.transition_out = Some(TransitionSpec {
+            kind: "fade".to_string(),
+            duration: 2.0,
+            easing: None,
+        });
+        assert_eq!(layer.transition_progress(3.0, TransitionEdge::Out), 1.0);
+        assert_eq!(layer.transition_progress(4.0, TransitionEdge::Out), 0.5);
+        assert_eq!(layer.transition_progress(5.0, TransitionEdge::Out), 0.0);
+    }
+
+    #[test]
+    fn easing_names_resolve_and_unknown_names_are_linear() {
+        assert_eq!(EasingType::from_name("EaseInOutQuad"), EasingType::EaseInOutQuad);
+        assert_eq!(EasingType::from_name(" easeoutback "), EasingType::EaseOutBack);
+        assert_eq!(EasingType::from_name("not-a-curve"), EasingType::Linear);
+        assert_eq!(
+            TransitionSpec {
+                kind: "fade".to_string(),
+                duration: 1.0,
+                easing: None,
+            }
+            .easing_type(),
+            EasingType::Linear
+        );
     }
 }
