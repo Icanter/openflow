@@ -132,6 +132,18 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   rate). HEVC uses the Media Foundation HEVC MFT when the optional Windows
   package is installed and transparently falls back to H.264 otherwise; the
   result reports the codec actually used.
+- **Layer grouping** (`feat/grouping`): Ctrl/Cmd+G groups the selected layers and
+  Ctrl/Cmd+Shift+G ungroups them. `Layer.groupId` persists in the project;
+  plain click/drag on a grouped clip operates on every unlocked sibling, and
+  `move_layers` expands groups server-side so the preview and committed move
+  agree. Pasted/duplicated layers are remapped to fresh group ids, and grouped
+  clips show a small Group badge. Nested groups and pre-comps are out of scope
+  for this v1.
+- **Audio scrubbing** (`feat/audio-scrub`): dragging the playhead plays a short
+  (~120 ms) audio burst at the dragged time, throttled to one request per 80 ms.
+  The burst stops itself on the audio thread and is skipped during normal
+  playback; normal Play clears the burst end so regular playback is never cut
+  short.
 - **Undo/redo** (`src-tauri/src/history.rs`): every mutating command snapshots
   the project first; rapid edits (slider drags, typing) coalesce into one step.
   Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y and titlebar buttons. 100 steps max.
@@ -302,8 +314,9 @@ present in CI).
 
 ## Next Steps (suggested order)
 
-1. **Grouping and pre-comps** — the multi-select foundation exists
-2. **Audio scrubbing** and Opus/AC-3 decode (needs a codec decision)
+1. **Pre-comps** — single-level grouping exists; nested groups and
+   pre-compositions remain
+2. **Opus/AC-3/E-AC-3/DTS decode** (needs a codec decision)
 3. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
 4. **ML effects** — convert TFLite models from the APK to ONNX
 5. **Code signing** and broader export containers
@@ -311,8 +324,8 @@ present in CI).
 Done recently: playback decode-ahead/cache, portable projects and relinking,
 blend modes/shapes/lock enforcement, waveforms/solo/master bus, timeline
 snapping and ripple delete, full text styling, per-layer speed, per-layer
-masks, clip transitions, timeline zoom, HEVC export, and library tests in CI —
-see Tasks 9–14 below.
+masks, clip transitions, timeline zoom, HEVC export, layer grouping, audio
+scrubbing, and library tests in CI — see Tasks 9–16 below.
 
 ## Architecture Decisions
 
@@ -329,13 +342,18 @@ verbatim. Feature-level inspiration with original implementation is fine.
 ## Handoff for the next agent (updated 2026-12-09)
 
 ### Verified state
+- Third feature wave (layer grouping, audio scrubbing) is integrated on
+  `integration/wave4`; branch heads `33baf4f` (grouping) and `7b57567`
+  (scrubbing) each passed both CI jobs, and the combined tree passes
+  `tsc --noEmit` + `vite build` with no merge conflicts.
 - Second feature wave (masks, clip transitions, timeline zoom, HEVC export) is
-  integrated on `tmp-integration` with branch heads `d943872` (masks), `a6d8258`
+  merged into `main` as `7716347` with branch heads `d943872` (masks), `a6d8258`
   (transitions), `52e922d` (zoom) and `c49299f` (HEVC); each branch was
-  dispatched to CI and the combined tree passes `tsc --noEmit` + `vite build`.
-  The only merge conflicts were the adjacent `Layer` fields/tests in
-  `types.rs` and the shared isolation path/sections in `compositor.rs` /
-  `App.tsx`, all resolved by hand.
+  dispatched to CI and the integrated tree is validated by main run
+  `48234540583`. The only merge conflicts were the adjacent `Layer` fields/tests
+  in `types.rs` and the shared isolation path/sections in `compositor.rs` /
+  `App.tsx`, all resolved by hand. A follow-up fix (`b04a3dd`) corrected the
+  mask toggle state and transition-duration editing.
 - Feature wave (playback, relink, compositor controls, audio mix, snapping,
   text styling, speed) is merged into `main` as `e3a44c9`; each branch passed
   `build-windows` + the new `Test library crates` job, and the integrated tree
@@ -385,8 +403,9 @@ verbatim. Feature-level inspiration with original implementation is fine.
   branches kept on GitHub for history: `feat/playback`, `feat/relink`,
   `feat/compositor-controls`, `feat/audio-mix`, `feat/ci-tests`,
   `feat/snapping`, `feat/text-styling`, `feat/speed-remap`, `feat/masks`,
-  `feat/transitions`, `feat/export-hevc`, `feat/timeline-zoom` (all merged
-  into `main`), plus the older `feat/source-trim` and `feat/audio-export`.
+  `feat/transitions`, `feat/export-hevc`, `feat/timeline-zoom`, `feat/grouping`,
+  `feat/audio-scrub` (all merged into `main`), plus the older `feat/source-trim`
+  and `feat/audio-export`.
 - The repo is cloned at `D:\Opencode\openflow` again (fresh clone on
   2026-12-01); `npm install` has been run.
 
@@ -585,14 +604,35 @@ the compositor fallbacks, so newly applied effects are visible immediately.
   codec/bitrate controls were completed; all timeline geometry now uses the
   px coordinate helpers.
 
+### Task 15: layer grouping — DONE (2026-12-09)
+- `Layer.groupId` (optional, serde-compatible with old projects) plus
+  `group_layers` / `ungroup_layers`, each one history step.
+- `move_layers` expands the request to every unlocked sibling, so direct command
+  callers cannot move half a group; the frontend expands the same ids for the
+  drag preview.
+- Plain click/drag on a grouped clip selects/moves the whole group; Ctrl/Cmd+G
+  groups, Ctrl/Cmd+Shift+G ungroups, toolbar buttons and clip badges included.
+- Paste/duplicate remaps each source group to a fresh id so copies stay
+  independent. Nested groups and pre-comps remain out of scope.
+
+### Task 16: audio scrubbing — DONE (2026-12-09)
+- `audio_scrub(time)` starts a ~120 ms burst at the dragged playhead time; the
+  audio thread stops it on its own (`scrub_end`) instead of leaving playback
+  running. Normal Play/Pause clear the burst marker.
+- Frontend throttles requests to one per 80 ms, skips them during normal
+  playback, and fires them without awaiting so ruler drags stay responsive.
+
 ### Other known gaps
 - MKV audio codecs Opus, AC-3, E-AC-3 and DTS are not supported by the enabled
   symphonia features; those files preview silently unless a native decoder is
   added (licensing decision).
 - Preview decode is still per requested frame (decode-ahead + LRU cache, no
   streaming ring buffer).
-- Still missing: grouping, pre-comps, audio scrubbing, and snapping in the
-  project panel.
+- Still missing: pre-comps, nested groups, and snapping in the project panel.
+- Grouping is single-level: Ctrl/Cmd+click toggles only the clicked layer, and
+  locked siblings are excluded from group move/select.
+- Audio scrubbing has no edge fade, so bursts can click slightly at buffer
+  boundaries; the cutoff can overshoot by one output buffer.
 - HEVC export depends on the optional Windows HEVC Video Extensions package;
   without it exports fall back to H.264 (reported in the export dialog).
 - Clip transitions are per-clip edge effects, not linked cross-clip dissolves
