@@ -972,12 +972,86 @@ fn insert_layers(mut layers: Vec<Layer>, state: State<AppState>) -> Result<Proje
         return Ok(project.clone());
     }
     record_history(&state, project);
+    let mut group_remap: HashMap<String, String> = HashMap::new();
     for layer in &mut layers {
         layer.id = Uuid::new_v4();
         layer.start_time = (layer.start_time + 0.5).max(0.0);
+        // Copies of grouped layers get their own group instead of joining the
+        // source group.
+        if let Some(source_group) = layer.group_id.take() {
+            let mapped = group_remap
+                .entry(source_group)
+                .or_insert_with(|| Uuid::new_v4().to_string());
+            layer.group_id = Some(mapped.clone());
+        }
     }
     for layer in layers {
         project.add_layer(layer);
+    }
+    project.touch();
+    Ok(project.clone())
+}
+
+/// Put several layers into one group so they select and move together.
+///
+/// Fewer than two existing layers is a no-op: there is nothing to group. The
+/// operation is a single history step.
+#[tauri::command]
+fn group_layers(ids: Vec<String>, state: State<AppState>) -> Result<Project, String> {
+    let mut parsed = Vec::with_capacity(ids.len());
+    for id in ids {
+        parsed.push(Uuid::parse_str(&id).map_err(|e| e.to_string())?);
+    }
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let existing: Vec<Uuid> = parsed
+        .into_iter()
+        .filter(|id| project.layer(*id).is_some())
+        .collect();
+    if existing.len() < 2 {
+        return Ok(project.clone());
+    }
+    record_history(&state, project);
+    let group_id = Uuid::new_v4().to_string();
+    for layer in project.layers.iter_mut() {
+        if existing.contains(&layer.id) {
+            layer.group_id = Some(group_id.clone());
+        }
+    }
+    project.touch();
+    Ok(project.clone())
+}
+
+/// Clear the group assignment from the given layers and every sibling in the
+/// same group. One history step; ungrouped layers are left untouched.
+#[tauri::command]
+fn ungroup_layers(ids: Vec<String>, state: State<AppState>) -> Result<Project, String> {
+    let mut parsed = Vec::with_capacity(ids.len());
+    for id in ids {
+        parsed.push(Uuid::parse_str(&id).map_err(|e| e.to_string())?);
+    }
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let mut group_ids: Vec<String> = Vec::new();
+    for id in &parsed {
+        if let Some(group_id) = project.layer(*id).and_then(|layer| layer.group_id.clone()) {
+            if !group_ids.contains(&group_id) {
+                group_ids.push(group_id);
+            }
+        }
+    }
+    if group_ids.is_empty() {
+        return Ok(project.clone());
+    }
+    record_history(&state, project);
+    for layer in project.layers.iter_mut() {
+        if layer
+            .group_id
+            .as_ref()
+            .map_or(false, |group_id| group_ids.contains(group_id))
+        {
+            layer.group_id = None;
+        }
     }
     project.touch();
     Ok(project.clone())
@@ -1000,6 +1074,27 @@ fn move_layers(
     }
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    // Asking to move one member of a group moves the whole group: pull in every
+    // unlocked sibling that shares a group id with a requested layer.
+    let group_ids: Vec<String> = parsed
+        .iter()
+        .filter_map(|id| project.layer(*id))
+        .filter_map(|layer| layer.group_id.clone())
+        .collect();
+    if !group_ids.is_empty() {
+        for layer in &project.layers {
+            if layer.locked || parsed.contains(&layer.id) {
+                continue;
+            }
+            if layer
+                .group_id
+                .as_ref()
+                .map_or(false, |group_id| group_ids.contains(group_id))
+            {
+                parsed.push(layer.id);
+            }
+        }
+    }
     let existing: Vec<Uuid> = parsed
         .into_iter()
         .filter(|id| project.layer(*id).map(|layer| !layer.locked).unwrap_or(false))
@@ -1951,6 +2046,8 @@ fn main() {
             delete_layers,
             ripple_delete_layers,
             insert_layers,
+            group_layers,
+            ungroup_layers,
             move_layers,
             add_keyframe,
             remove_keyframe,

@@ -496,6 +496,17 @@ body {
   position: relative; z-index: 1;
 }
 
+/* Small "Group" tag shown on clips that belong to a layer group. */
+.clip-group-badge {
+  position: relative; z-index: 1; flex-shrink: 0;
+  margin-left: 4px; padding: 0 4px;
+  font-size: 8px; line-height: 13px;
+  letter-spacing: 0.04em; text-transform: uppercase;
+  color: #9fe8d3; background: rgba(0, 212, 170, 0.16);
+  border: 1px solid rgba(0, 212, 170, 0.35);
+  border-radius: 2px; pointer-events: none;
+}
+
 /* Audio waveform drawn inside a clip bar. */
 .clip-waveform {
   position: absolute; inset: 0;
