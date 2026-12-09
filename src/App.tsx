@@ -749,6 +749,9 @@ function App() {
   const timelineViewportRef = useRef<HTMLDivElement | null>(null);
   // Signature of the clips currently decoded by the Rust audio engine.
   const audioSigRef = useRef("");
+  // Timestamp of the last playhead scrub-audio request, so fast drags send at
+  // most one short burst every ~80 ms.
+  const scrubAudioRef = useRef(0);
   // Preview frame cache + request bookkeeping. Declared early so project
   // mutations can invalidate cached/in-flight frames.
   const frameCacheRef = useRef(new Map<number, string>());
@@ -2961,6 +2964,19 @@ function App() {
     const rect = element.getBoundingClientRect();
     const time = Math.min(duration, Math.max(0, pxToTime(clientX - rect.left)));
     seekToFrame(time * fps);
+    // Audible scrubbing: play a short local burst at the dragged time. Skip it
+    // while normal playback is running and throttle so a fast drag does not
+    // flood the backend. Fire-and-forget so the drag stays responsive.
+    if (!playingRef.current) {
+      const now = performance.now();
+      // Time-based throttle only: checking the time delta as well would bypass
+      // the limit on fast drags (one pointer event moves far more than 50 ms)
+      // and flood the audio thread with overlapping bursts.
+      if (now - scrubAudioRef.current >= 80) {
+        scrubAudioRef.current = now;
+        invoke("audio_scrub", { time }).catch(() => {});
+      }
+    }
   }, [pxToTime, duration, fps, seekToFrame]);
 
   const onRulerPointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {

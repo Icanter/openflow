@@ -2080,6 +2080,7 @@ fn main() {
             audio::audio_pause,
             audio::audio_gains,
             audio::audio_seek,
+            audio::audio_scrub,
             audio::audio_position,
         ])
         .run(tauri::generate_context!())
