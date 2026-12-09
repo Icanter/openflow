@@ -110,6 +110,28 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   `source_span`). Preview, prefetch, export video, audio decode, and the export
   mixer all honor it; audio is resampled (pitch shift expected). The properties
   panel exposes a speed field, presets, and the consumed source range.
+- **Per-layer masks** (`feat/masks`): `Layer.mask` holds a rectangle or ellipse
+  with a normalised centre/size, rotation, feather (composition pixels),
+  opacity and invert. Masked layers always render through the isolation buffer;
+  coverage multiplies alpha after effects and before compositing, so preview
+  and export match. The properties panel has a compact Mask section. Layers
+  without a mask keep byte-identical output.
+- **Clip transitions** (`feat/transitions`): `Layer.transitionIn/Out` supports
+  `fade`, `dipToBlack`, four directional wipes and `iris`, with per-edge
+  duration (0.05 s–min(5 s, clip)) and any `EasingType` curve (linear by
+  default). They run in the isolation path after the mask, and timeline clips
+  show proportional edge markers.
+- **Timeline zoom** (`feat/timeline-zoom`): Ctrl/Cmd+wheel zooms around the
+  pointer, plain/Shift wheel scrolls horizontally, `+`/`-` zoom around the
+  playhead and `0` fits the composition. One `timeToPx`/`pxToTime` pair drives
+  the ruler, clips, playhead, snap guide and keyframe markers; the ruler uses an
+  adaptive mm:ss step, playback auto-follows the playhead, and a thin scrollbar
+  mirrors the horizontal offset.
+- **HEVC export** (`feat/export-hevc`): the export dialog selects H.264 or HEVC
+  (H.265) and an optional 1–100 Mbps bitrate (empty keeps the CRF-derived
+  rate). HEVC uses the Media Foundation HEVC MFT when the optional Windows
+  package is installed and transparently falls back to H.264 otherwise; the
+  result reports the codec actually used.
 - **Undo/redo** (`src-tauri/src/history.rs`): every mutating command snapshots
   the project first; rapid edits (slider drags, typing) coalesce into one step.
   Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y and titlebar buttons. 100 steps max.
@@ -281,16 +303,16 @@ present in CI).
 ## Next Steps (suggested order)
 
 1. **Grouping and pre-comps** — the multi-select foundation exists
-2. **Masks** — per-layer shape masks with feather/opacity
-3. **Transitions** — cross-dissolve/wipes between adjacent clips
-4. **Audio scrubbing** and Opus/AC-3 decode (needs a codec decision)
-5. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
-6. **ML effects** — convert TFLite models from the APK to ONNX
+2. **Audio scrubbing** and Opus/AC-3 decode (needs a codec decision)
+3. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
+4. **ML effects** — convert TFLite models from the APK to ONNX
+5. **Code signing** and broader export containers
 
 Done recently: playback decode-ahead/cache, portable projects and relinking,
 blend modes/shapes/lock enforcement, waveforms/solo/master bus, timeline
-snapping and ripple delete, full text styling, per-layer speed, and library
-tests in CI — see Tasks 9–13 below.
+snapping and ripple delete, full text styling, per-layer speed, per-layer
+masks, clip transitions, timeline zoom, HEVC export, and library tests in CI —
+see Tasks 9–14 below.
 
 ## Architecture Decisions
 
@@ -304,9 +326,16 @@ tests in CI — see Tasks 9–13 below.
 Do NOT copy KeyFlow's exact layout XMLs, drawables, icons, fonts, or shader source
 verbatim. Feature-level inspiration with original implementation is fine.
 
-## Handoff for the next agent (updated 2026-12-08)
+## Handoff for the next agent (updated 2026-12-09)
 
 ### Verified state
+- Second feature wave (masks, clip transitions, timeline zoom, HEVC export) is
+  integrated on `tmp-integration` with branch heads `d943872` (masks), `a6d8258`
+  (transitions), `52e922d` (zoom) and `c49299f` (HEVC); each branch was
+  dispatched to CI and the combined tree passes `tsc --noEmit` + `vite build`.
+  The only merge conflicts were the adjacent `Layer` fields/tests in
+  `types.rs` and the shared isolation path/sections in `compositor.rs` /
+  `App.tsx`, all resolved by hand.
 - Feature wave (playback, relink, compositor controls, audio mix, snapping,
   text styling, speed) is merged into `main` as `e3a44c9`; each branch passed
   `build-windows` + the new `Test library crates` job, and the integrated tree
@@ -355,8 +384,9 @@ verbatim. Feature-level inspiration with original implementation is fine.
 - **No other feature work is in progress on the remote.** Remote feature
   branches kept on GitHub for history: `feat/playback`, `feat/relink`,
   `feat/compositor-controls`, `feat/audio-mix`, `feat/ci-tests`,
-  `feat/snapping`, `feat/text-styling`, `feat/speed-remap` (all merged into
-  `main`), plus the older `feat/source-trim` and `feat/audio-export`.
+  `feat/snapping`, `feat/text-styling`, `feat/speed-remap`, `feat/masks`,
+  `feat/transitions`, `feat/export-hevc`, `feat/timeline-zoom` (all merged
+  into `main`), plus the older `feat/source-trim` and `feat/audio-export`.
 - The repo is cloned at `D:\Opencode\openflow` again (fresh clone on
   2026-12-01); `npm install` has been run.
 
@@ -536,14 +566,37 @@ the compositor fallbacks, so newly applied effects are visible immediately.
   waveform peaks, and the properties Speed panel are speed-aware.
 - CI runs `cargo test` for the pure library crates in a separate job.
 
+### Task 14: masks, transitions, export codec, timeline zoom — DONE (2026-12-09)
+- Masks (`feat/masks`, `d943872`): rectangle/ellipse with feather, opacity,
+  rotation and invert; evaluated in output-pixel space after effects so preview
+  and export clip identically.
+- Clip transitions (`feat/transitions`, `a6d8258`): fade, dip-to-black, wipe
+  left/right/up/down and iris, each with duration and easing; identity when the
+  fields are absent.
+- Timeline zoom (`feat/timeline-zoom`, `52e922d`): 1–20× zoom anchored at the
+  pointer, wheel scrolling, `+`/`-`/`0` shortcuts, adaptive mm:ss ruler,
+  scrollbar and playhead auto-follow; drag/trim/snap math converted to px.
+- HEVC export (`feat/export-hevc`, `c49299f`): H.264/HEVC selection plus
+  1–100 Mbps bitrate; probes the MF encoder catalogue and falls back to H.264
+  with a user-facing note when the OS HEVC package is missing.
+- Merge fixes: mask and transition share the isolation path in the order
+  effects → mask → transition → blend; a duplicate `smoothstep` helper was
+  renamed; the transitions properties panel, timeline markers and export-modal
+  codec/bitrate controls were completed; all timeline geometry now uses the
+  px coordinate helpers.
+
 ### Other known gaps
 - MKV audio codecs Opus, AC-3, E-AC-3 and DTS are not supported by the enabled
   symphonia features; those files preview silently unless a native decoder is
   added (licensing decision).
 - Preview decode is still per requested frame (decode-ahead + LRU cache, no
   streaming ring buffer).
-- Still missing: grouping, pre-comps, masks, transitions, audio scrubbing, and
-  snapping on the project panel.
+- Still missing: grouping, pre-comps, audio scrubbing, and snapping in the
+  project panel.
+- HEVC export depends on the optional Windows HEVC Video Extensions package;
+  without it exports fall back to H.264 (reported in the export dialog).
+- Clip transitions are per-clip edge effects, not linked cross-clip dissolves
+  between overlapping clips.
 - Per-layer effects are a full-canvas isolate pass; depth-of-field remains a
   radial approximation.
 - `openflow-ml` ONNX inference and the wgpu renderer are scaffolds.
