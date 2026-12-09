@@ -77,6 +77,7 @@ interface Layer {
   mask?: Mask | null;
   transitionIn?: TransitionSpec | null;
   transitionOut?: TransitionSpec | null;
+  groupId?: string | null;
 }
 interface Composition {
   width: number;
@@ -1105,6 +1106,31 @@ function App() {
     if (ids.length === 0) setTransform(null);
   }, []);
 
+  // Expand ids with every unlocked layer that shares a group id with one of
+  // them, so grouped clips select and move together.
+  const expandGroupedIds = useCallback((ids: string[]): string[] => {
+    const groups = new Set<string>();
+    for (const id of ids) {
+      const layer = layers.find(candidate => candidate.id === id);
+      if (layer?.groupId) groups.add(layer.groupId);
+    }
+    if (groups.size === 0) return ids;
+    const expanded = [...ids];
+    const seen = new Set(ids);
+    for (const layer of layers) {
+      if (
+        layer.groupId &&
+        groups.has(layer.groupId) &&
+        !layer.locked &&
+        !seen.has(layer.id)
+      ) {
+        seen.add(layer.id);
+        expanded.push(layer.id);
+      }
+    }
+    return expanded;
+  }, [layers]);
+
   // Resolve a click against the current selection. `order` is the layer order
   // as displayed (top first), so shift ranges match what the user sees.
   const resolveLayerSelection = useCallback((
@@ -1146,8 +1172,10 @@ function App() {
     order: string[],
   ) => {
     const next = resolveLayerSelection(layerId, mods, order);
-    applyLayerSelection(next.ids, next.primary, next.anchor);
-  }, [resolveLayerSelection, applyLayerSelection]);
+    const plain = !mods.shiftKey && !mods.ctrlKey && !mods.metaKey;
+    const ids = plain ? expandGroupedIds(next.ids) : next.ids;
+    applyLayerSelection(ids, next.primary, next.anchor);
+  }, [resolveLayerSelection, expandGroupedIds, applyLayerSelection]);
 
   const clearLayerSelection = useCallback(() => {
     applyLayerSelection([], null, null);
@@ -1974,6 +2002,33 @@ function App() {
     }
   }, [selectedLayerIds, layers, applyProject, applyLayerSelection, flashStatus]);
 
+  const groupSelectedLayers = useCallback(async () => {
+    if (selectedLayerIds.length < 2) {
+      flashStatus("Select at least two layers to group");
+      return;
+    }
+    try {
+      const p = await invoke<Project>("group_layers", { ids: selectedLayerIds });
+      applyProject(p);
+      flashStatus(`Grouped ${selectedLayerIds.length} layers`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not group layers");
+    }
+  }, [selectedLayerIds, applyProject, flashStatus]);
+
+  const ungroupSelectedLayers = useCallback(async () => {
+    if (selectedLayerIds.length === 0) return;
+    try {
+      const p = await invoke<Project>("ungroup_layers", { ids: selectedLayerIds });
+      applyProject(p);
+      flashStatus("Ungrouped layers");
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not ungroup layers");
+    }
+  }, [selectedLayerIds, applyProject, flashStatus]);
+
   const copySelectedLayers = useCallback(() => {
     const snapshot = cloneSelectedLayers();
     if (snapshot.length === 0) return;
@@ -2107,6 +2162,9 @@ function App() {
       primary = layer.id;
       anchor = layer.id;
     }
+    // Dragging a grouped clip drags the whole group; the preview and the
+    // committed move must cover the same ids as the backend.
+    if (ids.includes(layer.id)) ids = expandGroupedIds(ids);
     applyLayerSelection(ids, primary, anchor);
     if (!ids.includes(layer.id)) return;
 
@@ -2155,7 +2213,7 @@ function App() {
     };
     e.currentTarget.setPointerCapture(e.pointerId);
     e.preventDefault();
-  }, [selectedLayerIds, resolveLayerSelection, applyLayerSelection, layers, pixelsPerSecond, flashStatus]);
+  }, [selectedLayerIds, resolveLayerSelection, expandGroupedIds, applyLayerSelection, layers, pixelsPerSecond, flashStatus]);
 
   // Shared by pointermove and pointerup so the committed delta matches the
   // last rendered preview, including any snap offset.
@@ -2216,7 +2274,9 @@ function App() {
     setSnapGuide(null);
     if (!drag.moved) {
       if (drag.collapseOnClick) {
-        applyLayerSelection([drag.collapseOnClick], drag.collapseOnClick, drag.collapseOnClick);
+        // A plain click on a grouped clip collapses to the whole group.
+        const collapsed = expandGroupedIds([drag.collapseOnClick]);
+        applyLayerSelection(collapsed, drag.collapseOnClick, drag.collapseOnClick);
       }
       return;
     }
@@ -2233,7 +2293,7 @@ function App() {
       flashStatus("Could not move layers");
       await refresh();
     }
-  }, [computeLayerDragDelta, applyLayerSelection, applyProject, refresh, flashStatus]);
+  }, [computeLayerDragDelta, expandGroupedIds, applyLayerSelection, applyProject, refresh, flashStatus]);
 
   const cancelLayerDrag = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
     const drag = layerDragRef.current;
@@ -2408,6 +2468,14 @@ function App() {
         }
         return;
       }
+      if (mod && !e.altKey && e.key.toLowerCase() === "g") {
+        if (selectedLayerIds.length > 0) {
+          e.preventDefault();
+          if (e.shiftKey) void ungroupSelectedLayers();
+          else void groupSelectedLayers();
+        }
+        return;
+      }
       if (!mod && (e.key === "Delete" || e.key === "Backspace")) {
         if (selectedLayerIds.length > 0) {
           e.preventDefault();
@@ -2429,6 +2497,8 @@ function App() {
     duplicateSelectedLayers,
     deleteSelectedLayers,
     rippleDeleteSelectedLayers,
+    groupSelectedLayers,
+    ungroupSelectedLayers,
     clearLayerSelection,
   ]);
 
@@ -3348,6 +3418,22 @@ function App() {
             >
               Delete
             </button>
+            <button
+              className="tl-tool"
+              title="Group selected layers (Ctrl+G)"
+              disabled={selectedLayerIds.length === 0}
+              onClick={() => { void groupSelectedLayers(); }}
+            >
+              Group
+            </button>
+            <button
+              className="tl-tool"
+              title="Ungroup selected layers (Ctrl+Shift+G)"
+              disabled={selectedLayerIds.length === 0}
+              onClick={() => { void ungroupSelectedLayers(); }}
+            >
+              Ungroup
+            </button>
           </div>
 
           <div className="timeline-body" ref={timelineBodyRef}>
@@ -3492,6 +3578,9 @@ function App() {
                         <span className="clip-label" style={{ color: colors.text }}>
                           {layer.blendMode !== "Normal" ? `${layer.blendMode} · ` : ""}{layer.name}
                         </span>
+                        {layer.groupId && (
+                          <span className="clip-group-badge" title="Grouped layer">Group</span>
+                        )}
                         {!layer.locked && (
                           <>
                             <span

@@ -365,6 +365,9 @@ pub struct Layer {
     /// Transition applied as the layer leaves its timeline window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition_out: Option<TransitionSpec>,
+    /// Optional grouping id. Layers sharing a value move and select together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
 }
 
 impl Layer {
@@ -412,6 +415,7 @@ impl Layer {
             mask: None,
             transition_in: None,
             transition_out: None,
+            group_id: None,
         }
     }
 
@@ -708,6 +712,27 @@ mod tests {
         assert_eq!(parsed.shadow_color, None);
         assert_eq!(parsed.shadow_blur, None);
         assert!(parsed.shadow_offset.is_none());
+    }
+
+    #[test]
+    fn old_layer_json_defaults_group_id_to_none() {
+        let layer = video_layer();
+        let json = serde_json::to_value(&layer).unwrap();
+        // Older builds wrote layers without a group id.
+        let mut old = json.as_object().unwrap().clone();
+        old.remove("groupId");
+        let parsed: Layer = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
+        assert!(parsed.group_id.is_none());
+    }
+
+    #[test]
+    fn group_id_round_trips_through_json() {
+        let mut layer = video_layer();
+        layer.group_id = Some("group-42".to_string());
+        let json = serde_json::to_value(&layer).unwrap();
+        assert_eq!(json["groupId"], "group-42");
+        let parsed: Layer = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.group_id, layer.group_id);
     }
 
     #[test]
