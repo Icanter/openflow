@@ -28,6 +28,9 @@ struct MixState {
     position: f64,
     duration: f64,
     clips: Vec<Clip>,
+    /// End of the short burst started by a scrub. When set, playback stops by
+    /// itself once `position` reaches this time instead of continuing.
+    scrub_end: Option<f64>,
 }
 
 impl Default for MixState {
@@ -37,6 +40,7 @@ impl Default for MixState {
             position: 0.0,
             duration: 0.0,
             clips: Vec::new(),
+            scrub_end: None,
         }
     }
 }
@@ -48,6 +52,8 @@ enum Command {
     Play { from: f64, duration: f64 },
     Pause,
     Seek(f64),
+    /// Play a short local burst starting at the given timeline time.
+    Scrub(f64),
     Position(Sender<f64>),
 }
 
@@ -83,6 +89,10 @@ impl AudioEngine {
 
     fn seek(&self, time: f64) {
         let _ = self.tx.send(Command::Seek(time));
+    }
+
+    fn scrub(&self, time: f64) {
+        let _ = self.tx.send(Command::Scrub(time));
     }
 
     fn position(&self) -> f64 {
@@ -140,9 +150,22 @@ fn audio_thread(rx: Receiver<Command>) {
                 state.position = from.max(0.0);
                 state.duration = duration.max(0.0);
                 state.playing = true;
+                // Real playback must not be cut short by a leftover burst end.
+                state.scrub_end = None;
             }
-            Command::Pause => state.playing = false,
+            Command::Pause => {
+                state.playing = false;
+                state.scrub_end = None;
+            }
             Command::Seek(time) => state.position = time.max(0.0),
+            Command::Scrub(time) => {
+                let time = time.max(0.0);
+                state.position = time;
+                state.playing = true;
+                // ~120 ms of local audio is enough to hear what is under the
+                // playhead while dragging, then it stops on its own.
+                state.scrub_end = Some(time + 0.12);
+            }
             Command::Position(reply) => {
                 let _ = reply.send(state.position);
             }
@@ -206,9 +229,16 @@ fn fill<T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>>(
 
     let playing = state.playing;
     let position = state.position;
+    let scrub_end = state.scrub_end;
 
     // Wrap at the composition end so a looping transport keeps audio aligned.
-    let position = if playing && state.duration > 0.0 && position >= state.duration {
+    // Scrubs bypass the wrap so a burst near the very end still plays locally
+    // instead of jumping back to the start.
+    let position = if playing
+        && scrub_end.is_none()
+        && state.duration > 0.0
+        && position >= state.duration
+    {
         state.position = 0.0;
         0.0
     } else {
@@ -237,7 +267,17 @@ fn fill<T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>>(
     }
 
     if playing {
-        state.position = position + frames as f64 / out_rate;
+        let next = position + frames as f64 / out_rate;
+        state.position = next;
+        // A scrub burst stops by itself once the playhead reaches its end, so
+        // dragging does not leave normal playback running. Regular playback has
+        // `scrub_end == None` and is untouched.
+        if let Some(end) = scrub_end {
+            if next >= end {
+                state.playing = false;
+                state.scrub_end = None;
+            }
+        }
     }
 }
 
@@ -413,6 +453,17 @@ pub fn audio_seek(time: f64, state: tauri::State<'_, AudioState>) -> Result<(), 
         .lock()
         .map_err(|err| err.to_string())?
         .seek(time);
+    Ok(())
+}
+
+/// Play a short audio burst at `time` so dragging the playhead is audible.
+#[tauri::command]
+pub fn audio_scrub(time: f64, state: tauri::State<'_, AudioState>) -> Result<(), String> {
+    state
+        .0
+        .lock()
+        .map_err(|err| err.to_string())?
+        .scrub(time);
     Ok(())
 }
 
