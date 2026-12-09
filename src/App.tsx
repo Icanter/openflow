@@ -18,6 +18,18 @@ interface LayerAnimation {
   rotation: Keyframe<number>[];
   opacity: Keyframe<number>[];
 }
+// Mirrors `openflow_core::Mask`. Position/size are normalised layer-box
+// coordinates (0..1), feather is in composition pixels.
+interface Mask {
+  enabled: boolean;
+  kind: "rectangle" | "ellipse" | string;
+  x: number; y: number;
+  w: number; h: number;
+  rotation: number;
+  feather: number;
+  opacity: number;
+  inverted: boolean;
+}
 interface Layer {
   id: string;
   name: string;
@@ -55,6 +67,7 @@ interface Layer {
   shadowBlur?: number | null;
   shadowOffset?: Point | null;
   effects?: ActiveEffect[];
+  mask?: Mask | null;
 }
 interface Composition {
   width: number;
@@ -422,6 +435,53 @@ function normalizeShapeType(value?: string | null): string {
   return SHAPE_TYPES.some(shape => shape.value === normalized) ? normalized : "rectangle";
 }
 
+const MASK_KINDS: { value: string; label: string }[] = [
+  { value: "rectangle", label: "Rectangle" },
+  { value: "ellipse", label: "Ellipse" },
+];
+
+const DEFAULT_MASK: Mask = {
+  enabled: true,
+  kind: "rectangle",
+  x: 0.5,
+  y: 0.5,
+  w: 1,
+  h: 1,
+  rotation: 0,
+  feather: 0,
+  opacity: 1,
+  inverted: false,
+};
+
+// Normalised mask fields shown as percentage sliders.
+const MASK_PERCENT_FIELDS: { key: "x" | "y" | "w" | "h"; label: string }[] = [
+  { key: "x", label: "X" },
+  { key: "y", label: "Y" },
+  { key: "w", label: "Width" },
+  { key: "h", label: "Height" },
+];
+
+// Old projects (and freshly created layers) have no mask; the panel shows the
+// defaults without writing anything until the user edits a control.
+function normalizeMask(mask?: Mask | null): Mask {
+  const merged = { ...DEFAULT_MASK, ...(mask ?? {}) };
+  const kind = (merged.kind ?? "").trim().toLowerCase();
+  return {
+    ...merged,
+    kind: MASK_KINDS.some(entry => entry.value === kind) ? kind : "rectangle",
+  };
+}
+
+// Mask controls only make sense for visual layers.
+function supportsMask(layer: Layer): boolean {
+  return (
+    layer.layerType === "Video" ||
+    layer.layerType === "Image" ||
+    layer.layerType === "Text" ||
+    layer.layerType === "Shape"
+  );
+}
+
 const FONT_FAMILIES = [
   "Segoe UI",
   "Arial",
@@ -611,6 +671,8 @@ function App() {
   const masterVolume = project?.composition.masterVolume ?? 1;
   const durationFrames = Math.max(1, Math.round(duration * fps));
   const selectedLayer = layers.find(l => l.id === primaryLayerId) ?? null;
+  const selectedMask = selectedLayer ? normalizeMask(selectedLayer.mask) : null;
+  const activeMask = selectedMask ?? DEFAULT_MASK;
   // Effects list shown by the Effects panel for the active scope. Layer scope
   // follows the primary selection.
   const activeEffects = effectScope === "layer"
@@ -2148,6 +2210,21 @@ function App() {
     }
   }, [refresh, flashStatus]);
 
+  // Update the selected layer's mask. Reads the current layer from state so
+  // consecutive slider edits always build on the latest mask object.
+  const updateSelectedMask = useCallback((patch: Partial<Mask>) => {
+    const layer = layers.find(l => l.id === primaryLayerId);
+    if (!layer) return;
+    const mask = { ...normalizeMask(layer.mask), ...patch };
+    updateLayerField(layer, { mask });
+  }, [layers, primaryLayerId, updateLayerField]);
+
+  const setMaskPercent = useCallback((field: "x" | "y" | "w" | "h", percent: number) => {
+    const patch: Partial<Mask> = {};
+    patch[field] = Math.max(0, Math.min(1, percent / 100));
+    updateSelectedMask(patch);
+  }, [updateSelectedMask]);
+
   // Master output gain. The local project updates immediately; the backend
   // records it in the project file and the export mixer reads it from there.
   const applyMasterVolume = useCallback((value: number) => {
@@ -3382,6 +3459,128 @@ function App() {
                           }
                         />
                       </div>
+                    </div>
+                  </div>
+                )}
+
+                {supportsMask(selectedLayer) && (
+                  <div className="prop-section">
+                    <div className="prop-section-title">Mask</div>
+                    <div className="prop-row">
+                      <span className="prop-label">Enable</span>
+                      <button
+                        type="button"
+                        className={`prop-toggle ${activeMask.enabled ? "on" : ""}`}
+                        disabled={selectedLayer.locked}
+                        title={selectedLayer.locked ? "Layer is locked" : "Enable mask"}
+                        onClick={() => updateSelectedMask({ enabled: !activeMask.enabled })}
+                      >
+                        {activeMask.enabled ? "On" : "Off"}
+                      </button>
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Shape</span>
+                      <select
+                        className="prop-select"
+                        value={activeMask.kind}
+                        disabled={selectedLayer.locked}
+                        title={selectedLayer.locked ? "Layer is locked" : "Mask shape"}
+                        onChange={e => updateSelectedMask({ kind: e.target.value })}
+                      >
+                        {MASK_KINDS.map(kind => (
+                          <option key={kind.value} value={kind.value}>{kind.label}</option>
+                        ))}
+                      </select>
+                    </div>
+                    {MASK_PERCENT_FIELDS.map(({ key, label }) => (
+                      <div className="prop-slider-row mask-slider-row" key={key}>
+                        <div className="mask-slider-head">
+                          <span className="prop-label">{label}</span>
+                          <span className="prop-value">{Math.round(activeMask[key] * 100)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          className="export-slider"
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={Math.round(activeMask[key] * 100)}
+                          disabled={selectedLayer.locked}
+                          title={selectedLayer.locked ? "Layer is locked" : `Mask ${label.toLowerCase()}`}
+                          onChange={e => setMaskPercent(key, Number(e.target.value))}
+                        />
+                      </div>
+                    ))}
+                    <div className="prop-row">
+                      <span className="prop-label">Rotation</span>
+                      <input
+                        type="number"
+                        className="prop-number-input"
+                        min={-360}
+                        max={360}
+                        step={1}
+                        value={activeMask.rotation}
+                        disabled={selectedLayer.locked}
+                        title={selectedLayer.locked ? "Layer is locked" : "Mask rotation in degrees"}
+                        onChange={e => updateSelectedMask({ rotation: parseFloat(e.target.value) || 0 })}
+                      />
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Feather</span>
+                      <input
+                        type="number"
+                        className="prop-number-input"
+                        min={0}
+                        max={500}
+                        step={1}
+                        value={activeMask.feather}
+                        disabled={selectedLayer.locked}
+                        title={selectedLayer.locked ? "Layer is locked" : "Soft edge width in composition pixels"}
+                        onChange={e =>
+                          updateSelectedMask({ feather: Math.max(0, parseFloat(e.target.value) || 0) })
+                        }
+                      />
+                    </div>
+                    <div className="prop-slider-row mask-slider-row">
+                      <div className="mask-slider-head">
+                        <span className="prop-label">Opacity</span>
+                        <span className="prop-value">{Math.round(activeMask.opacity * 100)}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        className="export-slider"
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={Math.round(activeMask.opacity * 100)}
+                        disabled={selectedLayer.locked}
+                        title={selectedLayer.locked ? "Layer is locked" : "Mask strength"}
+                        onChange={e => updateSelectedMask({ opacity: Number(e.target.value) / 100 })}
+                      />
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Invert</span>
+                      <button
+                        type="button"
+                        className={`prop-toggle ${activeMask.inverted ? "on" : ""}`}
+                        disabled={selectedLayer.locked}
+                        title={selectedLayer.locked ? "Layer is locked" : "Keep the outside of the mask"}
+                        onClick={() => updateSelectedMask({ inverted: !activeMask.inverted })}
+                      >
+                        {activeMask.inverted ? "On" : "Off"}
+                      </button>
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Reset</span>
+                      <button
+                        type="button"
+                        className="prop-toggle"
+                        disabled={selectedLayer.locked}
+                        title={selectedLayer.locked ? "Layer is locked" : "Reset mask to defaults"}
+                        onClick={() => updateSelectedMask({ ...DEFAULT_MASK })}
+                      >
+                        Reset
+                      </button>
                     </div>
                   </div>
                 )}

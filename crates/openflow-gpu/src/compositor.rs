@@ -86,7 +86,10 @@ pub fn render_frame_rgba(
         let elapsed = time_seconds - layer.start_time;
         let has_effects = layer.effects.iter().any(|effect| effect.enabled);
         let is_normal_blend = matches!(layer.blend_mode, BlendMode::Normal);
-        if has_effects || !is_normal_blend {
+        // A mask must clip the layer's alpha after drawing (and after its
+        // effects), so masked layers always use the isolated buffer.
+        let has_mask = layer.mask.as_ref().is_some_and(|mask| mask.enabled);
+        if has_effects || !is_normal_blend || has_mask {
             // Render the layer in isolation on a transparent full-canvas
             // buffer, run its effect passes there, then composite the result
             // into the frame. This keeps layer effects from touching other
@@ -113,6 +116,8 @@ pub fn render_frame_rgba(
                     apply_effect_pass(&mut layer_buf, w, h, effect);
                 }
             }
+            // Mask last: effect blur passes must not smear outside the mask.
+            apply_layer_mask(&mut layer_buf, w, h, layer, elapsed, project);
             composite_layer_buffer_blend(&mut buf, &layer_buf, &layer.blend_mode);
         } else {
             draw_layer(
@@ -425,6 +430,129 @@ fn draw_layer(
             draw_dashed_outline(buf, w, h, cx, cy, half_w, half_h, angle, alpha);
         }
     }
+}
+
+/// Multiply a layer buffer's alpha by the layer's mask coverage.
+///
+/// Coverage is evaluated in output-pixel space so feather widths stay in
+/// composition pixels regardless of preview scaling. The mask inherits the
+/// layer's animated position/scale/rotation, then applies its own rotation
+/// around its centre. A degenerate mask (zero width or height) covers nothing
+/// unless inverted.
+fn apply_layer_mask(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    layer: &Layer,
+    elapsed: f64,
+    project: &Project,
+) {
+    let mask = match layer.mask.as_ref() {
+        Some(mask) if mask.enabled => mask,
+        _ => return,
+    };
+
+    let comp_w = project.composition.width.max(1) as f64;
+    let comp_h = project.composition.height.max(1) as f64;
+
+    // Match `draw_layer`'s transform so the mask follows the same animated
+    // position, scale and rotation as the pixels it clips.
+    let pos = evaluate_keyframe(&layer.animation.position, elapsed)
+        .unwrap_or(Point { x: layer.x, y: layer.y });
+    let scale = evaluate_keyframe(&layer.animation.scale, elapsed)
+        .unwrap_or(Point { x: 100.0, y: 100.0 });
+    let rot_deg = evaluate_keyframe(&layer.animation.rotation, elapsed)
+        .unwrap_or(layer.rotation_z);
+
+    let sx = (scale.x / 100.0).clamp(0.0, 100.0);
+    let sy = (scale.y / 100.0).clamp(0.0, 100.0);
+
+    let cx = pos.x * w as f64 / comp_w;
+    let cy = pos.y * h as f64 / comp_h;
+    let half_w = layer.width * sx * w as f64 / comp_w / 2.0;
+    let half_h = layer.height * sy * h as f64 / comp_h / 2.0;
+    if half_w <= 0.0 || half_h <= 0.0 {
+        return;
+    }
+
+    let (sin, cos) = rot_deg.to_radians().sin_cos();
+    let (mask_sin, mask_cos) = mask.rotation.to_radians().sin_cos();
+
+    // Mask centre relative to the layer centre, in layer-local pixels.
+    let mask_cx = (mask.x.clamp(0.0, 1.0) - 0.5) * 2.0 * half_w;
+    let mask_cy = (mask.y.clamp(0.0, 1.0) - 0.5) * 2.0 * half_h;
+    // Fractional width/height become pixel half extents of the layer box.
+    let mask_hw = mask.w.max(0.0) * half_w;
+    let mask_hh = mask.h.max(0.0) * half_h;
+
+    let opacity = mask.opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        for pixel in buf.chunks_exact_mut(4) {
+            pixel[3] = 0;
+        }
+        return;
+    }
+
+    let ellipse = mask.kind.trim().eq_ignore_ascii_case("ellipse");
+    // Feather is authored in composition pixels; convert it to output pixels
+    // and keep at least one pixel so hard edges stay anti-aliased.
+    let resolution = h as f64 / comp_h;
+    let band = (mask.feather.max(0.0) * resolution).max(1.0);
+    let degenerate = mask_hw <= 0.0 || mask_hh <= 0.0;
+
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let o = (row + x) * 4;
+            let alpha = buf[o + 3];
+            if alpha == 0 {
+                continue;
+            }
+
+            // Canvas -> layer-local, using the layer's rotation.
+            let dx = x as f64 + 0.5 - cx;
+            let dy = y as f64 + 0.5 - cy;
+            let lx = dx * cos + dy * sin;
+            let ly = -dx * sin + dy * cos;
+
+            // Layer-local -> mask-local, around the mask centre.
+            let mx = lx - mask_cx;
+            let my = ly - mask_cy;
+            let rx = mx * mask_cos + my * mask_sin;
+            let ry = -mx * mask_sin + my * mask_cos;
+
+            // Signed distance (negative inside) in output pixels.
+            let sdf = if degenerate {
+                f64::INFINITY
+            } else if ellipse {
+                let nx = rx / mask_hw;
+                let ny = ry / mask_hh;
+                ((nx * nx + ny * ny).sqrt() - 1.0) * mask_hw.min(mask_hh)
+            } else {
+                (rx.abs() - mask_hw).max(ry.abs() - mask_hh)
+            };
+
+            let mut coverage = smoothstep_range(-band / 2.0, band / 2.0, -sdf);
+            if mask.inverted {
+                coverage = 1.0 - coverage;
+            }
+            let factor = coverage * opacity;
+            if factor >= 1.0 {
+                continue;
+            }
+            buf[o + 3] = (alpha as f64 * factor).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Hermite smoothstep, clamped to `0..=1` outside the edges. Named distinctly
+/// from the single-argument `smoothstep` used by the effect passes.
+fn smoothstep_range(edge0: f64, edge1: f64, value: f64) -> f64 {
+    if edge1 <= edge0 {
+        return if value < edge0 { 0.0 } else { 1.0 };
+    }
+    let t = ((value - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Composite a straight-alpha RGBA8 layer buffer over the destination frame.

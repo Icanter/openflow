@@ -581,6 +581,13 @@ body {
 
 /* Audio volume row in the properties panel */
 .prop-slider-row { padding: 0 6px 6px; }
+/* Mask controls: compact label/value header above each slider. */
+.mask-slider-row { padding: 2px 6px 4px; }
+.mask-slider-head {
+  display: flex; align-items: center; justify-content: space-between;
+  margin-bottom: 2px;
+}
+.mask-slider-row .export-slider { height: 14px; }
 .prop-toggle {
   min-width: 58px; padding: 3px 10px; font-size: 11px;
   background: #1e1e1e; border: 1px solid #3e3e42; border-radius: 4px;
