@@ -363,6 +363,17 @@ body {
 
 .timeline-body { flex: 1; display: flex; flex-direction: column; overflow: hidden; position: relative; }
 
+/* Thin horizontal scrollbar shown when the zoomed timeline is wider than the
+   viewport. Mirrors `scrollTime` instead of using native overflow so the ruler,
+   clips and keyframe markers can share the px coordinate helpers. */
+.timeline-hscroll {
+  height: 12px; flex-shrink: 0; display: flex; align-items: center;
+  padding: 0 6px; background: #1a1a1a; border-top: 1px solid #252525;
+}
+.timeline-hscroll input[type="range"] {
+  width: 100%; height: 4px; margin: 0; cursor: pointer; accent-color: #00d4aa;
+}
+
 /* Snapped-edge guide, drawn over the ruler and tracks. */
 .snap-guide {
   position: absolute; top: 0; bottom: 0; width: 1px;
