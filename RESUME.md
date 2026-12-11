@@ -705,6 +705,26 @@ the compositor fallbacks, so newly applied effects are visible immediately.
   `--no-bundle` and skip artifact upload, and the libde265 cmake build is cached.
   A full bundled run is reserved for `main`.
 
+### Task 21: close project, project settings, first-save flow — DONE (local only, 2026-12-11)
+Implemented on `integration/base3`; **not pushed and not run through CI yet**.
+- Rust: `update_composition` (name/width/height/fps/duration with the same
+  clamps as `new_project`; clears undo history and the preview cache, never
+  touches layer timing, geometry or media offsets) and `close_project` (drops
+  the project, timeline, history, preview cache, waveform cache and the
+  recovery autosave file).
+- Close Project lives in the File menu; dirty projects ask for confirmation
+  before closing, and New Project asks before discarding edits.
+- The first Save of a project that has never been written opens the save
+  dialog; later saves go straight to the known path, and Save As reassigns it.
+  The titlebar shows an amber dot while there are unsaved changes and the
+  project name tooltip is the current file path.
+- Composition panel header (gear) and File → Project Settings… open a settings
+  modal for name, resolution, fps and duration, with inline validation and a
+  note that existing layers are not rescaled or retimed. The entry points are
+  disabled while a pre-comp is active.
+- Opening another project (dialog, File-menu recent or workbench) asks before
+  discarding unsaved edits.
+
 ### Other known gaps
 - The workbench only lists projects saved/opened through the app; there is no
   "add folder"/watch mode, and removing an entry forgets it without an undo.
