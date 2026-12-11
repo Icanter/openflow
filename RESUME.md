@@ -137,8 +137,18 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   plain click/drag on a grouped clip operates on every unlocked sibling, and
   `move_layers` expands groups server-side so the preview and committed move
   agree. Pasted/duplicated layers are remapped to fresh group ids, and grouped
-  clips show a small Group badge. Nested groups and pre-comps are out of scope
-  for this v1.
+  clips show a small Group badge. Nested groups are out of scope for this v1.
+- **Pre-compositions** (`feat/precomp`): `LayerType::Precomp` layers reference a
+  `Precomp` stored on the project. The timeline can create a pre-comp from a
+  selection, open it for editing (nested, with a parent stack), and merge it
+  back into the main composition. Rendering recurses through nested comps with
+  a depth/cycle guard; nested audio is flattened onto the main timeline for
+  export.
+- **Opus and AC-3/E-AC-3 audio** (`feat/audio-codecs`): pure-Rust decoders
+  (`opus-decoder`, `filmcraft-ac3`) extend the symphonia path so MKV/MP4 Opus
+  and AC-3/E-AC-3 tracks decode without Media Foundation. Opus handles pre-skip,
+  output gain and mono/stereo multistream layouts; AC-3 splits packets into
+  syncframes before decoding. DTS is still unimplemented.
 - **Audio scrubbing** (`feat/audio-scrub`): dragging the playhead plays a short
   (~120 ms) audio burst at the dragged time, throttled to one request per 80 ms.
   The burst stops itself on the audio thread and is skipped during normal
@@ -314,9 +324,8 @@ present in CI).
 
 ## Next Steps (suggested order)
 
-1. **Pre-comps** — single-level grouping exists; nested groups and
-   pre-compositions remain
-2. **Opus/AC-3/E-AC-3/DTS decode** (needs a codec decision)
+1. **DTS decode** — the last unsupported common MKV audio codec
+2. **Nested groups** — grouping is still single-level (pre-comps now exist)
 3. **GPU preview rendering** — port the proven software passes to wgpu/WGSL
 4. **ML effects** — convert TFLite models from the APK to ONNX
 5. **Code signing** and broader export containers
@@ -325,7 +334,8 @@ Done recently: playback decode-ahead/cache, portable projects and relinking,
 blend modes/shapes/lock enforcement, waveforms/solo/master bus, timeline
 snapping and ripple delete, full text styling, per-layer speed, per-layer
 masks, clip transitions, timeline zoom, HEVC export, layer grouping, audio
-scrubbing, and library tests in CI — see Tasks 9–16 below.
+scrubbing, pre-compositions, Opus/AC-3 decode, and library tests in CI — see
+Tasks 9–18 below.
 
 ## Architecture Decisions
 
@@ -531,7 +541,8 @@ the compositor fallbacks, so newly applied effects are visible immediately.
   earliest clip stays at or after zero.
 - The clipboard is frontend state holding full `Layer` JSON, so keyframes,
   effects, trim and audio fields survive copy/paste.
-- Grouping/pre-comps remain out of scope.
+- Grouping and pre-comps were not yet available at this point; see Tasks 15
+  and 17.
 
 ### Task 9: playback engine — DONE (2026-12-07)
 - `prefetch_preview(time_seconds, fps, frames, max_width)` warms a decode-ahead
@@ -613,7 +624,8 @@ the compositor fallbacks, so newly applied effects are visible immediately.
 - Plain click/drag on a grouped clip selects/moves the whole group; Ctrl/Cmd+G
   groups, Ctrl/Cmd+Shift+G ungroups, toolbar buttons and clip badges included.
 - Paste/duplicate remaps each source group to a fresh id so copies stay
-  independent. Nested groups and pre-comps remain out of scope.
+  independent. Nested groups remain out of scope; pre-comps were added later
+(Task 17).
 
 ### Task 16: audio scrubbing — DONE (2026-12-09)
 - `audio_scrub(time)` starts a ~120 ms burst at the dragged playhead time; the
@@ -622,15 +634,49 @@ the compositor fallbacks, so newly applied effects are visible immediately.
 - Frontend throttles requests to one per 80 ms, skips them during normal
   playback, and fires them without awaiting so ruler drags stay responsive.
 
+### Task 17: pre-compositions — DONE (2026-12-11)
+- `LayerType::Precomp` layers carry `precomp_id`; each composition keeps its
+  layers in `Project.precomps`, so serialized projects stay self-contained and
+  old projects load unchanged (the new fields are optional/defaulted).
+- `create_precomp`, `open_precomp` (frontend stack) and `explode_precomp`:
+  creating lifts the selection into a new pre-comp and replaces it with one
+  pre-comp layer; exploding copies the nested layers back with fresh ids,
+  remapped group ids, and centred/scaled geometry.
+- The compositor recurses through `render_comp_frame_rgba` with
+  `MAX_PRECOMP_DEPTH = 8` and a UUID stack that stops cycles; nested layer
+  effects, masks and blend modes render at the pre-comp's resolution.
+- Audio under pre-comp layers is flattened recursively onto the main timeline
+  for export; the export command always renders the main composition.
+- Editor: create/open/back/explode buttons, a pre-comp list in the project
+  panel, double-click to enter, and a breadcrumb showing the parent stack.
+
+### Task 18: Opus and AC-3/E-AC-3 audio — DONE (2026-12-11)
+- Symphonia 0.5.5 maps `A_OPUS` to `CODEC_TYPE_OPUS` but ships no decoder, and
+  maps `A_AC3`/`A_EAC3` to `CODEC_TYPE_NULL`; both are handled by pure-Rust
+  fallbacks bundled into `openflow-media` (`opus-decoder 0.1.1`,
+  `filmcraft-ac3 0.9.0`), so no Media Foundation or external DLL is required.
+- Opus parses `OpusHead` (channels, pre-skip, output gain, mapping family),
+  supports mono/stereo multistream, and drops the codec delay samples.
+- AC-3/E-AC-3 parse one syncframe at a time with `parse_header`, advance by
+  `header.frame_bytes`, and decode each frame separately (decoder state carries
+  overlap across frames).
+- Duration/time-base handling uses `TimeBase` ticks (`frames_to_seconds`)
+  instead of assuming sample frames; seeking primes the decoder and drops
+  packets before the in point.
+
 ### Other known gaps
-- MKV audio codecs Opus, AC-3, E-AC-3 and DTS are not supported by the enabled
-  symphonia features; those files preview silently unless a native decoder is
-  added (licensing decision).
+- DTS audio is still not decoded; MKV files with only a DTS track preview
+  silently.
 - Preview decode is still per requested frame (decode-ahead + LRU cache, no
   streaming ring buffer).
-- Still missing: pre-comps, nested groups, and snapping in the project panel.
+- Still missing: nested groups and snapping in the project panel. Pre-comps are
+  single-parent (a pre-comp can be used by many layers, but editing always
+  targets the active comp).
 - Grouping is single-level: Ctrl/Cmd+click toggles only the clicked layer, and
   locked siblings are excluded from group move/select.
+- Pre-comp nested audio is flattened for export and preview mixing; per-comp
+  volume keyframes on the pre-comp layer itself apply, but audio inside a
+  pre-comp cannot be soloed independently of the main timeline.
 - Audio scrubbing has no edge fade, so bursts can click slightly at buffer
   boundaries; the cutoff can overshoot by one output buffer.
 - HEVC export depends on the optional Windows HEVC Video Extensions package;
