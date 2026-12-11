@@ -770,6 +770,15 @@ function App() {
   const [newProjHeight, setNewProjHeight] = useState("1080");
   const [newProjFps, setNewProjFps] = useState("30");
   const [newProjDuration, setNewProjDuration] = useState("10");
+  // Project settings modal state (name + main composition). Numeric fields are
+  // drafts so a half-typed value is not clamped back mid-edit.
+  const [showProjectSettings, setShowProjectSettings] = useState(false);
+  const [settingsName, setSettingsName] = useState("");
+  const [settingsWidth, setSettingsWidth] = useState("1920");
+  const [settingsHeight, setSettingsHeight] = useState("1080");
+  const [settingsFps, setSettingsFps] = useState("30");
+  const [settingsDuration, setSettingsDuration] = useState("10");
+  const [settingsError, setSettingsError] = useState("");
   // Draft text for the source in/out inputs, so a half-typed number is not
   // clamped and rounded back before the user finishes typing.
   const [trimDraft, setTrimDraft] = useState<{
@@ -1509,6 +1518,96 @@ function App() {
     { key: "custom", label: "Custom", w: 1920, h: 1080 },
   ];
   const FPS_OPTIONS = [24, 30, 60, 120, 240];
+
+  // Seed the settings drafts from the current project. Only the main
+  // composition is editable here; pre-comps are edited by entering them and
+  // using the composition panel, which is why the header button is disabled
+  // while a pre-comp is active.
+  const openProjectSettings = useCallback(() => {
+    if (!project) return;
+    const composition = project.composition;
+    setSettingsName(project.name);
+    setSettingsWidth(String(composition.width));
+    setSettingsHeight(String(composition.height));
+    setSettingsFps(String(composition.fps));
+    setSettingsDuration(String(composition.duration));
+    setSettingsError("");
+    setShowProjectSettings(true);
+  }, [project]);
+
+  // Escape closes the settings modal without reaching the editor shortcuts.
+  useEffect(() => {
+    if (!showProjectSettings) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      setShowProjectSettings(false);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [showProjectSettings]);
+
+  // Validate locally so invalid input never reaches the backend, then apply the
+  // updated project. The composition panel and titlebar read from `project`, so
+  // `applyProject` is all that is needed to refresh them.
+  const applyProjectSettings = useCallback(async () => {
+    if (!project) return;
+    const name = settingsName.trim();
+    const width = Number(settingsWidth);
+    const height = Number(settingsHeight);
+    const fps = Number(settingsFps);
+    const duration = Number(settingsDuration);
+    if (!name) {
+      setSettingsError("Project name cannot be empty.");
+      return;
+    }
+    if (name.length > 80) {
+      setSettingsError("Project name must be 80 characters or fewer.");
+      return;
+    }
+    if (!Number.isFinite(width) || width < 16 || width > 7680) {
+      setSettingsError("Width must be a number between 16 and 7680.");
+      return;
+    }
+    if (!Number.isFinite(height) || height < 16 || height > 4320) {
+      setSettingsError("Height must be a number between 16 and 4320.");
+      return;
+    }
+    if (!Number.isFinite(fps) || fps < 1 || fps > 240) {
+      setSettingsError("Frame rate must be a number between 1 and 240.");
+      return;
+    }
+    if (!Number.isFinite(duration) || duration < 0.5 || duration > 9999) {
+      setSettingsError("Duration must be a number between 0.5 and 9999 seconds.");
+      return;
+    }
+    setSettingsError("");
+    try {
+      const updated = await invoke<Project>("update_composition", {
+        name,
+        width: Math.round(width),
+        height: Math.round(height),
+        fps: Math.round(fps),
+        duration,
+      });
+      applyProject(updated);
+      setShowProjectSettings(false);
+      flashStatus("Updated project settings");
+    } catch (e) {
+      console.error(e);
+      setSettingsError(e instanceof Error ? e.message : String(e));
+    }
+  }, [
+    project,
+    settingsName,
+    settingsWidth,
+    settingsHeight,
+    settingsFps,
+    settingsDuration,
+    applyProject,
+    flashStatus,
+  ]);
 
   const createProject = useCallback(async () => {
     setBusy(true);
@@ -3910,7 +4009,21 @@ function App() {
           </div>
 
           <div className="panel-divider" />
-          <div className="panel-header"><span>Composition</span></div>
+          <div className="panel-header">
+            <span>Composition</span>
+            <button
+              className="panel-btn"
+              title={
+                activeCompId !== null
+                  ? "Parent composition must be active to edit project settings"
+                  : "Project settings"
+              }
+              disabled={activeCompId !== null}
+              onClick={openProjectSettings}
+            >
+              ⚙
+            </button>
+          </div>
           <div className="comp-info">
             <div className="comp-row"><span>Resolution</span><span>{comp.width} × {comp.height}</span></div>
             <div className="comp-row"><span>Frame Rate</span><span>{fps} fps</span></div>
@@ -5270,6 +5383,100 @@ function App() {
           </div>
         </aside>
       </div>
+
+      {/* ═══ Project Settings Modal ═══ */}
+      {showProjectSettings && (
+        <div className="modal-backdrop" onClick={() => setShowProjectSettings(false)}>
+          <div
+            className="modal project-settings-modal"
+            onClick={e => e.stopPropagation()}
+            onKeyDown={e => {
+              if (e.key === "Enter" && e.target instanceof HTMLInputElement) {
+                e.preventDefault();
+                void applyProjectSettings();
+              }
+            }}
+          >
+            <div className="modal-header">
+              <span>Project Settings</span>
+              <button className="modal-close" onClick={() => setShowProjectSettings(false)}>✕</button>
+            </div>
+            <div className="modal-body">
+              <div className="np-section">
+                <label className="np-label" htmlFor="settings-name">Project Name</label>
+                <input
+                  id="settings-name"
+                  className="np-input"
+                  type="text"
+                  maxLength={80}
+                  value={settingsName}
+                  onChange={e => setSettingsName(e.target.value)}
+                  autoFocus
+                />
+              </div>
+              <div className="np-section">
+                <label className="np-label">Composition</label>
+                <div className="np-grid">
+                  <div className="np-field">
+                    <label>Width (px)</label>
+                    <input
+                      type="number"
+                      min={16}
+                      max={7680}
+                      value={settingsWidth}
+                      onChange={e => setSettingsWidth(e.target.value)}
+                      className="np-input"
+                    />
+                  </div>
+                  <div className="np-field">
+                    <label>Height (px)</label>
+                    <input
+                      type="number"
+                      min={16}
+                      max={4320}
+                      value={settingsHeight}
+                      onChange={e => setSettingsHeight(e.target.value)}
+                      className="np-input"
+                    />
+                  </div>
+                  <div className="np-field">
+                    <label>Frame Rate (fps)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={240}
+                      value={settingsFps}
+                      onChange={e => setSettingsFps(e.target.value)}
+                      className="np-input"
+                    />
+                  </div>
+                  <div className="np-field">
+                    <label>Duration (s)</label>
+                    <input
+                      type="number"
+                      min={0.5}
+                      max={9999}
+                      step={0.1}
+                      value={settingsDuration}
+                      onChange={e => setSettingsDuration(e.target.value)}
+                      className="np-input"
+                    />
+                  </div>
+                </div>
+              </div>
+              <p className="settings-note">
+                Changing resolution, frame rate or duration does not rescale or
+                retime existing layers.
+              </p>
+              {settingsError && <div className="settings-error">{settingsError}</div>}
+            </div>
+            <div className="modal-footer">
+              <button className="btn-ghost" onClick={() => setShowProjectSettings(false)}>Cancel</button>
+              <button className="btn-primary" onClick={() => { void applyProjectSettings(); }}>Apply</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ═══ Export Modal ═══ */}
       {exportOpen && (
