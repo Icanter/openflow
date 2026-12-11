@@ -664,7 +664,27 @@ the compositor fallbacks, so newly applied effects are visible immediately.
   instead of assuming sample frames; seeking primes the decoder and drops
   packets before the in point.
 
+### Task 19: project workbench on the splash screen — DONE (2026-12-11)
+- The splash is now a two-column layout: hero/actions on the left, a "Your
+  workbench" panel on the right listing saved projects.
+- `src-tauri/src/recent.rs` owns a small `recent-projects.json` index in the app
+  data directory (max 12 entries, newest first). `save_project` and
+  `load_project` record the project automatically.
+- Each row shows its index, the project name, resolution/FPS/aspect ratio and a
+  thumbnail rendered by `render_comp_frame_scaled` at 480 px and cached as a PNG
+  data URL. Thumbnails are generated on worker threads / `spawn_blocking`, so
+  the list appears instantly and fills in progressively.
+- Names are editable inline (pencil button or double-click; Enter/blur commit,
+  Escape cancels) and the rename is written back into the `.ofproj` as well as
+  the index. Clicking a row loads the project and clears stale autosave data.
+- On first launch an `OPENFLOW Demo.ofproj` is seeded into the app data folder so
+  the workbench is never empty; entries whose file disappeared are dropped.
+- `new_project` now builds through the shared `starter_project` helper, so the
+  demo and fresh projects look identical.
+
 ### Other known gaps
+- The workbench only lists projects saved/opened through the app; there is no
+  "add folder"/watch mode and no explicit remove-entry action yet.
 - DTS audio is still not decoded; MKV files with only a DTS track preview
   silently.
 - Preview decode is still per requested frame (decode-ahead + LRU cache, no
