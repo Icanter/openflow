@@ -247,6 +247,28 @@ const EXPORT_QUALITY: Record<ExportQuality, { crf: number; preset: string; label
   web: { crf: 26, preset: "veryfast", label: "Smaller file" },
 };
 
+const EXPORT_MIN_SCALE = 0.1;
+const EXPORT_MAX_SCALE = 2.0;
+
+function readStoredExportScale(): number {
+  const raw = window.localStorage.getItem("openflow.exportScale");
+  if (raw === null || raw.trim() === "") return 1;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return 1;
+  return Math.min(EXPORT_MAX_SCALE, Math.max(EXPORT_MIN_SCALE, parsed));
+}
+
+function readStoredExportQuality(): ExportQuality {
+  const raw = window.localStorage.getItem("openflow.exportQuality");
+  return raw !== null && Object.prototype.hasOwnProperty.call(EXPORT_QUALITY, raw)
+    ? (raw as ExportQuality)
+    : "balanced";
+}
+
+function readStoredExportAudio(): boolean {
+  return window.localStorage.getItem("openflow.exportAudio") !== "false";
+}
+
 interface ExportProgress {
   frame: number;
   total: number;
@@ -771,10 +793,10 @@ function App() {
   // ── Export / render queue ──────────────────────────────────────────────────
   const [exportOpen, setExportOpen] = useState(false);
   const [exportPath, setExportPath] = useState("");
-  const [exportScale, setExportScale] = useState(1);
-  const [exportQuality, setExportQuality] = useState<ExportQuality>("balanced");
-  const [exportAudio, setExportAudio] = useState(true);
-  // Codec and bitrate persist across sessions, mirroring the snap toggle.
+  // Every export setting persists across sessions, mirroring the snap toggle.
+  const [exportScale, setExportScale] = useState(readStoredExportScale);
+  const [exportQuality, setExportQuality] = useState<ExportQuality>(readStoredExportQuality);
+  const [exportAudio, setExportAudio] = useState(readStoredExportAudio);
   const [exportCodec, setExportCodec] = useState<ExportCodec>(() =>
     window.localStorage.getItem("openflow.exportCodec") === "hevc" ? "hevc" : "h264"
   );
@@ -1681,6 +1703,54 @@ function App() {
     setExportBitrate(value);
     window.localStorage.setItem("openflow.exportBitrate", value);
   }, []);
+
+  const changeExportScale = useCallback((value: number) => {
+    const clamped = Number.isFinite(value)
+      ? Math.min(EXPORT_MAX_SCALE, Math.max(EXPORT_MIN_SCALE, value))
+      : 1;
+    setExportScale(clamped);
+    window.localStorage.setItem("openflow.exportScale", String(clamped));
+  }, []);
+
+  const chooseExportQuality = useCallback((quality: ExportQuality) => {
+    setExportQuality(quality);
+    window.localStorage.setItem("openflow.exportQuality", quality);
+  }, []);
+
+  const toggleExportAudio = useCallback((enabled: boolean) => {
+    setExportAudio(enabled);
+    window.localStorage.setItem("openflow.exportAudio", String(enabled));
+  }, []);
+
+  // Restore defaults and drop the persisted keys so a reset is not undone by
+  // the next session.
+  const resetExportSettings = useCallback(() => {
+    setExportScale(1);
+    setExportQuality("balanced");
+    setExportAudio(true);
+    setExportCodec("h264");
+    setExportBitrate("");
+    window.localStorage.removeItem("openflow.exportScale");
+    window.localStorage.removeItem("openflow.exportQuality");
+    window.localStorage.removeItem("openflow.exportAudio");
+    window.localStorage.removeItem("openflow.exportCodec");
+    window.localStorage.removeItem("openflow.exportBitrate");
+  }, []);
+
+  // Escape closes the export modal. The capture-phase listener runs before the
+  // editor's global shortcuts so Escape does not also clear the layer selection,
+  // and it stays inert while an export is running.
+  useEffect(() => {
+    if (!exportOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || exportRunning) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setExportOpen(false);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [exportOpen, exportRunning]);
 
   const pickExportPath = useCallback(async () => {
     if (!project) return;
@@ -3547,6 +3617,19 @@ function App() {
     : project.composition;
   const selectedColors = selectedLayer ? CLIP_COLORS[selectedLayer.layerType] : null;
 
+  // Mirror the export handler's bitrate parsing so the estimate disappears for
+  // empty or invalid input.
+  const parsedExportBitrate = Number(exportBitrate);
+  const exportBitrateMbps =
+    exportBitrate.trim() !== "" && Number.isFinite(parsedExportBitrate)
+      ? parsedExportBitrate
+      : null;
+  const exportAudioMbps = exportAudio ? 0.192 : 0;
+  const estimatedExportMb =
+    exportBitrateMbps !== null
+      ? ((exportBitrateMbps + exportAudioMbps) * project.composition.duration) / 8
+      : null;
+
   // ── Editor ─────────────────────────────────────────────────────────────────
   return (
     <div className="app dark">
@@ -5003,11 +5086,11 @@ function App() {
 
       {/* ═══ Export Modal ═══ */}
       {exportOpen && (
-        <div className="modal-overlay" onClick={() => setExportOpen(false)}>
+        <div className="modal-overlay" onClick={() => { if (!exportRunning) setExportOpen(false); }}>
           <div className="modal export-modal" onClick={e => e.stopPropagation()}>
             <div className="modal-header">
               <span>Export Video</span>
-              <button className="modal-close" onClick={() => setExportOpen(false)}>×</button>
+              <button className="modal-close" onClick={() => { if (!exportRunning) setExportOpen(false); }}>×</button>
             </div>
             <div className="modal-body">
               <div className="export-field">
@@ -5032,7 +5115,7 @@ function App() {
                     <button
                       key={key}
                       className={`quality-btn ${exportQuality === key ? "active" : ""}`}
-                      onClick={() => setExportQuality(key)}
+                      onClick={() => chooseExportQuality(key)}
                       title={`${q.label}: ${exportCodec === "hevc" ? "HEVC" : "H.264"} encoded by Windows Media Foundation`}
                     >
                       <span className="quality-label">{q.label}</span>
@@ -5067,6 +5150,15 @@ function App() {
                   onChange={e => changeExportBitrate(e.target.value)}
                   title="Average bitrate between 1 and 100 Mbps; empty keeps the quality-derived rate"
                 />
+                {estimatedExportMb !== null && exportBitrateMbps !== null && (
+                  <div
+                    className="export-estimate"
+                    title="Estimated output size from the chosen video bitrate plus 0.192 Mbps AAC audio, multiplied by the composition duration. Actual size varies by encoder."
+                  >
+                    ≈ {estimatedExportMb.toFixed(1)} MB at {exportBitrateMbps} Mbps
+                    {exportAudio ? " + AAC" : ""}
+                  </div>
+                )}
               </div>
 
               <div className="export-field">
@@ -5077,7 +5169,7 @@ function App() {
                   max={2.0}
                   step={0.1}
                   value={exportScale}
-                  onChange={e => setExportScale(Number(e.target.value))}
+                  onChange={e => changeExportScale(Number(e.target.value))}
                   className="export-slider"
                 />
               </div>
@@ -5087,11 +5179,13 @@ function App() {
                   <input
                     type="checkbox"
                     checked={exportAudio}
-                    onChange={e => setExportAudio(e.target.checked)}
+                    onChange={e => toggleExportAudio(e.target.checked)}
                   />
                   Include audio (AAC stereo)
                 </label>
               </div>
+
+              <div className="export-remembered">Settings are remembered for the next export</div>
 
               {exportProgress && (
                 <div className="export-progress-wrap">
@@ -5132,6 +5226,14 @@ function App() {
               )}
             </div>
             <div className="modal-footer">
+              <button
+                className="export-reset"
+                onClick={resetExportSettings}
+                disabled={exportRunning}
+                title="Restore scale, quality, audio, codec, and bitrate defaults"
+              >
+                Reset to defaults
+              </button>
               <button
                 className="btn-secondary"
                 onClick={() => setExportOpen(false)}

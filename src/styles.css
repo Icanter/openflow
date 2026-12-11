@@ -1124,6 +1124,19 @@ button.tree-item.missing-media.selected .tree-layer-name { color: #d8fff5; }
   letter-spacing: normal;
 }
 .export-checkbox input { accent-color: #00d4aa; }
+.export-estimate {
+  font-size: 10px; color: #777; letter-spacing: 0.2px;
+}
+.export-remembered {
+  margin-top: -4px; font-size: 10px; color: #666; font-style: italic;
+}
+.export-reset {
+  margin-right: auto; align-self: center;
+  background: none; border: none; padding: 2px 0;
+  color: #777; font-size: 11px; cursor: pointer;
+}
+.export-reset:hover:not(:disabled) { color: #00d4aa; text-decoration: underline; }
+.export-reset:disabled { opacity: 0.45; cursor: default; }
 
 /* Quality preset buttons */
 .quality-options { display: flex; gap: 8px; }
