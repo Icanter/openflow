@@ -682,9 +682,32 @@ the compositor fallbacks, so newly applied effects are visible immediately.
 - `new_project` now builds through the shared `starter_project` helper, so the
   demo and fresh projects look identical.
 
+### Task 20: workbench actions, File menu, export settings, cheaper CI — DONE (2026-12-11)
+- Workbench rows gained reveal (`explorer /select` via a `reveal_project` command)
+  and remove (`remove_recent_project`, index-only; the `.ofproj` stays on disk)
+  actions; remove is confirm-gated.
+- The demo project is now seeded only when the index file is absent, so removing
+  the last entry no longer resurrects it.
+- Opening a project refreshes its workbench thumbnail (`record_saved`) instead of
+  reusing a stale one.
+- The editor's File menu is a real dropdown: New Project, Open Existing, Save,
+  Save As, plus the five most recent projects (loaded through the same flow as
+  the splash rows).
+- Dropping files on the window partitions `.ofproj` files from media: on the
+  splash a project opens directly, with a drop overlay; with a project already
+  open the drop is refused with a status message so unsaved work cannot be
+  replaced silently. Media still imports as before.
+- Export dialog: scale/quality/audio now persist alongside codec/bitrate, a
+  "Reset to defaults" action clears all five keys, an estimated output size is
+  shown when an explicit bitrate is set, and Escape closes the dialog unless an
+  export is running.
+- CI: `workflow_dispatch` takes a `bundle` input; integration runs can build with
+  `--no-bundle` and skip artifact upload, and the libde265 cmake build is cached.
+  A full bundled run is reserved for `main`.
+
 ### Other known gaps
 - The workbench only lists projects saved/opened through the app; there is no
-  "add folder"/watch mode and no explicit remove-entry action yet.
+  "add folder"/watch mode, and removing an entry forgets it without an undo.
 - DTS audio is still not decoded; MKV files with only a DTS track preview
   silently.
 - Preview decode is still per requested frame (decode-ahead + LRU cache, no
@@ -731,10 +754,15 @@ git -c credential.helper= push "https://x-access-token:$env:GH_TOKEN@github.com/
 Invoke-RestMethod -Method Post `
   -Uri 'https://api.github.com/repos/Icanter/openflow/actions/workflows/build.yml/dispatches' `
   -Headers $h -ContentType 'application/json' -Body '{"ref":"feat/my-change"}'
+# integration-only check (no MSI/NSIS, no artifact upload):
+#   -Body '{"ref":"integration/wave7","inputs":{"bundle":"false"}}'
 # poll: GET /actions/runs?branch=feat/my-change&per_page=1
 # logs: GET /actions/runs/<run_id>/jobs then GET /actions/jobs/<job_id>/logs
 ```
 If dispatch returns 403/404, open a PR instead (`head: feat/my-change`,
 `base: main`); subsequent pushes to that branch then trigger CI. Builds take
-15-25 minutes. Artifact download from GitHub can be slow in this environment;
-allow ~25 minutes or read sizes from the API/`curl.exe` with a long timeout.
+15-25 minutes with bundling, ~10-14 without. Artifact download from GitHub can be
+slow in this environment; allow ~25 minutes or read sizes from the API/`curl.exe`
+with a long timeout. The private repo has a monthly Actions minute quota: run CI
+once per integration branch, not per feature branch, and keep `main` pushes
+green.
