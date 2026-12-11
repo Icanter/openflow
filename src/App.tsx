@@ -878,6 +878,14 @@ function App() {
   // Unsaved edits since the last load/save; drives the titlebar dot.
   const dirty = !!project && project !== savedProjectRef.current;
 
+  // Ask before any action that would replace the open project on disk state.
+  const confirmDiscard = useCallback((action: string): boolean => {
+    if (!dirty) return true;
+    return window.confirm(
+      `"${project?.name ?? "Untitled"}" has unsaved changes. ${action} and discard them?`,
+    );
+  }, [dirty, project]);
+
   // ── Timeline zoom / horizontal scroll ─────────────────────────────────────
   // Every piece of timeline geometry goes through these helpers so the ruler,
   // clip bars, playhead, keyframe markers and snap guide share one coordinate
@@ -1398,6 +1406,7 @@ function App() {
   }, []);
 
   const openProjectPath = useCallback(async (path: string): Promise<boolean> => {
+    if (!confirmDiscard("Open another project")) return false;
     setBusy(true);
     try {
       const p = await invoke<Project>("load_project", { path });
@@ -1420,7 +1429,7 @@ function App() {
     } finally {
       setBusy(false);
     }
-  }, [applyProject, applyLayerSelection, flashStatus, refreshMissing]);
+  }, [applyProject, applyLayerSelection, flashStatus, refreshMissing, confirmDiscard]);
 
   const openRecent = useCallback(async (entry: RecentProject) => {
     await openProjectPath(entry.path);
@@ -1766,6 +1775,7 @@ function App() {
   }, [project, applyLayerSelection, flashStatus, invalidatePreview, refreshRecent]);
 
   const openProject = useCallback(async () => {
+    if (!confirmDiscard("Open another project")) return;
     setBusy(true);
     try {
       const path = await invoke<string | null>("choose_project_path", { kind: "open" });
@@ -1788,7 +1798,7 @@ function App() {
     } finally {
       setBusy(false);
     }
-  }, [applyProject, applyLayerSelection, flashStatus, refreshMissing]);
+  }, [applyProject, applyLayerSelection, flashStatus, refreshMissing, confirmDiscard]);
 
   // ── Media relinking ────────────────────────────────────────────────────────
   const relinkMissing = useCallback(async (entry: MissingMedia) => {
@@ -4029,6 +4039,23 @@ function App() {
               <button
                 className="file-menu-item"
                 role="menuitem"
+                disabled={!project || activeCompId !== null}
+                title={
+                  activeCompId !== null
+                    ? "Return to the main composition to edit project settings"
+                    : undefined
+                }
+                onClick={() => {
+                  setFileMenuOpen(false);
+                  openProjectSettings();
+                }}
+              >
+                Project Settings…
+              </button>
+              <div className="file-menu-sep" />
+              <button
+                className="file-menu-item"
+                role="menuitem"
                 disabled={!project}
                 onClick={() => {
                   setFileMenuOpen(false);
@@ -4123,7 +4150,7 @@ function App() {
               className="panel-btn"
               title={
                 activeCompId !== null
-                  ? "Parent composition must be active to edit project settings"
+                  ? "Return to the main composition to edit project settings"
                   : "Project settings"
               }
               disabled={activeCompId !== null}
@@ -5534,6 +5561,7 @@ function App() {
                       value={settingsWidth}
                       onChange={e => setSettingsWidth(e.target.value)}
                       className="np-input"
+                      aria-label="Composition width in pixels"
                     />
                   </div>
                   <div className="np-field">
@@ -5545,6 +5573,7 @@ function App() {
                       value={settingsHeight}
                       onChange={e => setSettingsHeight(e.target.value)}
                       className="np-input"
+                      aria-label="Composition height in pixels"
                     />
                   </div>
                   <div className="np-field">
@@ -5556,6 +5585,7 @@ function App() {
                       value={settingsFps}
                       onChange={e => setSettingsFps(e.target.value)}
                       className="np-input"
+                      aria-label="Composition frame rate in frames per second"
                     />
                   </div>
                   <div className="np-field">
@@ -5568,6 +5598,7 @@ function App() {
                       value={settingsDuration}
                       onChange={e => setSettingsDuration(e.target.value)}
                       className="np-input"
+                      aria-label="Composition duration in seconds"
                     />
                   </div>
                 </div>
