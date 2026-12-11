@@ -39,6 +39,12 @@ fn index_file(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("recent-projects.json"))
 }
 
+/// Whether the index file exists yet. Used to seed the demo only on a truly
+/// fresh install, not when the user has emptied the workbench.
+fn index_exists(app: &AppHandle) -> bool {
+    index_file(app).map(|path| path.exists()).unwrap_or(false)
+}
+
 fn normalize(path: &str) -> String {
     path.replace('/', "\\").to_ascii_lowercase()
 }
@@ -176,9 +182,10 @@ fn ensure_demo(app: &AppHandle) {
 /// dropping entries whose project file no longer exists.
 pub fn list(app: &AppHandle) -> Vec<RecentProject> {
     let mut entries = read_index(app);
-    // Seed the workbench once, but do not resurrect the demo after the user
-    // removes it from a non-empty list.
-    if entries.is_empty() {
+    // Seed the workbench only on a fresh install. Checking whether the index
+    // file exists (rather than whether the parsed list is empty) keeps the demo
+    // from coming back after the user removes the last entry.
+    if !index_exists(app) {
         ensure_demo(app);
         entries = read_index(app);
     }
@@ -247,4 +254,18 @@ pub fn rename(app: &AppHandle, path: &str, name: &str) -> Result<Vec<RecentProje
     }
 
     Ok(list(app))
+}
+
+/// Remove one project from the index. The `.ofproj` file itself is left on
+/// disk; this only forgets it on the workbench. Returns the remaining entries.
+pub fn remove(app: &AppHandle, path: &str) -> Result<Vec<RecentProject>, String> {
+    let key = normalize(path);
+    let _guard = match INDEX_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut entries = read_index(app);
+    entries.retain(|entry| normalize(&entry.path) != key);
+    write_index(app, &entries)?;
+    Ok(entries)
 }

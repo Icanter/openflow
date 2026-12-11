@@ -524,7 +524,7 @@ fn load_project(
     if let Ok(mut cache) = state.waveforms.lock() {
         cache.clear();
     }
-    recent::record_and_thumb(&app, &project, &path);
+    recent::record_saved(&app, &project, &path);
     Ok(project)
 }
 
@@ -553,6 +553,38 @@ fn rename_recent_project(
     name: String,
 ) -> Result<Vec<recent::RecentProject>, String> {
     recent::rename(&app, &path, &name)
+}
+
+/// Remove a project from the workbench index without deleting the file.
+#[tauri::command]
+fn remove_recent_project(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<Vec<recent::RecentProject>, String> {
+    recent::remove(&app, &path)
+}
+
+/// Show a project file in the platform's file manager.
+#[tauri::command]
+fn reveal_project(path: String) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // Pass the switch and path as one raw command-line argument.
+        // `explorer.exe /select,"C:\path with spaces\file"` needs the quotes
+        // around only the path, so build the string ourselves instead of
+        // letting `Command` re-quote it.
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path))
+            .spawn()
+            .map_err(|e| format!("Could not open Explorer: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("Not supported on this platform".into())
+    }
 }
 
 // ─── Project File Dialog ─────────────────────────────────────────────────────
@@ -2420,6 +2452,8 @@ fn main() {
             list_recent_projects,
             project_thumbnail,
             rename_recent_project,
+            remove_recent_project,
+            reveal_project,
             choose_project_path,
             missing_media,
             choose_media_path,

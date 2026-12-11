@@ -59,6 +59,30 @@ body {
   display: flex; gap: 8px; color: #4f4f4f; font-size: 11px; letter-spacing: 1px;
   margin-top: 6px;
 }
+.splash-drop-overlay {
+  position: fixed; inset: 0; z-index: 850;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(8,10,12,0.55);
+  border: 2px dashed rgba(0,212,170,0.7);
+  pointer-events: none;
+}
+.splash-drop-hint {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 22px 34px; border-radius: 12px;
+  background: rgba(0,212,170,0.1);
+  color: #e6fff9;
+}
+.splash-drop-hint strong { font-size: 15px; font-weight: 600; letter-spacing: 0.3px; }
+.splash-status {
+  position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
+  z-index: 860; max-width: 70vw;
+  padding: 7px 16px; border-radius: 6px;
+  background: rgba(20,26,24,0.92);
+  border: 1px solid rgba(0,212,170,0.35);
+  font-size: 11px; color: #00d4aa; letter-spacing: 0.4px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+}
 
 /* ── Workbench (recent projects) ── */
 .workbench {
@@ -142,6 +166,27 @@ body {
 }
 .workbench-rename:hover {
   color: #00d4aa; background: rgba(0,212,170,0.12);
+}
+.workbench-actions {
+  display: flex; align-items: center; gap: 2px; flex: none;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.workbench-row:hover .workbench-actions,
+.workbench-row:focus-within .workbench-actions { opacity: 1; }
+.workbench-action {
+  width: 24px; height: 24px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: none; background: none; color: #767d7a;
+  font-size: 12px; line-height: 1; border-radius: 4px;
+  cursor: pointer;
+  transition: color 0.12s, background 0.12s;
+}
+.workbench-action:hover { color: #00d4aa; background: rgba(0,212,170,0.12); }
+.workbench-action.remove:hover { color: #ff8080; background: rgba(255,80,80,0.12); }
+.workbench-action:focus-visible {
+  outline: 1px solid rgba(0,212,170,0.55);
+  outline-offset: 1px;
 }
 .workbench-meta {
   margin-top: 4px;
@@ -248,6 +293,36 @@ body {
   transition: all .1s;
 }
 .menu-item:hover { background: #2e2e2e; color: #ddd; }
+.menu-item.open { background: #2e2e2e; color: #fff; }
+.menu-wrap { position: relative; display: flex; }
+.file-menu {
+  position: absolute; top: calc(100% + 3px); left: 0;
+  min-width: 210px; max-width: 300px;
+  background: #262626; border: 1px solid #3a3a3a; border-radius: 6px;
+  box-shadow: 0 10px 30px rgba(0,0,0,0.55);
+  padding: 4px; z-index: 400;
+  display: flex; flex-direction: column; gap: 1px;
+}
+.file-menu-item {
+  display: flex; align-items: center;
+  background: transparent; border: none; color: #bbb;
+  font-size: 12px; text-align: left; padding: 6px 10px;
+  border-radius: 4px; cursor: pointer;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.file-menu-item:hover:not(:disabled) { background: #333; color: #fff; }
+.file-menu-item:disabled { color: #555; cursor: default; }
+.file-menu-item.recent { padding-left: 18px; color: #9fb3ac; }
+.file-menu-item.recent:hover { color: #00d4aa; }
+.file-menu-sep { height: 1px; background: #3a3a3a; margin: 4px 6px; }
+.file-menu-label {
+  font-size: 9px; text-transform: uppercase; letter-spacing: 1.2px;
+  color: #5f6864; padding: 5px 10px 3px;
+}
+.file-menu-empty {
+  font-size: 11px; color: #565d5a; font-style: italic;
+  padding: 4px 10px 6px;
+}
 
 /* ═══════════════════════════════════════════════════════════════════════════
    WORKSPACE (main 3-pane layout)
