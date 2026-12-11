@@ -710,6 +710,8 @@ function App() {
   const [transform, setTransform] = useState<EvaluatedTransform | null>(null);
   const [projectFilter, setProjectFilter] = useState("");
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [fileMenuOpen, setFileMenuOpen] = useState(false);
+  const fileMenuRef = useRef<HTMLDivElement | null>(null);
   const [status, setStatus] = useState("");
   const [dragActive, setDragActive] = useState(false);
   // Snapping is persisted across sessions; the guide is the time currently
@@ -1347,10 +1349,10 @@ function App() {
     }
   }, []);
 
-  const openRecent = useCallback(async (entry: RecentProject) => {
+  const openProjectPath = useCallback(async (path: string): Promise<boolean> => {
     setBusy(true);
     try {
-      const p = await invoke<Project>("load_project", { path: entry.path });
+      const p = await invoke<Project>("load_project", { path });
       applyProject(p);
       await refreshMissing();
       setCurrentFrame(0);
@@ -1360,13 +1362,44 @@ function App() {
       setAutosave(null);
       invoke("clear_autosave").catch(() => {});
       flashStatus(`Opened ${p.name}`);
+      return true;
     } catch (e) {
       console.error(e);
       flashStatus("Could not open the project");
+      return false;
     } finally {
       setBusy(false);
     }
   }, [applyProject, applyLayerSelection, flashStatus, refreshMissing]);
+
+  const openRecent = useCallback(async (entry: RecentProject) => {
+    await openProjectPath(entry.path);
+  }, [openProjectPath]);
+
+  const revealRecent = useCallback(async (entry: RecentProject) => {
+    try {
+      await invoke("reveal_project", { path: entry.path });
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not show the project in Explorer");
+    }
+  }, [flashStatus]);
+
+  const removeRecent = useCallback(async (entry: RecentProject) => {
+    const confirmed = window.confirm(
+      `Remove "${entry.name}" from the workbench? The project file is not deleted.`,
+    );
+    if (!confirmed) return;
+    try {
+      const list = await invoke<RecentProject[]>("remove_recent_project", { path: entry.path });
+      setRecentProjects(list);
+      if (editingRecentPath === entry.path) setEditingRecentPath(null);
+      flashStatus(`Removed ${entry.name} from the workbench`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not remove the project");
+    }
+  }, [editingRecentPath, flashStatus]);
 
   const beginRenameRecent = useCallback((entry: RecentProject) => {
     renameCancelRef.current = false;
@@ -1404,6 +1437,29 @@ function App() {
   useEffect(() => {
     void refreshRecent();
   }, [refreshRecent]);
+
+  // Dismiss the File menu on an outside click or Escape.
+  useEffect(() => {
+    if (!fileMenuOpen) return;
+    const onMouseDown = (event: MouseEvent) => {
+      if (
+        fileMenuRef.current &&
+        event.target instanceof Node &&
+        !fileMenuRef.current.contains(event.target)
+      ) {
+        setFileMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setFileMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [fileMenuOpen]);
 
   // Persist an autosave shortly after the project stops changing.
   const autosaveTimer = useRef<number | null>(null);
@@ -2168,10 +2224,27 @@ function App() {
           setDragActive(false);
           const paths = event.payload.paths;
           if (!paths.length) return;
+          const projectPaths = paths.filter(path => path.toLowerCase().endsWith(".ofproj"));
+          const mediaPaths = paths.filter(path => !path.toLowerCase().endsWith(".ofproj"));
           void (async () => {
+            let projectReady = project !== null;
+            if (projectPaths.length > 0) {
+              if (project) {
+                // Never replace an open project from a drop; the user must
+                // close it first so unsaved work cannot be lost silently.
+                flashStatus("Save and close the current project before opening another");
+              } else if (await openProjectPath(projectPaths[0])) {
+                projectReady = true;
+              }
+            }
+            if (!mediaPaths.length) return;
+            if (!projectReady) {
+              flashStatus("Open a project before importing media");
+              return;
+            }
             try {
               const added = await invoke<Layer[]>("import_media_path", {
-                paths,
+                paths: mediaPaths,
                 compId: activeCompId ?? undefined,
               });
               if (!added.length) {
@@ -2203,7 +2276,7 @@ function App() {
       cancelled = true;
       unlisten?.();
     };
-  }, [activeCompId, refresh, applyLayerSelection, flashStatus]);
+  }, [activeCompId, project, openProjectPath, refresh, applyLayerSelection, flashStatus]);
 
   // ── Clipboard / batch operations ──────────────────────────────────────────
   const cloneSelectedLayers = useCallback((): Layer[] => {
@@ -3309,6 +3382,15 @@ function App() {
     return (
       <div className="app dark">
         <div className="splash-screen">
+          {dragActive && (
+            <div className="splash-drop-overlay">
+              <div className="splash-drop-hint">
+                <span className="drop-icon">⬇</span>
+                <strong>Drop a .ofproj to open it</strong>
+              </div>
+            </div>
+          )}
+          {status && <div className="splash-status status-flash">{status}</div>}
           <div className="splash-hero">
             <div className="splash-logo">
               <span className="splash-icon">◆</span>
@@ -3420,6 +3502,32 @@ function App() {
                       <div className="workbench-meta">
                         {entry.width}p · {formatFps(entry.fps)} FPS · {aspectLabel(entry.width, entry.height)}
                       </div>
+                    </div>
+                    <div className="workbench-actions">
+                      <button
+                        className="workbench-action"
+                        aria-label="Show in Explorer"
+                        title="Show in Explorer"
+                        onClick={e => {
+                          e.stopPropagation();
+                          void revealRecent(entry);
+                        }}
+                      >
+                        📁
+                      </button>
+                      {!editing && (
+                        <button
+                          className="workbench-action remove"
+                          aria-label="Remove from workbench"
+                          title="Remove from workbench"
+                          onClick={e => {
+                            e.stopPropagation();
+                            void removeRecent(entry);
+                          }}
+                        >
+                          ✕
+                        </button>
+                      )}
                     </div>
                     <div className="workbench-thumb">
                       {entry.thumbnail ? (
@@ -3583,8 +3691,82 @@ function App() {
       </header>
 
       <nav className="menubar">
-        {["File", "Edit", "Composition", "Layer", "Animation", "Effects", "View", "Help"].map(m => (
-          <button key={m} className="menu-item" disabled={m !== "File"}>{m}</button>
+        <div className="menu-wrap" ref={fileMenuRef}>
+          <button
+            className={`menu-item ${fileMenuOpen ? "open" : ""}`}
+            onClick={() => setFileMenuOpen(open => !open)}
+            aria-haspopup="menu"
+            aria-expanded={fileMenuOpen}
+          >
+            File
+          </button>
+          {fileMenuOpen && (
+            <div className="file-menu" role="menu">
+              <button
+                className="file-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  setFileMenuOpen(false);
+                  setShowNewProjectModal(true);
+                }}
+              >
+                New Project…
+              </button>
+              <button
+                className="file-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  setFileMenuOpen(false);
+                  void openProject();
+                }}
+              >
+                Open Existing…
+              </button>
+              <button
+                className="file-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  setFileMenuOpen(false);
+                  void saveProject();
+                }}
+              >
+                Save
+              </button>
+              <button
+                className="file-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  setFileMenuOpen(false);
+                  void saveProjectAs();
+                }}
+              >
+                Save As…
+              </button>
+              <div className="file-menu-sep" />
+              <div className="file-menu-label">Recent projects</div>
+              {recentProjects.length === 0 ? (
+                <div className="file-menu-empty">No recent projects</div>
+              ) : (
+                recentProjects.slice(0, 5).map(entry => (
+                  <button
+                    key={entry.path}
+                    className="file-menu-item recent"
+                    role="menuitem"
+                    title={entry.path}
+                    onClick={() => {
+                      setFileMenuOpen(false);
+                      void openRecent(entry);
+                    }}
+                  >
+                    {entry.name}
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+        {["Edit", "Composition", "Layer", "Animation", "Effects", "View", "Help"].map(m => (
+          <button key={m} className="menu-item" disabled>{m}</button>
         ))}
       </nav>
 
