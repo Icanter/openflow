@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      bundle:
+        description: "Build MSI/NSIS installers and upload artifacts"
+        type: choice
+        options: ["true", "false"]
+        default: "true"
 
 jobs:
   # Only the pure library crates are tested here. `openflow-app` (src-tauri)
@@ -17,6 +23,7 @@ jobs:
   test-libs:
     name: Test library crates
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -31,6 +38,7 @@ jobs:
 
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -47,7 +55,14 @@ jobs:
           shared-key: openflow-windows
       - name: Install frontend dependencies
         run: npm install
+      - name: Cache libde265
+        id: libde265
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/resources
+          key: libde265-1.1.3-${{ runner.os }}-v1
       - name: Build libde265 (bundled HEVC decoder)
+        if: steps.libde265.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -66,11 +81,25 @@ jobs:
           Copy-Item (Join-Path $src "COPYING") "src-tauri/resources/libde265-LICENSE.txt" -Force
           $size = (Get-Item "src-tauri/resources/libde265.dll").Length / 1MB
           Write-Host ("Bundled libde265.dll: {0:N1} MB" -f $size)
+      - name: Verify libde265 resource
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path "src-tauri/resources/libde265.dll")) {
+            throw "src-tauri/resources/libde265.dll is missing (cache restore and/or build failed)"
+          }
+          Get-Item "src-tauri/resources/libde265.dll" | Select-Object Name, Length
       - name: Build frontend
         run: npm run build
       - name: Build Tauri app (MSI + NSIS)
+        if: ${{ inputs.bundle != 'false' }}
         run: npm run tauri build
+      - name: Build Tauri app (no installers)
+        if: ${{ inputs.bundle == 'false' }}
+        run: npm run tauri build -- --no-bundle
       - name: Upload installer artifacts
+        if: ${{ inputs.bundle != 'false' }}
         uses: actions/upload-artifact@v4
         with:
           name: OPENFLOW-windows
