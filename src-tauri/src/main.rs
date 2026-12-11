@@ -3,9 +3,9 @@
 use openflow_core::animation::evaluate_keyframe;
 use openflow_core::timeline::Timeline;
 use openflow_core::{
-    ActiveEffect, BlendMode, EasingType, Keyframe, Layer, LayerType, Point, Project,
+    ActiveEffect, BlendMode, EasingType, Keyframe, Layer, LayerType, Point, Precomp, Project,
 };
-use openflow_gpu::compositor::render_frame_scaled;
+use openflow_gpu::compositor::render_comp_frame_scaled;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -56,6 +56,94 @@ fn clear_history(state: &AppState) {
     }
 }
 
+/// Every layer in the project: the main composition followed by each
+/// pre-composition.
+fn all_layers(project: &Project) -> impl Iterator<Item = &Layer> {
+    project
+        .layers
+        .iter()
+        .chain(project.precomps.iter().flat_map(|precomp| precomp.layers.iter()))
+}
+
+fn all_layers_mut(project: &mut Project) -> impl Iterator<Item = &mut Layer> {
+    project.layers.iter_mut().chain(
+        project
+            .precomps
+            .iter_mut()
+            .flat_map(|precomp| precomp.layers.iter_mut()),
+    )
+}
+
+/// Mutable layer list for a composition (`None` is the main composition).
+fn layers_mut_for(project: &mut Project, comp_id: Option<Uuid>) -> Option<&mut Vec<Layer>> {
+    match comp_id {
+        None => Some(&mut project.layers),
+        Some(id) => project.precomp_mut(id).map(|precomp| &mut precomp.layers),
+    }
+}
+
+/// Composition dimensions/duration for layer creation and pre-comp creation.
+fn comp_dimensions(project: &Project, comp_id: Option<Uuid>) -> Result<(f64, f64, f64), String> {
+    match comp_id {
+        None => Ok((
+            project.composition.width.max(1) as f64,
+            project.composition.height.max(1) as f64,
+            project.composition.duration.max(0.0),
+        )),
+        Some(id) => {
+            let precomp = project
+                .precomp(id)
+                .ok_or_else(|| format!("Pre-comp {id} not found"))?;
+            Ok((
+                precomp.width.max(1) as f64,
+                precomp.height.max(1) as f64,
+                precomp.duration.max(0.0),
+            ))
+        }
+    }
+}
+
+/// Locate a layer and return the composition it lives in plus its index.
+fn layer_location(project: &Project, id: Uuid) -> Option<(Option<Uuid>, usize)> {
+    if let Some(index) = project.layers.iter().position(|layer| layer.id == id) {
+        return Some((None, index));
+    }
+    for precomp in &project.precomps {
+        if let Some(index) = precomp.layers.iter().position(|layer| layer.id == id) {
+            return Some((Some(precomp.id), index));
+        }
+    }
+    None
+}
+
+/// Close a gap in one layer list after deleting `ids`.
+fn ripple_delete_in_container(layers: &mut Vec<Layer>, ids: &[Uuid]) {
+    let selected: Vec<Uuid> = layers
+        .iter()
+        .filter(|layer| ids.contains(&layer.id))
+        .map(|layer| layer.id)
+        .collect();
+    if selected.is_empty() {
+        return;
+    }
+    let mut span_start = f64::INFINITY;
+    let mut span_end = f64::NEG_INFINITY;
+    for layer in layers.iter().filter(|layer| selected.contains(&layer.id)) {
+        span_start = span_start.min(layer.start_time);
+        span_end = span_end.max(layer.start_time + layer.duration);
+    }
+    let span = (span_end - span_start).max(0.0);
+    layers.retain(|layer| !selected.contains(&layer.id));
+    for layer in layers.iter_mut() {
+        if layer.locked {
+            continue;
+        }
+        if layer.start_time >= span_end {
+            layer.start_time = (layer.start_time - span).max(0.0);
+        }
+    }
+}
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 fn parse_layer_type(raw: &str) -> Result<LayerType, String> {
@@ -65,6 +153,7 @@ fn parse_layer_type(raw: &str) -> Result<LayerType, String> {
         "text" => Ok(LayerType::Text),
         "shape" => Ok(LayerType::Shape),
         "audio" => Ok(LayerType::Audio),
+        "precomp" | "precomp_layer" => Ok(LayerType::Precomp),
         "null" | "adjustment" => Ok(LayerType::Null),
         other => Err(format!("Unknown layer type: {other}")),
     }
@@ -225,6 +314,8 @@ struct NewLayerSpec {
     start_time: Option<f64>,
     duration: Option<f64>,
     shape_type: Option<String>,
+    /// Composition reference for `Precomp` layers.
+    precomp_id: Option<String>,
 }
 
 fn default_layer_type() -> String {
@@ -346,7 +437,7 @@ fn save_project(path: String, state: State<AppState>) -> Result<String, String> 
         // in-memory project is untouched and stays absolute.
         let mut portable = p.clone();
         let project_dir = project_directory(&path);
-        for layer in &mut portable.layers {
+        for layer in all_layers_mut(&mut portable) {
             let relative = layer
                 .media_path
                 .as_deref()
@@ -371,7 +462,7 @@ fn load_project(path: String, state: State<AppState>) -> Result<Project, String>
     // against the project directory so the rest of the app always sees
     // absolute paths.
     let project_dir = project_directory(&path);
-    for layer in &mut project.layers {
+    for layer in all_layers_mut(&mut project) {
         let absolute = layer
             .media_path
             .as_deref()
@@ -500,9 +591,7 @@ async fn choose_folder(app: tauri::AppHandle) -> Result<Option<String>, String> 
 fn missing_media(state: State<AppState>) -> Result<Vec<MissingMedia>, String> {
     let guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_ref().ok_or("No project loaded")?;
-    Ok(project
-        .layers
-        .iter()
+    Ok(all_layers(project)
         .filter_map(|layer| {
             let path = layer.media_path.as_ref()?;
             if Path::new(path).exists() {
@@ -538,7 +627,7 @@ fn relink_media(
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
     let layer_type = project
-        .layer(id)
+        .layer_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?
         .layer_type
         .clone();
@@ -547,7 +636,7 @@ fn relink_media(
     record_history(&state, project);
     {
         let layer = project
-            .layer_mut(id)
+            .layer_mut_any(id)
             .ok_or_else(|| format!("Layer {layer_id} not found"))?;
         layer.media_path = Some(new_path);
         if let Some(duration) = probed {
@@ -600,9 +689,7 @@ fn relink_folder(folder: String, state: State<AppState>) -> Result<RelinkReport,
 
     // Snapshot the missing candidates before taking the history record so we
     // only add an undo step when at least one file is matched.
-    let candidates: Vec<(Uuid, String)> = project
-        .layers
-        .iter()
+    let candidates: Vec<(Uuid, String)> = all_layers(project)
         .filter_map(|layer| {
             let path = layer.media_path.as_ref()?;
             if Path::new(path).exists() {
@@ -628,7 +715,7 @@ fn relink_folder(folder: String, state: State<AppState>) -> Result<RelinkReport,
     if !matches.is_empty() {
         record_history(&state, project);
         for (id, path) in &matches {
-            let Some(layer) = project.layer_mut(*id) else {
+            let Some(layer) = project.layer_mut_any(*id) else {
                 continue;
             };
             let duration = probe_media_duration(&layer.layer_type, path);
@@ -640,9 +727,7 @@ fn relink_folder(folder: String, state: State<AppState>) -> Result<RelinkReport,
         project.touch();
     }
 
-    let remaining = project
-        .layers
-        .iter()
+    let remaining = all_layers(project)
         .filter(|layer| {
             layer
                 .media_path
@@ -772,25 +857,59 @@ fn redo(state: State<AppState>) -> Result<bool, String> {
 // ─── Layer Commands ──────────────────────────────────────────────────────────
 
 #[tauri::command]
-fn add_layer(spec: NewLayerSpec, state: State<AppState>) -> Result<Layer, String> {
+fn add_layer(
+    spec: NewLayerSpec,
+    comp_id: Option<String>,
+    state: State<AppState>,
+) -> Result<Layer, String> {
     let layer_type = parse_layer_type(&spec.layer_type)?;
+    let target_comp = match comp_id.as_deref() {
+        Some(raw) if !raw.is_empty() => Some(Uuid::parse_str(raw).map_err(|e| e.to_string())?),
+        _ => None,
+    };
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    let (comp_w, comp_h, comp_duration) = comp_dimensions(project, target_comp)?;
+    let target_len = match target_comp {
+        None => project.layers.len(),
+        Some(id) => project
+            .precomp(id)
+            .map(|precomp| precomp.layers.len())
+            .ok_or_else(|| format!("Pre-comp {id} not found"))?,
+    };
     record_history(&state, project);
 
     let name = spec
         .name
-        .unwrap_or_else(|| format!("{:?} Layer {}", layer_type, project.layers.len() + 1));
+        .unwrap_or_else(|| format!("{:?} Layer {}", layer_type, target_len + 1));
     let mut layer = Layer::new(&name, layer_type);
-    layer.width = project.composition.width as f64;
-    layer.height = project.composition.height as f64;
-    layer.x = project.composition.width as f64 / 2.0;
-    layer.y = project.composition.height as f64 / 2.0;
+    layer.width = comp_w;
+    layer.height = comp_h;
+    layer.x = comp_w / 2.0;
+    layer.y = comp_h / 2.0;
     layer.start_time = spec.start_time.unwrap_or(0.0).max(0.0);
     layer.duration = spec
         .duration
-        .unwrap_or(project.composition.duration)
-        .min(project.composition.duration);
+        .unwrap_or(comp_duration)
+        .min(comp_duration);
+
+    // Pre-comp layers reference an existing composition. Their default clip
+    // length follows the nested comp but never exceeds the parent timeline.
+    if matches!(layer.layer_type, LayerType::Precomp) {
+        let raw = spec
+            .precomp_id
+            .as_deref()
+            .ok_or_else(|| "A pre-comp layer needs a composition".to_string())?;
+        let precomp_id = Uuid::parse_str(raw).map_err(|e| e.to_string())?;
+        let precomp = project
+            .precomp(precomp_id)
+            .ok_or_else(|| format!("Pre-comp {precomp_id} not found"))?;
+        layer.precomp_id = Some(precomp_id);
+        layer.duration = spec
+            .duration
+            .unwrap_or(precomp.duration)
+            .clamp(0.1, comp_duration.max(0.1));
+    }
 
     // Seed text layers so they render real glyphs immediately instead of
     // the empty-content placeholder bars.
@@ -810,9 +929,17 @@ fn add_layer(spec: NewLayerSpec, state: State<AppState>) -> Result<Layer, String
         layer.shape_type = Some(shape_type);
     }
 
-    let layer = project.add_layer(layer);
+    let stored = match target_comp {
+        None => project.add_layer(layer),
+        Some(id) => {
+            let target = layers_mut_for(project, Some(id))
+                .ok_or_else(|| format!("Pre-comp {id} not found"))?;
+            target.push(layer.clone());
+            layer
+        }
+    };
     project.touch();
-    Ok(layer)
+    Ok(stored)
 }
 
 #[tauri::command]
@@ -820,7 +947,7 @@ fn update_layer(mut layer: Layer, state: State<AppState>) -> Result<Layer, Strin
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
     let existing = project
-        .layer(layer.id)
+        .layer_any(layer.id)
         .ok_or_else(|| format!("Layer {} not found", layer.id))?;
     // A locked layer rejects edits, but the lock flag itself may be cleared so
     // the UI can unlock it again.
@@ -832,7 +959,7 @@ fn update_layer(mut layer: Layer, state: State<AppState>) -> Result<Layer, Strin
     layer.speed = openflow_core::clamp_speed(layer.speed);
     record_history(&state, project);
     let slot = project
-        .layer_mut(layer.id)
+        .layer_mut_any(layer.id)
         .ok_or_else(|| format!("Layer {} not found", layer.id))?;
     *slot = layer.clone();
     project.touch();
@@ -850,7 +977,7 @@ fn set_layer_trim(
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
     let layer_ref = project
-        .layer(id)
+        .layer_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
     if layer_ref.locked {
         return Err("Layer is locked".to_string());
@@ -860,7 +987,7 @@ fn set_layer_trim(
     }
     record_history(&state, project);
     let layer = project
-        .layer_mut(id)
+        .layer_mut_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
     // `duration` is timeline time but the clamp works in source seconds, so
     // scale by the playback speed before and after. At speed 1.0 this is the
@@ -880,11 +1007,15 @@ fn delete_layer(layer_id: String, state: State<AppState>) -> Result<bool, String
     let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
-    if project.layer(id).map(|layer| layer.locked).unwrap_or(false) {
+    if project
+        .layer_any(id)
+        .map(|layer| layer.locked)
+        .unwrap_or(false)
+    {
         return Ok(false);
     }
     record_history(&state, project);
-    let removed = project.remove_layer(id);
+    let removed = project.remove_layer_any(id);
     project.touch();
     Ok(removed)
 }
@@ -901,13 +1032,20 @@ fn delete_layers(ids: Vec<String>, state: State<AppState>) -> Result<Project, St
     let project = guard.as_mut().ok_or("No project loaded")?;
     let existing: Vec<Uuid> = parsed
         .into_iter()
-        .filter(|id| project.layer(*id).map(|layer| !layer.locked).unwrap_or(false))
+        .filter(|id| {
+            project
+                .layer_any(*id)
+                .map(|layer| !layer.locked)
+                .unwrap_or(false)
+        })
         .collect();
     if existing.is_empty() {
         return Ok(project.clone());
     }
     record_history(&state, project);
-    project.layers.retain(|layer| !existing.contains(&layer.id));
+    for id in &existing {
+        project.remove_layer_any(*id);
+    }
     project.touch();
     Ok(project.clone())
 }
@@ -928,33 +1066,24 @@ fn ripple_delete_layers(ids: Vec<String>, state: State<AppState>) -> Result<Proj
     let project = guard.as_mut().ok_or("No project loaded")?;
     let existing: Vec<Uuid> = parsed
         .into_iter()
-        .filter(|id| project.layer(*id).map(|layer| !layer.locked).unwrap_or(false))
+        .filter(|id| {
+            project
+                .layer_any(*id)
+                .map(|layer| !layer.locked)
+                .unwrap_or(false)
+        })
         .collect();
     if existing.is_empty() {
         return Ok(project.clone());
     }
 
-    // The gap is bounded by the first start and last end among the layers that
-    // are actually going away.
-    let mut span_start = f64::INFINITY;
-    let mut span_end = f64::NEG_INFINITY;
-    for id in &existing {
-        if let Some(layer) = project.layer(*id) {
-            span_start = span_start.min(layer.start_time);
-            span_end = span_end.max(layer.start_time + layer.duration);
-        }
-    }
-    let span = (span_end - span_start).max(0.0);
-
     record_history(&state, project);
-    project.layers.retain(|layer| !existing.contains(&layer.id));
-    for layer in &mut project.layers {
-        if layer.locked {
-            continue;
-        }
-        if layer.start_time >= span_end {
-            layer.start_time = (layer.start_time - span).max(0.0);
-        }
+    // Ripple each container independently: a selection can only span multiple
+    // containers when it was assembled programmatically, but the logic stays
+    // correct in that case.
+    ripple_delete_in_container(&mut project.layers, &existing);
+    for precomp in &mut project.precomps {
+        ripple_delete_in_container(&mut precomp.layers, &existing);
     }
     project.touch();
     Ok(project.clone())
@@ -965,11 +1094,24 @@ fn ripple_delete_layers(ids: Vec<String>, state: State<AppState>) -> Result<Proj
 /// Used by paste and duplicate. The clipboard lives in the frontend; this
 /// command only stores the copies and records a single history step.
 #[tauri::command]
-fn insert_layers(mut layers: Vec<Layer>, state: State<AppState>) -> Result<Project, String> {
+fn insert_layers(
+    mut layers: Vec<Layer>,
+    comp_id: Option<String>,
+    state: State<AppState>,
+) -> Result<Project, String> {
+    let target_comp = match comp_id.as_deref() {
+        Some(raw) if !raw.is_empty() => Some(Uuid::parse_str(raw).map_err(|e| e.to_string())?),
+        _ => None,
+    };
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
     if layers.is_empty() {
         return Ok(project.clone());
+    }
+    if let Some(id) = target_comp {
+        if project.precomp(id).is_none() {
+            return Err(format!("Pre-comp {id} not found"));
+        }
     }
     record_history(&state, project);
     let mut group_remap: HashMap<String, String> = HashMap::new();
@@ -985,8 +1127,9 @@ fn insert_layers(mut layers: Vec<Layer>, state: State<AppState>) -> Result<Proje
             layer.group_id = Some(mapped.clone());
         }
     }
-    for layer in layers {
-        project.add_layer(layer);
+    match layers_mut_for(project, target_comp) {
+        Some(target) => target.extend(layers),
+        None => return Err("Target pre-comp not found".to_string()),
     }
     project.touch();
     Ok(project.clone())
@@ -1006,14 +1149,14 @@ fn group_layers(ids: Vec<String>, state: State<AppState>) -> Result<Project, Str
     let project = guard.as_mut().ok_or("No project loaded")?;
     let existing: Vec<Uuid> = parsed
         .into_iter()
-        .filter(|id| project.layer(*id).is_some())
+        .filter(|id| project.layer_any(*id).is_some())
         .collect();
     if existing.len() < 2 {
         return Ok(project.clone());
     }
     record_history(&state, project);
     let group_id = Uuid::new_v4().to_string();
-    for layer in project.layers.iter_mut() {
+    for layer in all_layers_mut(project) {
         if existing.contains(&layer.id) {
             layer.group_id = Some(group_id.clone());
         }
@@ -1034,7 +1177,7 @@ fn ungroup_layers(ids: Vec<String>, state: State<AppState>) -> Result<Project, S
     let project = guard.as_mut().ok_or("No project loaded")?;
     let mut group_ids: Vec<String> = Vec::new();
     for id in &parsed {
-        if let Some(group_id) = project.layer(*id).and_then(|layer| layer.group_id.clone()) {
+        if let Some(group_id) = project.layer_any(*id).and_then(|layer| layer.group_id.clone()) {
             if !group_ids.contains(&group_id) {
                 group_ids.push(group_id);
             }
@@ -1044,7 +1187,7 @@ fn ungroup_layers(ids: Vec<String>, state: State<AppState>) -> Result<Project, S
         return Ok(project.clone());
     }
     record_history(&state, project);
-    for layer in project.layers.iter_mut() {
+    for layer in all_layers_mut(project) {
         if layer
             .group_id
             .as_ref()
@@ -1078,11 +1221,11 @@ fn move_layers(
     // unlocked sibling that shares a group id with a requested layer.
     let group_ids: Vec<String> = parsed
         .iter()
-        .filter_map(|id| project.layer(*id))
+        .filter_map(|id| project.layer_any(*id))
         .filter_map(|layer| layer.group_id.clone())
         .collect();
     if !group_ids.is_empty() {
-        for layer in &project.layers {
+        for layer in all_layers(project) {
             if layer.locked || parsed.contains(&layer.id) {
                 continue;
             }
@@ -1097,14 +1240,19 @@ fn move_layers(
     }
     let existing: Vec<Uuid> = parsed
         .into_iter()
-        .filter(|id| project.layer(*id).map(|layer| !layer.locked).unwrap_or(false))
+        .filter(|id| {
+            project
+                .layer_any(*id)
+                .map(|layer| !layer.locked)
+                .unwrap_or(false)
+        })
         .collect();
     if existing.is_empty() {
         return Ok(project.clone());
     }
     let min_start = existing
         .iter()
-        .filter_map(|id| project.layer(*id))
+        .filter_map(|id| project.layer_any(*id))
         .map(|layer| layer.start_time)
         .fold(f64::INFINITY, f64::min);
     if !delta_seconds.is_finite() || !min_start.is_finite() {
@@ -1115,7 +1263,7 @@ fn move_layers(
         return Ok(project.clone());
     }
     record_history(&state, project);
-    for layer in project.layers.iter_mut() {
+    for layer in all_layers_mut(project) {
         if existing.contains(&layer.id) {
             layer.start_time = (layer.start_time + delta).max(0.0);
         }
@@ -1471,29 +1619,34 @@ fn apply_layer_effect(
     let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
-    let layer_index = project
-        .layers
-        .iter()
-        .position(|layer| layer.id == id)
-        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
-    if project.layers[layer_index].locked {
+    let locked = project
+        .layer_any(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?
+        .locked;
+    if locked {
         return Err("Layer is locked".to_string());
     }
     let effect_id = effect_name.to_lowercase().replace(' ', "_").replace('-', "_");
-    let exists = project.layers[layer_index]
-        .effects
-        .iter()
-        .any(|effect| effect.effect_id == effect_id);
+    let exists = project
+        .layer_any(id)
+        .map(|layer| layer.effects.iter().any(|effect| effect.effect_id == effect_id))
+        .unwrap_or(false);
     if !exists {
         record_history(&state, project);
-        project.layers[layer_index].effects.push(ActiveEffect {
+        let layer = project
+            .layer_mut_any(id)
+            .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+        layer.effects.push(ActiveEffect {
             effect_id,
             params: params.unwrap_or_default(),
             enabled: true,
         });
         project.touch();
     }
-    Ok(project.layers[layer_index].clone())
+    project
+        .layer_any(id)
+        .cloned()
+        .ok_or_else(|| format!("Layer {layer_id} not found"))
 }
 
 #[tauri::command]
@@ -1507,26 +1660,31 @@ fn set_layer_effect_param(
     let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
-    let layer_index = project
-        .layers
-        .iter()
-        .position(|layer| layer.id == id)
+    let layer = project
+        .layer_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
-    if project.layers[layer_index].locked {
+    if layer.locked {
         return Err("Layer is locked".to_string());
     }
-    let effect_index = project.layers[layer_index]
-        .effects
-        .iter()
-        .position(|effect| effect.effect_id == effect_id);
-    if let Some(effect_index) = effect_index {
+    let has_effect = layer.effects.iter().any(|effect| effect.effect_id == effect_id);
+    if has_effect {
         record_history(&state, project);
-        project.layers[layer_index].effects[effect_index]
-            .params
-            .insert(key, serde_json::json!(value));
+        let layer = project
+            .layer_mut_any(id)
+            .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+        if let Some(effect) = layer
+            .effects
+            .iter_mut()
+            .find(|effect| effect.effect_id == effect_id)
+        {
+            effect.params.insert(key, serde_json::json!(value));
+        }
         project.touch();
     }
-    Ok(project.layers[layer_index].clone())
+    project
+        .layer_any(id)
+        .cloned()
+        .ok_or_else(|| format!("Layer {layer_id} not found"))
 }
 
 #[tauri::command]
@@ -1538,25 +1696,31 @@ fn toggle_layer_effect(
     let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
-    let layer_index = project
-        .layers
-        .iter()
-        .position(|layer| layer.id == id)
+    let layer = project
+        .layer_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
-    if project.layers[layer_index].locked {
+    if layer.locked {
         return Err("Layer is locked".to_string());
     }
-    let effect_index = project.layers[layer_index]
-        .effects
-        .iter()
-        .position(|effect| effect.effect_id == effect_id);
-    if let Some(effect_index) = effect_index {
+    let has_effect = layer.effects.iter().any(|effect| effect.effect_id == effect_id);
+    if has_effect {
         record_history(&state, project);
-        let enabled = project.layers[layer_index].effects[effect_index].enabled;
-        project.layers[layer_index].effects[effect_index].enabled = !enabled;
+        let layer = project
+            .layer_mut_any(id)
+            .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+        if let Some(effect) = layer
+            .effects
+            .iter_mut()
+            .find(|effect| effect.effect_id == effect_id)
+        {
+            effect.enabled = !effect.enabled;
+        }
         project.touch();
     }
-    Ok(project.layers[layer_index].clone())
+    project
+        .layer_any(id)
+        .cloned()
+        .ok_or_else(|| format!("Layer {layer_id} not found"))
 }
 
 #[tauri::command]
@@ -1568,26 +1732,25 @@ fn remove_layer_effect(
     let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
-    let layer_index = project
-        .layers
-        .iter()
-        .position(|layer| layer.id == id)
+    let layer = project
+        .layer_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
-    if project.layers[layer_index].locked {
+    if layer.locked {
         return Err("Layer is locked".to_string());
     }
-    let exists = project.layers[layer_index]
-        .effects
-        .iter()
-        .any(|effect| effect.effect_id == effect_id);
+    let exists = layer.effects.iter().any(|effect| effect.effect_id == effect_id);
     if exists {
         record_history(&state, project);
-        project.layers[layer_index]
-            .effects
-            .retain(|effect| effect.effect_id != effect_id);
+        let layer = project
+            .layer_mut_any(id)
+            .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+        layer.effects.retain(|effect| effect.effect_id != effect_id);
         project.touch();
     }
-    Ok(project.layers[layer_index].clone())
+    project
+        .layer_any(id)
+        .cloned()
+        .ok_or_else(|| format!("Layer {layer_id} not found"))
 }
 
 // ─── Timeline Commands ───────────────────────────────────────────────────────
@@ -1654,7 +1817,7 @@ async fn layer_waveform(
         let guard = state.project.lock().map_err(|e| e.to_string())?;
         let project = guard.as_ref().ok_or("No project loaded")?;
         let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
-        let layer = project.layer(id).ok_or("Layer not found")?;
+        let layer = project.layer_any(id).ok_or("Layer not found")?;
         if !matches!(&layer.layer_type, LayerType::Audio | LayerType::Video) {
             return Err("Layer has no audio".to_string());
         }
@@ -1729,21 +1892,30 @@ fn compute_peaks(audio: &openflow_media::audio::DecodedAudio, buckets: usize) ->
 }
 
 /// Render the current frame as a base64 PNG data URL for canvas display.
+///
+/// `comp_id` selects a pre-composition to preview; omitting it renders the
+/// main composition.
 #[tauri::command]
 async fn render_frame_command(
     time_seconds: f64,
     max_width: Option<u32>,
+    comp_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     let project = {
         let guard = state.project.lock().map_err(|e| e.to_string())?;
         guard.as_ref().ok_or("No project loaded")?.clone()
     };
+    let comp = match comp_id.as_deref() {
+        Some(raw) if !raw.is_empty() => Some(Uuid::parse_str(raw).map_err(|e| e.to_string())?),
+        _ => None,
+    };
 
     // Rasterizing (including video decode) is blocking, so run it off the UI
     // thread.
     tokio::task::spawn_blocking(move || {
-        render_frame_scaled(&project, time_seconds, max_width).map_err(|e| e.to_string())
+        render_comp_frame_scaled(&project, comp, time_seconds, max_width)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1839,23 +2011,156 @@ fn prefetch_preview(
     Ok(())
 }
 
+/// Create an empty pre-composition. Dimensions and duration default to the
+/// current composition when `comp_id` is supplied (or the main composition).
+#[tauri::command]
+fn create_precomp(
+    name: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    duration: Option<f64>,
+    comp_id: Option<String>,
+    state: State<AppState>,
+) -> Result<Precomp, String> {
+    let target_comp = match comp_id.as_deref() {
+        Some(raw) if !raw.is_empty() => Some(Uuid::parse_str(raw).map_err(|e| e.to_string())?),
+        _ => None,
+    };
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let (base_w, base_h, base_duration) = comp_dimensions(project, target_comp)?;
+    record_history(&state, project);
+
+    let name = name
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("Pre-comp {}", project.precomps.len() + 1));
+    let precomp = Precomp {
+        id: Uuid::new_v4(),
+        name,
+        width: width.unwrap_or(base_w.round().max(1.0) as u32).max(1),
+        height: height.unwrap_or(base_h.round().max(1.0) as u32).max(1),
+        duration: duration.unwrap_or(base_duration).max(0.1),
+        background_color: None,
+        layers: Vec::new(),
+        effects: Vec::new(),
+    };
+    project.precomps.push(precomp.clone());
+    project.touch();
+    Ok(precomp)
+}
+
+/// Replace a pre-comp layer with the layers of its composition.
+///
+/// Inner layers are offset in time by the pre-comp clip's in point and mapped
+/// from the pre-comp canvas into the parent composition using the clip's
+/// position, size and rotation. The pre-comp itself is removed when nothing
+/// else references it.
+#[tauri::command]
+fn explode_precomp(layer_id: String, state: State<AppState>) -> Result<Project, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let layer = project
+        .layer_any(id)
+        .cloned()
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    if layer.locked {
+        return Err("Layer is locked".to_string());
+    }
+    if !matches!(layer.layer_type, LayerType::Precomp) {
+        return Err("Layer is not a pre-comp".to_string());
+    }
+    let precomp_id = layer
+        .precomp_id
+        .ok_or_else(|| "Pre-comp layer has no composition".to_string())?;
+    let precomp = project
+        .precomp(precomp_id)
+        .cloned()
+        .ok_or_else(|| format!("Pre-comp {precomp_id} not found"))?;
+    let (comp_id, index) =
+        layer_location(project, id).ok_or_else(|| format!("Layer {layer_id} not found"))?;
+
+    record_history(&state, project);
+
+    let factor = if precomp.width > 0 && layer.width > 0.0 {
+        layer.width / precomp.width as f64
+    } else {
+        1.0
+    };
+    let (sin, cos) = layer.rotation_z.to_radians().sin_cos();
+    let centre_x = precomp.width as f64 / 2.0;
+    let centre_y = precomp.height as f64 / 2.0;
+    let mut exploded = Vec::with_capacity(precomp.layers.len());
+    let mut group_remap: HashMap<String, String> = HashMap::new();
+    for inner in &precomp.layers {
+        let mut copy = inner.clone();
+        // Fresh ids keep the merged layers distinct from anything left inside
+        // the pre-comp (which may still be referenced by other layers).
+        copy.id = Uuid::new_v4();
+        if let Some(group_id) = copy.group_id.clone() {
+            let mapped = group_remap
+                .entry(group_id)
+                .or_insert_with(|| Uuid::new_v4().to_string())
+                .clone();
+            copy.group_id = Some(mapped);
+        }
+        let dx = (inner.x - centre_x) * factor;
+        let dy = (inner.y - centre_y) * factor;
+        copy.x = layer.x + dx * cos - dy * sin;
+        copy.y = layer.y + dx * sin + dy * cos;
+        copy.width = inner.width * factor;
+        copy.height = inner.height * factor;
+        copy.rotation_z = inner.rotation_z + layer.rotation_z;
+        copy.start_time = layer.start_time + inner.start_time;
+        exploded.push(copy);
+    }
+
+    match layers_mut_for(project, comp_id) {
+        Some(target) => {
+            if index <= target.len() {
+                target.splice(index..=index, exploded);
+            } else {
+                target.extend(exploded);
+            }
+        }
+        None => return Err("Layer container not found".to_string()),
+    }
+
+    let still_used = all_layers(project).any(|layer| layer.precomp_id == Some(precomp_id));
+    if !still_used {
+        project.precomps.retain(|precomp| precomp.id != precomp_id);
+    }
+    project.touch();
+    Ok(project.clone())
+}
+
 /// Open a native file picker and create an Image/Video layer for the chosen
 /// file. Returns `None` if the user cancels.
 #[tauri::command]
 async fn import_media(
     app: tauri::AppHandle,
+    comp_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Option<Layer>, String> {
     let Some(path) = pick_media_file(&app, "Import Media").await? else {
         return Ok(None);
     };
+    let target_comp = match comp_id.as_deref() {
+        Some(raw) if !raw.is_empty() => Some(Uuid::parse_str(raw).map_err(|e| e.to_string())?),
+        _ => None,
+    };
 
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
+    let (comp_w, comp_h, comp_duration) = comp_dimensions(project, target_comp)?;
     record_history(&state, project);
 
-    let layer = layer_from_path(project, &path);
-    project.add_layer(layer.clone());
+    let layer = layer_from_path(&path, comp_w, comp_h, comp_duration);
+    match layers_mut_for(project, target_comp) {
+        Some(target) => target.push(layer.clone()),
+        None => return Err("Target pre-comp not found".to_string()),
+    }
     project.touch();
     Ok(Some(layer))
 }
@@ -1863,7 +2168,12 @@ async fn import_media(
 /// Build an image/video/audio layer for a media file, sized to the composition.
 ///
 /// Shared by the dialog picker and drag-and-drop so both paths behave the same.
-fn layer_from_path(project: &Project, path: &std::path::Path) -> Layer {
+fn layer_from_path(
+    path: &std::path::Path,
+    comp_w: f64,
+    comp_h: f64,
+    comp_duration: f64,
+) -> Layer {
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -1880,9 +2190,6 @@ fn layer_from_path(project: &Project, path: &std::path::Path) -> Layer {
     let mut layer = Layer::new(&name, layer_type);
     layer.media_path = Some(path.to_string_lossy().to_string());
 
-    let comp_w = project.composition.width.max(1) as f64;
-    let comp_h = project.composition.height.max(1) as f64;
-
     if is_audio {
         let source_duration = openflow_media::audio::probe_audio_duration(path);
         let duration = source_duration.unwrap_or(5.0);
@@ -1890,7 +2197,7 @@ fn layer_from_path(project: &Project, path: &std::path::Path) -> Layer {
         layer.height = 40.0;
         layer.x = comp_w / 2.0;
         layer.y = comp_h / 2.0;
-        layer.duration = duration.clamp(0.1, project.composition.duration.max(0.1));
+        layer.duration = duration.clamp(0.1, comp_duration.max(0.1));
         layer.media_duration = source_duration.filter(|seconds| *seconds > 0.0);
     } else {
         let probed = openflow_media::probe(path);
@@ -1907,9 +2214,9 @@ fn layer_from_path(project: &Project, path: &std::path::Path) -> Layer {
         layer.x = comp_w / 2.0;
         layer.y = comp_h / 2.0;
         layer.duration = if is_video {
-            info.duration.clamp(0.1, project.composition.duration.max(0.1))
+            info.duration.clamp(0.1, comp_duration.max(0.1))
         } else {
-            project.composition.duration
+            comp_duration
         };
         if is_video {
             // Remember the source length so the trim UI can clamp the out
@@ -1957,8 +2264,13 @@ fn is_supported_media(path: &std::path::Path) -> bool {
 #[tauri::command]
 async fn import_media_path(
     paths: Vec<String>,
+    comp_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<Layer>, String> {
+    let target_comp = match comp_id.as_deref() {
+        Some(raw) if !raw.is_empty() => Some(Uuid::parse_str(raw).map_err(|e| e.to_string())?),
+        _ => None,
+    };
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
 
@@ -1971,12 +2283,16 @@ async fn import_media_path(
         return Ok(Vec::new());
     }
 
+    let (comp_w, comp_h, comp_duration) = comp_dimensions(project, target_comp)?;
     record_history(&state, project);
     let mut added = Vec::with_capacity(candidates.len());
     for path in candidates {
-        let layer = layer_from_path(project, &path);
-        project.add_layer(layer.clone());
+        let layer = layer_from_path(&path, comp_w, comp_h, comp_duration);
         added.push(layer);
+    }
+    match layers_mut_for(project, target_comp) {
+        Some(target) => target.extend(added.clone()),
+        None => return Err("Target pre-comp not found".to_string()),
     }
     project.touch();
     Ok(added)
@@ -2041,6 +2357,8 @@ fn main() {
             redo,
             add_layer,
             update_layer,
+            create_precomp,
+            explode_precomp,
             set_layer_trim,
             delete_layer,
             delete_layers,

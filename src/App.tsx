@@ -40,7 +40,7 @@ interface TransitionSpec {
 interface Layer {
   id: string;
   name: string;
-  layerType: "Video" | "Image" | "Text" | "Shape" | "Audio" | "Null";
+  layerType: "Video" | "Image" | "Text" | "Shape" | "Audio" | "Null" | "Precomp";
   enabled: boolean;
   locked: boolean;
   visible: boolean;
@@ -78,6 +78,7 @@ interface Layer {
   transitionIn?: TransitionSpec | null;
   transitionOut?: TransitionSpec | null;
   groupId?: string | null;
+  precompId?: string | null;
 }
 interface Composition {
   width: number;
@@ -93,6 +94,16 @@ interface ActiveEffect {
   params: Record<string, unknown>;
   enabled: boolean;
 }
+interface Precomp {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  duration: number;
+  backgroundColor?: string | null;
+  layers: Layer[];
+  effects: ActiveEffect[];
+}
 interface Project {
   id: string;
   name: string;
@@ -101,6 +112,7 @@ interface Project {
   composition: Composition;
   layers: Layer[];
   effects: ActiveEffect[];
+  precomps?: Precomp[];
 }
 interface AutosaveInfo {
   path: string;
@@ -144,6 +156,12 @@ const EASING_OPTIONS = [
   "EaseInElastic", "EaseOutElastic", "EaseInOutElastic",
   "EaseInBounce", "EaseOutBounce", "EaseInOutBounce",
 ] as const;
+
+/// Layer list of a composition (`null` selects the main composition).
+function layersForComp(project: Project, compId: string | null): Layer[] {
+  if (!compId) return project.layers;
+  return (project.precomps ?? []).find(precomp => precomp.id === compId)?.layers ?? [];
+}
 
 // Per-layer playback speed range, mirrored by `openflow-core`.
 const MIN_SPEED = 0.1;
@@ -569,6 +587,7 @@ const CLIP_COLORS: Record<string, { bg: string; border: string; text: string }> 
   Shape: { bg: "#244a3a", border: "#3a7a5a", text: "#8ad8b4" },
   Audio: { bg: "#4a3a24", border: "#7a5a3a", text: "#d8b48a" },
   Null: { bg: "#333333", border: "#555555", text: "#999999" },
+  Precomp: { bg: "#2d2f52", border: "#5a5fa8", text: "#a9b0f0" },
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -650,6 +669,14 @@ function isTypingTarget(target: EventTarget | null): boolean {
 function App() {
   const [project, setProject] = useState<Project | null>(null);
   const [layers, setLayers] = useState<Layer[]>([]);
+  // Composition currently being edited: `null` is the main composition, a
+  // string selects one of the project's pre-comps. `layers` always mirrors the
+  // active composition so the timeline and properties panel need no changes.
+  const [activeCompId, setActiveCompId] = useState<string | null>(null);
+  // Parent chain for nested pre-comp editing; the last entry is the comp we
+  // return to when leaving the current one.
+  const [precompStack, setPrecompStack] = useState<string[]>([]);
+  const activeCompIdRef = useRef<string | null>(null);
   const [activeTool, setActiveTool] = useState<Tool>("selection");
   const [playing, setPlaying] = useState(false);
   const [currentFrame, setCurrentFrame] = useState(0);
@@ -768,7 +795,11 @@ function App() {
   const lastPrefetchMsRef = useRef(0);
 
   const fps = project?.composition.fps ?? 30;
-  const duration = project?.composition.duration ?? 10;
+  const activePrecomp =
+    project && activeCompId
+      ? (project.precomps ?? []).find(precomp => precomp.id === activeCompId) ?? null
+      : null;
+  const duration = activePrecomp?.duration ?? project?.composition.duration ?? 10;
   const masterVolume = project?.composition.masterVolume ?? 1;
   const durationFrames = Math.max(1, Math.round(duration * fps));
 
@@ -1061,22 +1092,46 @@ function App() {
     previewSeqRef.current += 1;
   }, []);
 
+  // Apply a layer-list transform to the active composition (main or pre-comp).
+  const patchActiveLayers = useCallback(
+    (p: Project, patch: (layers: Layer[]) => Layer[]): Project => {
+      const compId = activeCompIdRef.current;
+      if (!compId) return { ...p, layers: patch(p.layers) };
+      return {
+        ...p,
+        precomps: (p.precomps ?? []).map(precomp =>
+          precomp.id === compId ? { ...precomp, layers: patch(precomp.layers) } : precomp
+        ),
+      };
+    },
+    [],
+  );
+
   // Replace one layer in both copies of the project state.
   const replaceLayer = useCallback((updated: Layer) => {
     setLayers(prev => prev.map(l => (l.id === updated.id ? updated : l)));
-    setProject(p => (p ? {
-      ...p,
-      layers: p.layers.map(l => (l.id === updated.id ? updated : l)),
-    } : p));
-  }, []);
+    setProject(p => (p ? patchActiveLayers(p, ls => ls.map(l => (l.id === updated.id ? updated : l))) : p));
+  }, [patchActiveLayers]);
 
   const applyProject = useCallback((p: Project) => {
+    const compId = activeCompIdRef.current;
+    // A pre-comp may have been removed by explode/undo while it was open.
+    const keepComp = !!compId && (p.precomps ?? []).some(precomp => precomp.id === compId);
+    if (compId && !keepComp) {
+      activeCompIdRef.current = null;
+      setActiveCompId(null);
+    }
     setProject(p);
-    setLayers(p.layers);
+    setLayers(layersForComp(p, keepComp ? compId : null));
     // The project changed: cached frames and in-flight renders are stale.
     invalidatePreview();
     audioSigRef.current = "";
   }, [invalidatePreview]);
+
+  // Keep the ref used by async callbacks in step with the active composition.
+  useEffect(() => {
+    activeCompIdRef.current = activeCompId;
+  }, [activeCompId]);
 
   const refreshMissing = useCallback(async () => {
     try {
@@ -1432,7 +1487,7 @@ function App() {
         if (!playingRef.current) return;
         await invoke("audio_play", {
           from: frameRef.current / fps,
-          duration: project.composition.duration,
+          duration,
         });
       } else {
         await invoke("audio_pause");
@@ -1441,7 +1496,7 @@ function App() {
     } catch (e) {
       console.error(e);
     }
-  }, [project, fps, buildAudioClips]);
+  }, [project, fps, duration, buildAudioClips]);
 
   const pauseBackend = useCallback(() => {
     if (playingRef.current) {
@@ -1781,6 +1836,7 @@ function App() {
         // avoids compositing and PNG-encoding pixels that were never decoded.
         // A paused frame gets the sharper 960 px preview.
         maxWidth: playingRef.current ? 640 : 960,
+        compId: activeCompId ?? undefined,
       })
         .then(dataUrl => {
           frameCacheRef.current.set(key, dataUrl as string);
@@ -1794,7 +1850,7 @@ function App() {
           pendingRenderRef.current = null;
           // Keep the decode-ahead window warm while playing. Re-anchoring
           // every ~200 ms cancels a stale pass and follows the playhead.
-          if (playingRef.current) {
+          if (playingRef.current && !activeCompId) {
             const nowMs = performance.now();
             if (nowMs - lastPrefetchMsRef.current > 200) {
               lastPrefetchMsRef.current = nowMs;
@@ -1832,11 +1888,14 @@ function App() {
         window.clearTimeout(pendingRenderRef.current);
       }
     };
-  }, [currentFrame, project, fps]);
+  }, [currentFrame, project, fps, activeCompId]);
 
   // Decode-ahead: start warming frames as soon as playback begins and cancel
   // the pass when it stops, so a paused editor does not keep decoding.
   useEffect(() => {
+    // Prefetch is defined for the main composition only; a pre-comp preview
+    // decodes through the normal on-demand path.
+    if (activeCompId) return;
     if (!playing) {
       void invoke("prefetch_preview", {
         timeSeconds: 0,
@@ -1875,6 +1934,7 @@ function App() {
           startTime: currentFrame / fps,
           shapeType: layerType === "shape" ? "rectangle" : undefined,
         },
+        compId: activeCompId ?? undefined,
       });
       await refresh();
       applyLayerSelection([layer.id], layer.id);
@@ -1883,12 +1943,89 @@ function App() {
       console.error(e);
       flashStatus("Could not add layer");
     }
-  }, [project, layers.length, currentFrame, fps, refresh, applyLayerSelection, flashStatus]);
+  }, [project, layers.length, currentFrame, fps, activeCompId, refresh, applyLayerSelection, flashStatus]);
+
+  const createPrecompLayer = useCallback(async () => {
+    if (!project) return;
+    setAddMenuOpen(false);
+    try {
+      const precomp = await invoke<Precomp>("create_precomp", {
+        name: `Pre-comp ${(project.precomps?.length ?? 0) + 1}`,
+        compId: activeCompId ?? undefined,
+      });
+      const layer = await invoke<Layer>("add_layer", {
+        spec: {
+          layerType: "precomp",
+          name: precomp.name,
+          startTime: currentFrame / fps,
+          precompId: precomp.id,
+        },
+        compId: activeCompId ?? undefined,
+      });
+      await refresh();
+      applyLayerSelection([layer.id], layer.id);
+      flashStatus(`Created ${precomp.name}`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not create pre-comp");
+    }
+  }, [project, activeCompId, currentFrame, fps, refresh, applyLayerSelection, flashStatus]);
+
+  const enterPrecomp = useCallback((precompId: string) => {
+    const precomp = project?.precomps?.find(candidate => candidate.id === precompId);
+    if (!precomp) {
+      flashStatus("Pre-comp not found");
+      return;
+    }
+    if (activeCompId) setPrecompStack(prev => [...prev, activeCompId]);
+    activeCompIdRef.current = precomp.id;
+    setActiveCompId(precomp.id);
+    setLayers(precomp.layers);
+    applyLayerSelection([], null);
+    setCurrentFrame(0);
+    invalidatePreview();
+    flashStatus(`Editing ${precomp.name}`);
+  }, [project, activeCompId, applyLayerSelection, invalidatePreview, flashStatus]);
+
+  const exitPrecomp = useCallback(() => {
+    const parent = precompStack.length > 0
+      ? precompStack[precompStack.length - 1]
+      : null;
+    setPrecompStack(prev => prev.slice(0, -1));
+    activeCompIdRef.current = parent;
+    setActiveCompId(parent);
+    setLayers(project ? layersForComp(project, parent) : []);
+    applyLayerSelection([], null);
+    setCurrentFrame(0);
+    invalidatePreview();
+    flashStatus(parent ? "Back to parent pre-comp" : "Main composition");
+  }, [precompStack, project, applyLayerSelection, invalidatePreview, flashStatus]);
+
+  const explodeSelectedPrecomp = useCallback(async () => {
+    const layer = layers.find(candidate => candidate.id === primaryLayerId);
+    if (!layer || layer.layerType !== "Precomp") return;
+    try {
+      const p = await invoke<Project>("explode_precomp", { layerId: layer.id });
+      applyProject(p);
+      applyLayerSelection([], null);
+      flashStatus("Pre-comp merged into composition");
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not explode pre-comp");
+    }
+  }, [layers, primaryLayerId, applyProject, applyLayerSelection, flashStatus]);
+
+  const enterSelectedPrecomp = useCallback(() => {
+    const layer = layers.find(candidate => candidate.id === primaryLayerId);
+    if (layer?.precompId) enterPrecomp(layer.precompId);
+  }, [layers, primaryLayerId, enterPrecomp]);
 
   const importMedia = useCallback(async () => {
     setAddMenuOpen(false);
     try {
-      const layer = await invoke<Layer | null>("import_media");
+      const layer = await invoke<Layer | null>("import_media", {
+        compId: activeCompId ?? undefined,
+      });
       if (!layer) return;
       await refresh();
       applyLayerSelection([layer.id], layer.id);
@@ -1897,7 +2034,7 @@ function App() {
       console.error(e);
       flashStatus("Import failed");
     }
-  }, [refresh, applyLayerSelection, flashStatus]);
+  }, [activeCompId, refresh, applyLayerSelection, flashStatus]);
 
   // Drag-and-drop import. Tauri intercepts OS file drops, so the HTML5 drop
   // events never fire; enter/over only toggle the drop hint.
@@ -1912,7 +2049,10 @@ function App() {
           if (!paths.length) return;
           void (async () => {
             try {
-              const added = await invoke<Layer[]>("import_media_path", { paths });
+              const added = await invoke<Layer[]>("import_media_path", {
+                paths,
+                compId: activeCompId ?? undefined,
+              });
               if (!added.length) {
                 flashStatus("No supported media in that drop");
                 return;
@@ -1942,7 +2082,7 @@ function App() {
       cancelled = true;
       unlisten?.();
     };
-  }, [refresh, applyLayerSelection, flashStatus]);
+  }, [activeCompId, refresh, applyLayerSelection, flashStatus]);
 
   // ── Clipboard / batch operations ──────────────────────────────────────────
   const cloneSelectedLayers = useCallback((): Layer[] => {
@@ -2049,8 +2189,11 @@ function App() {
     if (source.length === 0) return;
     const previousIds = new Set(layers.map(layer => layer.id));
     try {
-      const p = await invoke<Project>("insert_layers", { layers: source });
-      const added = p.layers
+      const p = await invoke<Project>("insert_layers", {
+        layers: source,
+        compId: activeCompId ?? undefined,
+      });
+      const added = layersForComp(p, activeCompId)
         .filter(layer => !previousIds.has(layer.id))
         .map(layer => layer.id);
       applyProject(p);
@@ -2066,7 +2209,7 @@ function App() {
       console.error(e);
       flashStatus(`Could not ${action.toLowerCase()} layers`);
     }
-  }, [layers, applyProject, applyLayerSelection, flashStatus]);
+  }, [layers, activeCompId, applyProject, applyLayerSelection, flashStatus]);
 
   const pasteLayers = useCallback(() => {
     return insertLayerCopies(clipboardRef.current, "Paste");
@@ -2920,7 +3063,7 @@ function App() {
             }
           : layer;
       setLayers(prev => prev.map(patch));
-      setProject(p => (p ? { ...p, layers: p.layers.map(patch) } : p));
+      setProject(p => (p ? patchActiveLayers(p, ls => ls.map(patch)) : p));
       try {
         const updated = await invoke<Layer>("set_layer_effect_param", {
           layerId,
@@ -2955,7 +3098,7 @@ function App() {
     } catch (e) {
       console.error(e);
     }
-  }, [effectScope, selectedLayer, replaceLayer, invalidatePreview]);
+  }, [effectScope, selectedLayer, replaceLayer, invalidatePreview, patchActiveLayers]);
 
   // ── Timeline ruler ─────────────────────────────────────────────────────────
   // The ruler and the tracks share the same left origin, so a pointer position
@@ -3158,7 +3301,19 @@ function App() {
     );
   }
 
-  const comp = project.composition;
+  // The panels describe whatever composition is being edited, while export
+  // always uses the main composition.
+  const comp = activePrecomp
+    ? {
+        ...project.composition,
+        name: activePrecomp.name,
+        width: activePrecomp.width,
+        height: activePrecomp.height,
+        duration: activePrecomp.duration,
+        backgroundColor:
+          activePrecomp.backgroundColor ?? project.composition.backgroundColor,
+      }
+    : project.composition;
   const selectedColors = selectedLayer ? CLIP_COLORS[selectedLayer.layerType] : null;
 
   // ── Editor ─────────────────────────────────────────────────────────────────
@@ -3234,7 +3389,12 @@ function App() {
                   key={layer.id}
                   className={`tree-item tree-layer ${selectedIdSet.has(layer.id) ? "selected" : ""} ${missingIds.has(layer.id) ? "missing-media" : ""}`}
                   onClick={e => selectLayer(layer.id, e, projectIds)}
-                  title={missingIds.has(layer.id) ? `Missing: ${missingMediaById.get(layer.id)?.path ?? ""}` : undefined}
+                  onDoubleClick={() => {
+                    if (layer.layerType === "Precomp" && layer.precompId) {
+                      enterPrecomp(layer.precompId);
+                    }
+                  }}
+                  title={missingIds.has(layer.id) ? `Missing: ${missingMediaById.get(layer.id)?.path ?? ""}` : "Double-click a pre-comp layer to edit it"}
                 >
                   <span
                     className="layer-type-dot"
@@ -3262,6 +3422,30 @@ function App() {
               </span>
             </div>
           </div>
+
+          {(project.precomps?.length ?? 0) > 0 && (
+            <>
+              <div className="panel-divider" />
+              <div className="panel-header"><span>Pre-comps</span></div>
+              <div className="comp-info precomp-list">
+                {(project.precomps ?? []).map(precomp => (
+                  <button
+                    key={precomp.id}
+                    className={`tree-item tree-layer ${activeCompId === precomp.id ? "selected" : ""}`}
+                    title={`Edit ${precomp.name}`}
+                    onClick={() => enterPrecomp(precomp.id)}
+                  >
+                    <span
+                      className="layer-type-dot"
+                      style={{ background: CLIP_COLORS.Precomp.border }}
+                    />
+                    <span className="tree-layer-name">{precomp.name}</span>
+                    <span className="file-ext">{precomp.layers.length} layers</span>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
         </aside>
 
         {/* ═══ CENTER TOP: Viewer ═══ */}
@@ -3360,6 +3544,20 @@ function App() {
         {/* ═══ CENTER BOTTOM: Timeline ═══ */}
         <section className="timeline-area">
           <div className="timeline-toolbar">
+            {activePrecomp && (
+              <>
+                <button
+                  className="tl-tool precomp-back"
+                  title="Back to the parent composition"
+                  onClick={exitPrecomp}
+                >
+                  ← Back
+                </button>
+                <span className="precomp-crumb" title="Editing a pre-composition">
+                  {activePrecomp.name}
+                </span>
+              </>
+            )}
             <button className="tl-tool active">Layers</button>
             <button className="tl-tool" disabled>Graph Editor</button>
             <button
@@ -3408,6 +3606,10 @@ function App() {
                     <span className="layer-type-dot type-image" />
                     Import Media…
                   </button>
+                  <button className="add-layer-item" onClick={() => { void createPrecompLayer(); }}>
+                    <span className="layer-type-dot type-precomp" />
+                    New Pre-comp
+                  </button>
                   <div className="add-layer-sep" />
                   {LAYER_TYPES.map(t => (
                     <button key={t.value} className="add-layer-item" onClick={() => addLayer(t.value)}>
@@ -3450,6 +3652,24 @@ function App() {
             >
               Ungroup
             </button>
+            {selectedLayer?.layerType === "Precomp" && (
+              <>
+                <button
+                  className="tl-tool"
+                  title="Edit this pre-comp's contents"
+                  onClick={enterSelectedPrecomp}
+                >
+                  Open Pre-comp
+                </button>
+                <button
+                  className="tl-tool"
+                  title="Merge the pre-comp layers into this composition"
+                  onClick={() => { void explodeSelectedPrecomp(); }}
+                >
+                  Explode
+                </button>
+              </>
+            )}
           </div>
 
           <div className="timeline-body" ref={timelineBodyRef}>
@@ -3547,7 +3767,17 @@ function App() {
                       ) : (
                         <span className="track-icon-btn dim"><IconAudio /></span>
                       )}
-                      <span className="track-label">{layer.name}</span>
+                      <span
+                        className="track-label"
+                        title={layer.layerType === "Precomp" ? "Double-click to edit this pre-comp" : undefined}
+                        onDoubleClick={() => {
+                          if (layer.layerType === "Precomp" && layer.precompId) {
+                            enterPrecomp(layer.precompId);
+                          }
+                        }}
+                      >
+                        {layer.name}
+                      </span>
                       {missingIds.has(layer.id) && (
                         <span
                           className="missing-badge"

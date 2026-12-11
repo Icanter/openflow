@@ -794,6 +794,17 @@ button.tree-item.missing-media.selected .tree-layer-name { color: #d8fff5; }
 .layer-type-dot.type-shape { background: #3a7a5a; }
 .layer-type-dot.type-audio { background: #7a5a3a; }
 .layer-type-dot.type-null { background: #555; }
+.layer-type-dot.type-precomp { background: #5a5fa8; }
+
+/* Pre-composition editing */
+.precomp-back { color: #9aa4ff; border-color: #5a5fa844; }
+.precomp-crumb {
+  font-size: 11px; color: #a9b0f0; padding: 2px 6px;
+  border: 1px solid #5a5fa855; border-radius: 4px; background: #2d2f5288;
+  max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.precomp-list { gap: 2px; padding: 4px 6px; }
+.precomp-list .tree-item { width: 100%; }
 
 /* Composition info */
 .comp-info { padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; }
