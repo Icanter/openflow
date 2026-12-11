@@ -709,6 +709,11 @@ function isTypingTarget(target: EventTarget | null): boolean {
     (target.isContentEditable || target.closest("input, textarea, [contenteditable='true']") !== null);
 }
 
+/// File name shown in save/close status messages.
+function projectFileLabel(path: string): string {
+  return path.split(/[\\/]/).pop() || path;
+}
+
 // ─── App ─────────────────────────────────────────────────────────────────────
 function App() {
   const [project, setProject] = useState<Project | null>(null);
@@ -734,6 +739,12 @@ function App() {
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const fileMenuRef = useRef<HTMLDivElement | null>(null);
+  // Absolute path of the file backing the open project; `null` until the first
+  // save, which is when Save opens the save dialog instead of writing directly.
+  const [projectFile, setProjectFile] = useState<string | null>(null);
+  // The project object as last loaded or saved. Every edit replaces the object,
+  // so a different identity means there are unsaved changes.
+  const savedProjectRef = useRef<Project | null>(null);
   const [status, setStatus] = useState("");
   const [dragActive, setDragActive] = useState(false);
   // Snapping is persisted across sessions; the guide is the time currently
@@ -864,6 +875,8 @@ function App() {
   const duration = activePrecomp?.duration ?? project?.composition.duration ?? 10;
   const masterVolume = project?.composition.masterVolume ?? 1;
   const durationFrames = Math.max(1, Math.round(duration * fps));
+  // Unsaved edits since the last load/save; drives the titlebar dot.
+  const dirty = !!project && project !== savedProjectRef.current;
 
   // ── Timeline zoom / horizontal scroll ─────────────────────────────────────
   // Every piece of timeline geometry goes through these helpers so the ruler,
@@ -1336,6 +1349,10 @@ function App() {
       const p = await invoke<Project>("restore_autosave");
       applyProject(p);
       await refreshMissing();
+      // The recovered project has no file on disk yet; treat it as the clean
+      // baseline and let the first Save pick a location.
+      savedProjectRef.current = p;
+      setProjectFile(null);
       setAutosave(null);
       setCurrentFrame(0);
       applyLayerSelection(p.layers[0]?.id ? [p.layers[0].id] : [], p.layers[0]?.id ?? null);
@@ -1386,6 +1403,8 @@ function App() {
       const p = await invoke<Project>("load_project", { path });
       applyProject(p);
       await refreshMissing();
+      savedProjectRef.current = p;
+      setProjectFile(path);
       setCurrentFrame(0);
       setPlaying(false);
       const initial = p.layers.length > 1 ? p.layers[1].id : p.layers[0]?.id ?? null;
@@ -1629,6 +1648,9 @@ function App() {
         duration: dur,
       });
       applyProject(p);
+      // A brand-new project has never been written to disk.
+      savedProjectRef.current = p;
+      setProjectFile(null);
       await refreshMissing();
       setCurrentFrame(0);
       setPlaying(false);
@@ -1646,17 +1668,102 @@ function App() {
     }
   }, [applyProject, applyLayerSelection, flashStatus, newProjPreset, newProjWidth, newProjHeight, newProjFps, newProjDuration, refreshMissing]);
 
-  const saveProject = useCallback(async () => {
-    if (!project) return;
+  // Ask before replacing a project that has unsaved edits with a blank one.
+  const requestNewProject = useCallback(() => {
+    if (project && project !== savedProjectRef.current) {
+      const confirmed = window.confirm(
+        `"${project.name}" has unsaved changes. Create a new project and discard them?`,
+      );
+      if (!confirmed) return;
+    }
+    setShowNewProjectModal(true);
+  }, [project]);
+
+  // Write the open project to `path`; shared by Save (when a file is known) and
+  // Save As (after the save dialog).
+  const writeProject = useCallback(async (path: string): Promise<boolean> => {
+    if (!project) return false;
     try {
-      const path = await invoke<string>("save_project", { path: "openflow-project.ofproj" });
-      flashStatus(`Saved to ${path}`);
+      const savedPath = await invoke<string>("save_project", { path });
+      // The saved object is the clean baseline; later edits replace it.
+      savedProjectRef.current = project;
+      setProjectFile(savedPath);
+      flashStatus(`Saved ${projectFileLabel(savedPath)}`);
       void refreshRecent();
+      return true;
+    } catch (e) {
+      console.error(e);
+      // Keep the file association so a retry targets the same path.
+      flashStatus("Save failed");
+      return false;
+    }
+  }, [project, flashStatus, refreshRecent]);
+
+  const saveProjectAs = useCallback(async (): Promise<boolean> => {
+    if (!project) return false;
+    try {
+      const name = `${(project.name || "openflow").replace(/[\\/:*?"<>|]/g, "_")}.ofproj`;
+      const path = await invoke<string | null>("choose_project_path", {
+        kind: "save",
+        defaultName: name,
+      });
+      if (!path) return false;
+      return await writeProject(path);
     } catch (e) {
       console.error(e);
       flashStatus("Save failed");
+      return false;
     }
-  }, [project, flashStatus, refreshRecent]);
+  }, [project, writeProject, flashStatus]);
+
+  const saveProject = useCallback(async (): Promise<boolean> => {
+    if (!project) return false;
+    // First save: there is no file yet, so pick one through the save dialog.
+    if (!projectFile) return saveProjectAs();
+    return writeProject(projectFile);
+  }, [project, projectFile, saveProjectAs, writeProject]);
+
+  // Close the project and go back to the splash. Rust clears the project,
+  // timeline, history, preview cache and recovery file before the frontend
+  // drops every piece of state tied to the old project.
+  const closeProject = useCallback(async () => {
+    if (!project) return;
+    if (project !== savedProjectRef.current) {
+      const confirmed = window.confirm(
+        `Close "${project.name}" without saving? Unsaved changes will be lost.`,
+      );
+      if (!confirmed) return;
+    }
+    try {
+      await invoke("close_project");
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not close the project");
+      return;
+    }
+    setPlaying(false);
+    setCurrentFrame(0);
+    setActiveCompId(null);
+    activeCompIdRef.current = null;
+    setPrecompStack([]);
+    setProject(null);
+    setLayers([]);
+    applyLayerSelection([], null, null);
+    setTransform(null);
+    setProjectFile(null);
+    savedProjectRef.current = null;
+    setAutosave(null);
+    setMissingMedia([]);
+    setFileMenuOpen(false);
+    setShowNewProjectModal(false);
+    setStatus("");
+    selectionAnchorRef.current = null;
+    clipboardRef.current = [];
+    layerDragRef.current = null;
+    trimDragRef.current = null;
+    invalidatePreview();
+    void refreshRecent();
+  }, [project, applyLayerSelection, flashStatus, invalidatePreview, refreshRecent]);
 
   const openProject = useCallback(async () => {
     setBusy(true);
@@ -1666,6 +1773,8 @@ function App() {
       const p = await invoke<Project>("load_project", { path });
       applyProject(p);
       await refreshMissing();
+      savedProjectRef.current = p;
+      setProjectFile(path);
       setCurrentFrame(0);
       setPlaying(false);
       applyLayerSelection(p.layers[0]?.id ? [p.layers[0].id] : [], p.layers[0]?.id ?? null);
@@ -1680,24 +1789,6 @@ function App() {
       setBusy(false);
     }
   }, [applyProject, applyLayerSelection, flashStatus, refreshMissing]);
-
-  const saveProjectAs = useCallback(async () => {
-    if (!project) return;
-    try {
-      const name = `${(project.name || "openflow").replace(/[\\/:*?"<>|]/g, "_")}.ofproj`;
-      const path = await invoke<string | null>("choose_project_path", {
-        kind: "save",
-        defaultName: name,
-      });
-      if (!path) return;
-      await invoke<string>("save_project", { path });
-      flashStatus(`Saved to ${path}`);
-      void refreshRecent();
-    } catch (e) {
-      console.error(e);
-      flashStatus("Save failed");
-    }
-  }, [project, flashStatus, refreshRecent]);
 
   // ── Media relinking ────────────────────────────────────────────────────────
   const relinkMissing = useCallback(async (entry: MissingMedia) => {
@@ -3577,7 +3668,7 @@ function App() {
                   ↺ Restore “{autosave.projectName}”
                 </button>
               )}
-              <button className="btn-primary" onClick={() => setShowNewProjectModal(true)} disabled={busy}>
+              <button className="btn-primary" onClick={requestNewProject} disabled={busy}>
                 ✦ New Project
               </button>
               <button className="btn-secondary" onClick={openProject} disabled={busy}>
@@ -3857,7 +3948,12 @@ function App() {
       <header className="titlebar">
         <div className="titlebar-left">
           <span className="logo">OPENFLOW</span>
-          <span className="proj-name">— {project.name}</span>
+          <span className="proj-name" title={projectFile ?? undefined}>
+            — {project.name}
+            {dirty && (
+              <span className="proj-dirty" title="Unsaved changes" aria-label="Unsaved changes">●</span>
+            )}
+          </span>
         </div>
         <div className="titlebar-center">
           {status
@@ -3894,7 +3990,7 @@ function App() {
                 role="menuitem"
                 onClick={() => {
                   setFileMenuOpen(false);
-                  setShowNewProjectModal(true);
+                  requestNewProject();
                 }}
               >
                 New Project…
@@ -3928,6 +4024,18 @@ function App() {
                 }}
               >
                 Save As…
+              </button>
+              <div className="file-menu-sep" />
+              <button
+                className="file-menu-item"
+                role="menuitem"
+                disabled={!project}
+                onClick={() => {
+                  setFileMenuOpen(false);
+                  void closeProject();
+                }}
+              >
+                Close Project
               </button>
               <div className="file-menu-sep" />
               <div className="file-menu-label">Recent projects</div>
