@@ -1,11 +1,13 @@
 use anyhow::Result;
 use openflow_core::animation::{ease, evaluate_keyframe};
 use openflow_core::{
-    ActiveEffect, BlendMode, Layer, LayerType, Point, Project, TransitionEdge, TransitionSpec,
+    ActiveEffect, BlendMode, Layer, LayerType, Point, Precomp, Project, TransitionEdge,
+    TransitionSpec, MAX_PRECOMP_DEPTH,
 };
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
+use uuid::Uuid;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Frame entry point
@@ -52,6 +54,19 @@ pub fn render_frame_png(
     encode_png(&frame.rgba, frame.width, frame.height)
 }
 
+/// Render a frame of any composition (main or a pre-comp) as a base64 PNG
+/// data URL.
+pub fn render_comp_frame_scaled(
+    project: &Project,
+    comp_id: Option<Uuid>,
+    time_seconds: f64,
+    max_width: Option<u32>,
+) -> Result<String> {
+    let frame = render_comp_frame_rgba(project, comp_id, time_seconds, max_width, 640)?;
+    let png = encode_png(&frame.rgba, frame.width, frame.height)?;
+    Ok(format!("data:image/png;base64,{}", base64_encode(&png)))
+}
+
 /// Composite one frame into a raw RGBA buffer.
 ///
 /// `max_width` limits the output size; `media_width` is the resolution that
@@ -63,8 +78,39 @@ pub fn render_frame_rgba(
     max_width: Option<u32>,
     media_width: u32,
 ) -> Result<RenderedFrame> {
-    let base_w = project.composition.width.max(1) as f64;
-    let base_h = project.composition.height.max(1) as f64;
+    render_comp_frame_rgba(project, None, time_seconds, max_width, media_width)
+}
+
+/// Composite one frame of `comp_id` (or the main composition when `None`).
+///
+/// A pre-comp uses its own dimensions and layer list; its background is
+/// transparent unless `background_color` is a valid hex colour. Project
+/// effects are replaced by the pre-comp's own effects.
+pub fn render_comp_frame_rgba(
+    project: &Project,
+    comp_id: Option<Uuid>,
+    time_seconds: f64,
+    max_width: Option<u32>,
+    media_width: u32,
+) -> Result<RenderedFrame> {
+    let precomp = comp_id.and_then(|id| project.precomp(id));
+    let (base_w, base_h, layers, effects, background) = match precomp {
+        Some(precomp) => (
+            precomp.width.max(1) as f64,
+            precomp.height.max(1) as f64,
+            precomp.layers.as_slice(),
+            precomp.effects.as_slice(),
+            precomp.background_color.as_deref(),
+        ),
+        None => (
+            project.composition.width.max(1) as f64,
+            project.composition.height.max(1) as f64,
+            project.layers.as_slice(),
+            project.effects.as_slice(),
+            Some(project.composition.background_color.as_str()),
+        ),
+    };
+
     let scale = match max_width {
         Some(mw) if mw > 0 => (mw as f64 / base_w).min(1.0),
         _ => 1.0,
@@ -73,10 +119,75 @@ pub fn render_frame_rgba(
     let h = ((base_h * scale).round() as usize).max(1);
     let mut buf: Vec<u8> = vec![0u8; w * h * 4];
 
-    fill_background(&mut buf, w, h, project);
+    if precomp.is_some() {
+        // Nested comps are transparent by default so they composite cleanly
+        // over the parent's backdrop.
+        if let Some((r, g, b)) = background.and_then(hex_color) {
+            fill_rect(
+                &mut buf,
+                w,
+                h,
+                0,
+                0,
+                w as isize - 1,
+                h as isize - 1,
+                (to_u8(r), to_u8(g), to_u8(b)),
+                255,
+            );
+        }
+    } else {
+        fill_background(&mut buf, w, h, project);
+    }
 
+    let mut stack: Vec<Uuid> = Vec::new();
+    render_layers_into(
+        &mut buf,
+        w,
+        h,
+        layers,
+        base_w,
+        base_h,
+        time_seconds,
+        project,
+        media_width,
+        0,
+        &mut stack,
+    )?;
+
+    for effect in effects {
+        if effect.enabled {
+            apply_effect_pass(&mut buf, w, h, effect);
+        }
+    }
+
+    Ok(RenderedFrame {
+        width: w as u32,
+        height: h as u32,
+        rgba: buf,
+    })
+}
+
+/// Draw a list of layers back-to-front into `buf`.
+///
+/// `comp_w`/`comp_h` describe the composition the layers belong to, which may
+/// be a pre-comp canvas smaller than the main composition. `depth`/`stack`
+/// carry the pre-comp recursion state.
+#[allow(clippy::too_many_arguments)]
+fn render_layers_into(
+    mut buf: &mut [u8],
+    w: usize,
+    h: usize,
+    layers: &[Layer],
+    comp_w: f64,
+    comp_h: f64,
+    time_seconds: f64,
+    project: &Project,
+    media_width: u32,
+    depth: usize,
+    stack: &mut Vec<Uuid>,
+) -> Result<()> {
     // Last layer in the list is drawn last (front-most).
-    for layer in &project.layers {
+    for layer in layers {
         if !layer.visible || !layer.enabled {
             continue;
         }
@@ -107,14 +218,21 @@ pub fn render_frame_rgba(
             // layers without effects/transitions keep the direct-draw fast
             // path, which is byte-identical to the pre-blend implementation.
             let mut layer_buf = vec![0u8; w * h * 4];
+            let mut ctx = RenderContext {
+                project,
+                media_width,
+                depth,
+                stack: &mut *stack,
+            };
             draw_layer(
                 &mut layer_buf,
                 w,
                 h,
                 layer,
                 elapsed,
-                project,
-                media_width,
+                comp_w,
+                comp_h,
+                &mut ctx,
             );
             for effect in &layer.effects {
                 if effect.enabled {
@@ -123,33 +241,38 @@ pub fn render_frame_rgba(
             }
             // Mask before the transition: effect blur must not smear outside
             // the mask, and the transition then reveals what remains.
-            apply_layer_mask(&mut layer_buf, w, h, layer, elapsed, project);
+            apply_layer_mask(&mut layer_buf, w, h, layer, elapsed, comp_w, comp_h);
             apply_transitions(&mut layer_buf, w, h, layer, elapsed);
             composite_layer_buffer_blend(&mut buf, &layer_buf, &layer.blend_mode);
         } else {
+            let mut ctx = RenderContext {
+                project,
+                media_width,
+                depth,
+                stack: &mut *stack,
+            };
             draw_layer(
                 &mut buf,
                 w,
                 h,
                 layer,
                 elapsed,
-                project,
-                media_width,
+                comp_w,
+                comp_h,
+                &mut ctx,
             );
         }
     }
 
-    for effect in &project.effects {
-        if effect.enabled {
-            apply_effect_pass(&mut buf, w, h, effect);
-        }
-    }
+    Ok(())
+}
 
-    Ok(RenderedFrame {
-        width: w as u32,
-        height: h as u32,
-        rgba: buf,
-    })
+/// Shared state threaded through the recursive layer renderer.
+struct RenderContext<'a> {
+    project: &'a Project,
+    media_width: u32,
+    depth: usize,
+    stack: &'a mut Vec<Uuid>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -183,18 +306,17 @@ fn fill_background(buf: &mut [u8], w: usize, h: usize, project: &Project) {
 // Layer drawing
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 fn draw_layer(
     buf: &mut [u8],
     w: usize,
     h: usize,
     layer: &Layer,
     elapsed: f64,
-    project: &Project,
-    media_width: u32,
+    comp_w: f64,
+    comp_h: f64,
+    ctx: &mut RenderContext,
 ) {
-    let comp_w = project.composition.width.max(1) as f64;
-    let comp_h = project.composition.height.max(1) as f64;
-
     let pos = evaluate_keyframe(&layer.animation.position, elapsed)
         .unwrap_or(Point { x: layer.x, y: layer.y });
     let scale = evaluate_keyframe(&layer.animation.scale, elapsed)
@@ -410,6 +532,7 @@ fn draw_layer(
             // Video playback starts at the layer's source in point and advances
             // `speed` source seconds per timeline second.
             let source_time = layer.source_time_from_local(elapsed);
+            let media_width = ctx.media_width;
             let decoded = layer.media_path.as_deref().map(Path::new).and_then(|p| {
                 if is_video {
                     if media_width > 704 {
@@ -433,10 +556,131 @@ fn draw_layer(
                 ),
             }
         }
+        LayerType::Precomp => {
+            // Resolve the referenced composition. A missing reference, a
+            // cycle, or excessive nesting draws a placeholder instead of
+            // recursing.
+            let Some(precomp_id) = layer.precomp_id else {
+                draw_dashed_outline(buf, w, h, cx, cy, half_w, half_h, angle, alpha);
+                return;
+            };
+            let Some(precomp) = ctx.project.precomp(precomp_id) else {
+                draw_dashed_outline(buf, w, h, cx, cy, half_w, half_h, angle, alpha);
+                return;
+            };
+            if ctx.depth >= MAX_PRECOMP_DEPTH || ctx.stack.contains(&precomp_id) {
+                draw_dashed_outline(buf, w, h, cx, cy, half_w, half_h, angle, alpha);
+                return;
+            }
+
+            // Inner playback time uses the same source mapping as media
+            // layers (media offset + speed, clamped to the layer duration).
+            let inner_time = layer.source_time_from_local(elapsed);
+            // Render the pre-comp at the parent's pixel density so nested
+            // footage keeps the same detail as the outer frame.
+            let scale = if comp_w > 0.0 { w as f64 / comp_w } else { 1.0 };
+            let inner_w = ((precomp.width.max(1) as f64 * scale).round() as usize)
+                .clamp(1, 4096);
+            let inner_h = ((precomp.height.max(1) as f64 * scale).round() as usize)
+                .clamp(1, 4096);
+
+            let project = ctx.project;
+            let media_width = ctx.media_width;
+            let child_depth = ctx.depth + 1;
+            ctx.stack.push(precomp_id);
+            let rendered = render_precomp_rgba(
+                project,
+                precomp,
+                inner_time,
+                inner_w,
+                inner_h,
+                media_width,
+                child_depth,
+                &mut *ctx.stack,
+            );
+            ctx.stack.pop();
+
+            match rendered {
+                Ok(inner) => draw_rgba_block(
+                    buf,
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    half_w,
+                    half_h,
+                    angle,
+                    alpha,
+                    inner.width,
+                    inner.height,
+                    &inner.rgba,
+                ),
+                Err(_) => {
+                    draw_dashed_outline(buf, w, h, cx, cy, half_w, half_h, angle, alpha);
+                }
+            }
+        }
         LayerType::Null | LayerType::Audio => {
             draw_dashed_outline(buf, w, h, cx, cy, half_w, half_h, angle, alpha);
         }
     }
+}
+
+/// Render a pre-comp into a transparent buffer at the requested resolution.
+///
+/// `depth` and `stack` are forwarded to the recursive layer renderer so cycles
+/// and excessive nesting are stopped before drawing.
+#[allow(clippy::too_many_arguments)]
+fn render_precomp_rgba(
+    project: &Project,
+    precomp: &Precomp,
+    time_seconds: f64,
+    w: usize,
+    h: usize,
+    media_width: u32,
+    depth: usize,
+    stack: &mut Vec<Uuid>,
+) -> Result<RenderedFrame> {
+    let mut buf: Vec<u8> = vec![0u8; w * h * 4];
+    if let Some((r, g, b)) = precomp.background_color.as_deref().and_then(hex_color) {
+        fill_rect(
+            &mut buf,
+            w,
+            h,
+            0,
+            0,
+            w as isize - 1,
+            h as isize - 1,
+            (to_u8(r), to_u8(g), to_u8(b)),
+            255,
+        );
+    }
+
+    render_layers_into(
+        &mut buf,
+        w,
+        h,
+        &precomp.layers,
+        precomp.width.max(1) as f64,
+        precomp.height.max(1) as f64,
+        time_seconds,
+        project,
+        media_width,
+        depth,
+        stack,
+    )?;
+
+    for effect in &precomp.effects {
+        if effect.enabled {
+            apply_effect_pass(&mut buf, w, h, effect);
+        }
+    }
+
+    Ok(RenderedFrame {
+        width: w as u32,
+        height: h as u32,
+        rgba: buf,
+    })
 }
 
 /// Multiply a layer buffer's alpha by the layer's mask coverage.
@@ -452,15 +696,13 @@ fn apply_layer_mask(
     h: usize,
     layer: &Layer,
     elapsed: f64,
-    project: &Project,
+    comp_w: f64,
+    comp_h: f64,
 ) {
     let mask = match layer.mask.as_ref() {
         Some(mask) if mask.enabled => mask,
         _ => return,
     };
-
-    let comp_w = project.composition.width.max(1) as f64;
-    let comp_h = project.composition.height.max(1) as f64;
 
     // Match `draw_layer`'s transform so the mask follows the same animated
     // position, scale and rotation as the pixels it clips.
@@ -2309,5 +2551,116 @@ mod tests {
         assert!(shape_kind(Some("Ellipse")) == ShapeKind::Ellipse);
         assert!(shape_kind(Some(" triangle ")) == ShapeKind::Triangle);
         assert!(shape_kind(Some("star")) == ShapeKind::Star);
+    }
+
+    fn red_shape(width: f64, height: f64) -> Layer {
+        let mut shape = Layer::new("Red", LayerType::Shape);
+        shape.width = width;
+        shape.height = height;
+        shape.x = width / 2.0;
+        shape.y = height / 2.0;
+        shape.start_time = 0.0;
+        shape.duration = 5.0;
+        shape.fill = Some("#ff0000".to_string());
+        shape
+    }
+
+    fn precomp_layer(precomp_id: Uuid, width: f64, height: f64) -> Layer {
+        let mut layer = Layer::new("Nest", LayerType::Precomp);
+        layer.precomp_id = Some(precomp_id);
+        layer.width = width;
+        layer.height = height;
+        layer.x = width / 2.0;
+        layer.y = height / 2.0;
+        layer.start_time = 0.0;
+        layer.duration = 5.0;
+        layer
+    }
+
+    #[test]
+    fn precomp_layer_renders_inner_shape() {
+        let mut project = Project::new("Test");
+        project.composition.width = 64;
+        project.composition.height = 36;
+
+        let precomp_id = Uuid::new_v4();
+        project.precomps.push(Precomp {
+            id: precomp_id,
+            name: "Inner".to_string(),
+            width: 64,
+            height: 36,
+            duration: 5.0,
+            background_color: None,
+            layers: vec![red_shape(64.0, 36.0)],
+            effects: Vec::new(),
+        });
+        project.layers.push(precomp_layer(precomp_id, 64.0, 36.0));
+
+        let frame = render_frame_rgba(&project, 0.5, None, 640).expect("render should succeed");
+        let centre = ((18 * 64) + 32) * 4;
+        assert!(frame.rgba[centre] > 200, "centre should be red");
+        assert!(frame.rgba[centre + 1] < 60, "centre should not be green");
+        assert!(frame.rgba[centre + 2] < 60, "centre should not be blue");
+    }
+
+    #[test]
+    fn self_referential_precomp_terminates_with_placeholder() {
+        let mut project = Project::new("Test");
+        project.composition.width = 32;
+        project.composition.height = 18;
+
+        let precomp_id = Uuid::new_v4();
+        let mut inner = precomp_layer(precomp_id, 32.0, 18.0);
+        inner.name = "Loop".to_string();
+        project.precomps.push(Precomp {
+            id: precomp_id,
+            name: "Loop".to_string(),
+            width: 32,
+            height: 18,
+            duration: 5.0,
+            background_color: None,
+            layers: vec![inner],
+            effects: Vec::new(),
+        });
+        project.layers.push(precomp_layer(precomp_id, 32.0, 18.0));
+
+        let frame = render_frame_rgba(&project, 1.0, None, 640).expect("render should succeed");
+        assert_eq!(frame.width, 32);
+        assert_eq!(frame.height, 18);
+    }
+
+    #[test]
+    fn nested_precomp_renders_without_panic() {
+        let mut project = Project::new("Test");
+        project.composition.width = 48;
+        project.composition.height = 27;
+
+        let outer_id = Uuid::new_v4();
+        let inner_id = Uuid::new_v4();
+        project.precomps.push(Precomp {
+            id: inner_id,
+            name: "Inner".to_string(),
+            width: 48,
+            height: 27,
+            duration: 4.0,
+            background_color: None,
+            layers: vec![red_shape(48.0, 27.0)],
+            effects: Vec::new(),
+        });
+        project.precomps.push(Precomp {
+            id: outer_id,
+            name: "Outer".to_string(),
+            width: 48,
+            height: 27,
+            duration: 4.0,
+            background_color: None,
+            layers: vec![precomp_layer(inner_id, 48.0, 27.0)],
+            effects: Vec::new(),
+        });
+        project.layers.push(precomp_layer(outer_id, 48.0, 27.0));
+
+        let frame = render_frame_rgba(&project, 0.25, None, 640).expect("render should succeed");
+        assert_eq!(frame.width, 48);
+        assert_eq!(frame.height, 27);
     }
 }

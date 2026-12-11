@@ -1,5 +1,5 @@
 use crate::AppState;
-use openflow_core::{LayerType, Project};
+use openflow_core::{Layer, LayerType, Project};
 use openflow_gpu::compositor::{render_frame_png, render_frame_rgba};
 use openflow_media::audio::decode_audio_file_range;
 use openflow_media::encoder::{
@@ -110,29 +110,36 @@ fn ensure_output_folder(path: &Path) -> Result<(), String> {
 /// skipped, and a layer whose media has no decodable audio is logged and
 /// dropped instead of failing the export.
 fn build_mix_clips(project: &Project) -> Vec<MixClip> {
-    let mut clips = Vec::new();
+    // Flatten pre-comp references into timeline-positioned media layers, so a
+    // nested composition contributes its audio exactly like a top-level one.
+    let mut flat = Vec::new();
+    flatten_audio_layers(
+        project,
+        &project.layers,
+        0.0,
+        1.0,
+        1.0,
+        0,
+        f64::INFINITY,
+        &mut flat,
+    );
+
     // Solo is contextual: as soon as one audible layer is soloed, every
     // non-soloed layer is left out of the mix.
-    let any_solo = project.layers.iter().any(|layer| {
-        layer.solo
-            && layer.visible
-            && layer.enabled
-            && layer.media_path.is_some()
-            && matches!(&layer.layer_type, LayerType::Video | LayerType::Audio)
+    let any_solo = flat.iter().any(|entry| {
+        entry.layer.solo
+            && entry.layer.media_path.is_some()
+            && matches!(&entry.layer.layer_type, LayerType::Video | LayerType::Audio)
     });
     let master = project.composition.master_volume.clamp(0.0, 4.0);
-    for layer in &project.layers {
-        if !layer.visible || !layer.enabled || layer.duration <= 0.0 {
-            continue;
-        }
-        if !matches!(&layer.layer_type, LayerType::Video | LayerType::Audio) {
-            continue;
-        }
+    let mut clips = Vec::new();
+    for entry in flat {
+        let layer = entry.layer;
         if any_solo && !layer.solo {
             continue;
         }
         // Muted or zero-volume layers contribute nothing; skip the decode.
-        let gain = layer.effective_gain();
+        let gain = entry.gain;
         if gain <= 0.0 {
             continue;
         }
@@ -140,13 +147,16 @@ fn build_mix_clips(project: &Project) -> Vec<MixClip> {
             continue;
         };
         let path = PathBuf::from(raw);
-        let start = layer.start_time.max(0.0);
+        let start = entry.start.max(0.0);
+        if entry.end <= start {
+            continue;
+        }
         // Only the trimmed source window is needed; the decoded buffer starts
         // at the layer's source in point, matching the preview mixer. Speed
         // stretches the consumed window: `duration` timeline seconds play
         // `duration * speed` source seconds.
         let offset = layer.media_offset.max(0.0);
-        let speed = layer.effective_speed();
+        let layer_speed = layer.effective_speed();
         // `source_span` already clamps the out point to `media_duration`, so
         // the decode window never runs past the end of the source.
         let (_, source_end) = layer.source_span();
@@ -160,9 +170,11 @@ fn build_mix_clips(project: &Project) -> Vec<MixClip> {
                 channels: audio.channels.max(1),
                 sample_rate: audio.sample_rate.max(1) as f64,
                 start,
-                end: start + layer.duration,
-                gain: (gain * master) as f32,
-                speed,
+                end: entry.end,
+                gain: gain * master as f32,
+                // `entry.speed` folds in the pre-comp playback speeds; the
+                // decode window itself stays in the layer's own source time.
+                speed: entry.speed * layer_speed,
             }),
             Ok(_) => {}
             Err(err) => eprintln!(
@@ -172,6 +184,79 @@ fn build_mix_clips(project: &Project) -> Vec<MixClip> {
         }
     }
     clips
+}
+
+/// One media layer flattened onto the main timeline.
+struct FlatAudio<'a> {
+    layer: &'a Layer,
+    /// Clip start/end in main-timeline seconds.
+    start: f64,
+    end: f64,
+    /// Cumulative playback speed of the containing pre-comps.
+    speed: f64,
+    /// Layer gain multiplied by every containing pre-comp layer's gain.
+    gain: f32,
+}
+
+/// Walk `layers` recursively, mapping nested layers onto the main timeline.
+///
+/// `offset` is the main-timeline time of the container's local zero, and
+/// `time_scale` converts container-local seconds to main-timeline seconds
+/// (each nested pre-comp layer's speed multiplies it). `limit` clamps clips to
+/// the enclosing pre-comp clip's out point.
+fn flatten_audio_layers<'a>(
+    project: &'a Project,
+    layers: &'a [openflow_core::Layer],
+    offset: f64,
+    time_scale: f64,
+    gain_scale: f32,
+    depth: usize,
+    limit: f64,
+    out: &mut Vec<FlatAudio<'a>>,
+) {
+    if depth > openflow_core::MAX_PRECOMP_DEPTH {
+        return;
+    }
+    for layer in layers {
+        if !layer.visible || !layer.enabled || layer.duration <= 0.0 {
+            continue;
+        }
+        let start = offset + layer.start_time.max(0.0) / time_scale;
+        let end = (start + layer.duration / time_scale).min(limit);
+        if end <= start {
+            continue;
+        }
+        match layer.layer_type {
+            LayerType::Precomp => {
+                let Some(precomp) = layer.precomp_id.and_then(|id| project.precomp(id)) else {
+                    continue;
+                };
+                let speed = layer.effective_speed();
+                // `source_time_from_local` maps local elapsed seconds to the
+                // nested comp's time; invert it to place the nested zero.
+                let source_in = layer.media_offset;
+                let inner_offset = offset + (layer.start_time - source_in / speed) / time_scale;
+                flatten_audio_layers(
+                    project,
+                    &precomp.layers,
+                    inner_offset,
+                    time_scale * speed,
+                    gain_scale * layer.effective_gain() as f32,
+                    depth + 1,
+                    end,
+                    out,
+                );
+            }
+            LayerType::Video | LayerType::Audio => out.push(FlatAudio {
+                layer,
+                start,
+                end,
+                speed: time_scale,
+                gain: gain_scale * layer.effective_gain() as f32,
+            }),
+            _ => {}
+        }
+    }
 }
 
 /// Open a native save dialog for a video or frame export and return the chosen

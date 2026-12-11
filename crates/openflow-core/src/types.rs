@@ -127,6 +127,8 @@ pub struct LayerAnimation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum LayerType {
     Video, Image, Text, Shape, Audio, Null,
+    /// A layer that renders another composition (`precomp_id`).
+    Precomp,
 }
 
 /// A per-layer alpha mask.
@@ -368,6 +370,10 @@ pub struct Layer {
     /// Optional grouping id. Layers sharing a value move and select together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
+    /// Composition rendered by a `Precomp` layer. Older projects and ordinary
+    /// layers omit this field and load with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precomp_id: Option<Uuid>,
 }
 
 impl Layer {
@@ -416,6 +422,7 @@ impl Layer {
             transition_in: None,
             transition_out: None,
             group_id: None,
+            precomp_id: None,
         }
     }
 
@@ -549,6 +556,34 @@ pub struct ActiveEffect {
     pub enabled: bool,
 }
 
+/// Maximum nesting depth for pre-compositions.
+///
+/// The compositor stops recursing once this many pre-comps are on the stack and
+/// draws a dashed placeholder instead. This (together with the id stack)
+/// protects against self-referential and excessively nested projects.
+pub const MAX_PRECOMP_DEPTH: usize = 8;
+
+/// A nestable composition referenced by a `Precomp` layer.
+///
+/// Pre-comps are stored once on the project and referenced by id, so a layer
+/// can reuse the same composition without duplicating it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Precomp {
+    pub id: Uuid,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub duration: f64,
+    /// None/empty means transparent (the normal case for a nested comp).
+    #[serde(default)]
+    pub background_color: Option<String>,
+    #[serde(default)]
+    pub layers: Vec<Layer>,
+    #[serde(default)]
+    pub effects: Vec<ActiveEffect>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
@@ -559,6 +594,10 @@ pub struct Project {
     pub composition: Composition,
     pub layers: Vec<Layer>,
     pub effects: Vec<ActiveEffect>,
+    /// Referenced pre-compositions. Older projects omit this field and load
+    /// with an empty list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub precomps: Vec<Precomp>,
 }
 
 impl Project {
@@ -578,7 +617,17 @@ impl Project {
             },
             layers: Vec::new(),
             effects: Vec::new(),
+            precomps: Vec::new(),
         }
+    }
+
+    /// Look up a pre-composition by id.
+    pub fn precomp(&self, id: Uuid) -> Option<&Precomp> {
+        self.precomps.iter().find(|precomp| precomp.id == id)
+    }
+
+    pub fn precomp_mut(&mut self, id: Uuid) -> Option<&mut Precomp> {
+        self.precomps.iter_mut().find(|precomp| precomp.id == id)
     }
 
     pub fn layer(&self, id: LayerId) -> Option<&Layer> {
@@ -587,6 +636,45 @@ impl Project {
 
     pub fn layer_mut(&mut self, id: LayerId) -> Option<&mut Layer> {
         self.layers.iter_mut().find(|l| l.id == id)
+    }
+
+    /// Find a layer in the main composition or in any pre-composition.
+    ///
+    /// Pre-comps are stored as a flat list on the project and reference each
+    /// other through layers, so one level of search covers every layer.
+    pub fn layer_any(&self, id: LayerId) -> Option<&Layer> {
+        self.layer(id).or_else(|| {
+            self.precomps
+                .iter()
+                .find_map(|precomp| precomp.layers.iter().find(|l| l.id == id))
+        })
+    }
+
+    pub fn layer_mut_any(&mut self, id: LayerId) -> Option<&mut Layer> {
+        if let Some(layer) = self.layers.iter_mut().find(|l| l.id == id) {
+            return Some(layer);
+        }
+        for precomp in &mut self.precomps {
+            if let Some(layer) = precomp.layers.iter_mut().find(|l| l.id == id) {
+                return Some(layer);
+            }
+        }
+        None
+    }
+
+    /// Remove a layer from wherever it lives. Returns whether it was found.
+    pub fn remove_layer_any(&mut self, id: LayerId) -> bool {
+        if self.remove_layer(id) {
+            return true;
+        }
+        for precomp in &mut self.precomps {
+            let before = precomp.layers.len();
+            precomp.layers.retain(|l| l.id != id);
+            if precomp.layers.len() != before {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn add_layer(&mut self, layer: Layer) -> Layer {
@@ -886,6 +974,87 @@ mod tests {
         assert_eq!(layer.transition_progress(3.0, TransitionEdge::Out), 1.0);
         assert_eq!(layer.transition_progress(4.0, TransitionEdge::Out), 0.5);
         assert_eq!(layer.transition_progress(5.0, TransitionEdge::Out), 0.0);
+    }
+
+    #[test]
+    fn old_layer_json_defaults_precomp_id_to_none() {
+        let layer = video_layer();
+        let json = serde_json::to_value(&layer).unwrap();
+        // Older builds wrote layers without a pre-comp reference.
+        let mut old = json.as_object().unwrap().clone();
+        old.remove("precompId");
+        let parsed: Layer = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
+        assert!(parsed.precomp_id.is_none());
+    }
+
+    #[test]
+    fn precomp_round_trips_through_json() {
+        let inner = video_layer();
+        let precomp = Precomp {
+            id: Uuid::new_v4(),
+            name: "Inner".to_string(),
+            width: 1280,
+            height: 720,
+            duration: 3.5,
+            background_color: Some("#112233".to_string()),
+            layers: vec![inner],
+            effects: Vec::new(),
+        };
+        let json = serde_json::to_string(&precomp).unwrap();
+        let parsed: Precomp = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.id, precomp.id);
+        assert_eq!(parsed.name, "Inner");
+        assert_eq!(parsed.width, 1280);
+        assert_eq!(parsed.height, 720);
+        assert_eq!(parsed.duration, 3.5);
+        assert_eq!(parsed.background_color.as_deref(), Some("#112233"));
+        assert_eq!(parsed.layers.len(), 1);
+        assert_eq!(parsed.layers[0].id, precomp.layers[0].id);
+    }
+
+    #[test]
+    fn precomp_layer_round_trips_through_json() {
+        let precomp_id = Uuid::new_v4();
+        let mut layer = Layer::new("Nested", LayerType::Precomp);
+        layer.precomp_id = Some(precomp_id);
+        let json = serde_json::to_string(&layer).unwrap();
+        let parsed: Layer = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.precomp_id, Some(precomp_id));
+        assert!(matches!(parsed.layer_type, LayerType::Precomp));
+    }
+
+    #[test]
+    fn old_project_json_defaults_precomps_to_empty() {
+        let project = Project::new("Test");
+        let json = serde_json::to_value(&project).unwrap();
+        let mut old = json.as_object().unwrap().clone();
+        old.remove("precomps");
+        let parsed: Project = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
+        assert!(parsed.precomps.is_empty());
+    }
+
+    #[test]
+    fn layer_any_finds_nested_layers() {
+        let mut project = Project::new("Test");
+        let nested = video_layer();
+        let nested_id = nested.id;
+        project.precomps.push(Precomp {
+            id: Uuid::new_v4(),
+            name: "Inner".to_string(),
+            width: 1920,
+            height: 1080,
+            duration: 5.0,
+            background_color: None,
+            layers: vec![nested],
+            effects: Vec::new(),
+        });
+        assert_eq!(project.layer_any(nested_id).map(|l| l.id), Some(nested_id));
+        assert!(project.layer(nested_id).is_none());
+        project.layer_mut_any(nested_id).unwrap().name = "Renamed".to_string();
+        assert_eq!(project.layer_any(nested_id).unwrap().name, "Renamed");
+        assert!(project.remove_layer_any(nested_id));
+        assert!(project.layer_any(nested_id).is_none());
+        assert!(!project.remove_layer_any(nested_id));
     }
 
     #[test]
