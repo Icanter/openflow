@@ -456,6 +456,58 @@ fn get_project(state: State<AppState>) -> Result<Option<Project>, String> {
     Ok(state.project.lock().map_err(|e| e.to_string())?.clone())
 }
 
+/// Apply new composition settings to the loaded project.
+///
+/// This is a canvas edit, not a retime: existing layers keep their position,
+/// timing and media offsets even when the frame size or duration shrinks.
+#[tauri::command]
+fn update_composition(
+    name: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<f64>,
+    duration: Option<f64>,
+    state: State<AppState>,
+) -> Result<Project, String> {
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+
+    if let Some(name) = name {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            project.name = trimmed.chars().take(80).collect();
+        }
+    }
+    if let Some(width) = width {
+        project.composition.width = width.clamp(1, 7680);
+    }
+    if let Some(height) = height {
+        project.composition.height = height.clamp(1, 4320);
+    }
+    // Non-finite input keeps the current value instead of silently pinning the
+    // frame rate to a clamp bound.
+    if let Some(fps) = fps {
+        if fps.is_finite() {
+            project.composition.fps = fps.clamp(1.0, 240.0);
+        }
+    }
+    if let Some(duration) = duration {
+        if duration.is_finite() {
+            project.composition.duration = duration.clamp(0.5, 9999.0);
+        }
+    }
+    project.touch();
+    let updated = project.clone();
+    drop(guard);
+
+    // Old undo snapshots describe the previous canvas and cached frames were
+    // rendered at the old size, so neither survives the change. Waveform peaks
+    // only depend on the clip's audio and stay valid.
+    clear_history(&state);
+    openflow_media::decoder::clear_preview_cache();
+    Ok(updated)
+}
+
 #[tauri::command]
 fn save_project(
     app: tauri::AppHandle,
@@ -526,6 +578,31 @@ fn load_project(
     }
     recent::record_saved(&app, &project, &path);
     Ok(project)
+}
+
+/// Drop the loaded project and everything derived from it.
+///
+/// Used when the user closes a project and returns to the workbench/splash.
+#[tauri::command]
+fn close_project(app: tauri::AppHandle, state: State<AppState>) -> Result<(), String> {
+    *state.project.lock().map_err(|e| e.to_string())? = None;
+    *state.timeline.lock().map_err(|e| e.to_string())? = Timeline::new();
+    clear_history(&state);
+    openflow_media::decoder::clear_preview_cache();
+    if let Ok(mut cache) = state.waveforms.lock() {
+        cache.clear();
+    }
+    // A recovery file left behind would offer to restore the project that was
+    // just closed, so remove it. Deleting is best-effort: the file is often
+    // absent (no autosave yet), and failing to clean it up must not stop the
+    // project from closing. If the path itself cannot be resolved there is
+    // nothing to delete anyway.
+    if let Ok(path) = autosave_file(&app) {
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    Ok(())
 }
 
 // ─── Workbench Commands ─────────────────────────────────────────────────────
@@ -2447,8 +2524,10 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             new_project,
             get_project,
+            update_composition,
             save_project,
             load_project,
+            close_project,
             list_recent_projects,
             project_thumbnail,
             rename_recent_project,
