@@ -3506,74 +3506,86 @@ function App() {
                 return (
                   <div
                     key={entry.path}
-                    className={`workbench-row ${editing ? "editing" : ""}`}
-                    onClick={() => { if (!editing) void openRecent(entry); }}
-                    onKeyDown={e => {
-                      if (editing) return;
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        void openRecent(entry);
-                      }
-                    }}
-                    role="button"
-                    tabIndex={editing ? -1 : 0}
-                    title={entry.path}
+                    className={`workbench-item ${editing ? "editing" : ""}`}
                   >
-                    <span className="workbench-index">
-                      {String(index + 1).padStart(2, "0")}
-                    </span>
-                    <div className="workbench-info">
-                      <div className="workbench-name-row">
-                        {editing ? (
-                          <input
-                            className="workbench-name-input"
-                            value={recentNameDraft}
-                            onChange={e => setRecentNameDraft(e.target.value)}
-                            onClick={e => e.stopPropagation()}
-                            onBlur={() => void commitRenameRecent()}
-                            onKeyDown={e => {
-                              if (e.key === "Enter") {
-                                e.preventDefault();
-                                e.currentTarget.blur();
-                              } else if (e.key === "Escape") {
-                                e.preventDefault();
-                                cancelRenameRecent();
-                              }
-                            }}
-                            onFocus={e => e.currentTarget.select()}
-                            maxLength={80}
-                            spellCheck={false}
-                            autoFocus
-                          />
-                        ) : (
-                          <span
-                            className="workbench-name"
-                            onDoubleClick={e => {
-                              e.stopPropagation();
-                              beginRenameRecent(entry);
-                            }}
-                          >
-                            {entry.name}
-                          </span>
-                        )}
-                        {!editing && (
-                          <button
-                            className="workbench-rename"
-                            title="Rename project"
-                            onClick={e => {
-                              e.stopPropagation();
-                              beginRenameRecent(entry);
-                            }}
-                          >
-                            ✎
-                          </button>
-                        )}
+                    <div
+                      className="workbench-row"
+                      onClick={() => { if (!editing) void openRecent(entry); }}
+                      onKeyDown={e => {
+                        if (editing) return;
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          void openRecent(entry);
+                        }
+                      }}
+                      role={editing ? undefined : "button"}
+                      tabIndex={editing ? -1 : 0}
+                      title={entry.path}
+                    >
+                      <span className="workbench-index">
+                        {String(index + 1).padStart(2, "0")}
+                      </span>
+                      <div className="workbench-info">
+                        <div className="workbench-name-row">
+                          {editing ? (
+                            <input
+                              className="workbench-name-input"
+                              value={recentNameDraft}
+                              onChange={e => setRecentNameDraft(e.target.value)}
+                              onClick={e => e.stopPropagation()}
+                              onBlur={() => void commitRenameRecent()}
+                              onKeyDown={e => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  e.currentTarget.blur();
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  cancelRenameRecent();
+                                }
+                              }}
+                              onFocus={e => e.currentTarget.select()}
+                              maxLength={80}
+                              spellCheck={false}
+                              autoFocus
+                            />
+                          ) : (
+                            <span
+                              className="workbench-name"
+                              onDoubleClick={e => {
+                                e.stopPropagation();
+                                beginRenameRecent(entry);
+                              }}
+                            >
+                              {entry.name}
+                            </span>
+                          )}
+                        </div>
+                        <div className="workbench-meta">
+                          {entry.width}p · {formatFps(entry.fps)} FPS · {aspectLabel(entry.width, entry.height)}
+                        </div>
                       </div>
-                      <div className="workbench-meta">
-                        {entry.width}p · {formatFps(entry.fps)} FPS · {aspectLabel(entry.width, entry.height)}
+                      <div className="workbench-thumb">
+                        {entry.thumbnail ? (
+                          <img src={entry.thumbnail} alt="" draggable={false} />
+                        ) : (
+                          <span className="workbench-thumb-placeholder">◆</span>
+                        )}
                       </div>
                     </div>
                     <div className="workbench-actions">
+                      {!editing && (
+                        <button
+                          className="workbench-action"
+                          aria-label="Rename project"
+                          title="Rename project"
+                          onClick={e => {
+                            e.stopPropagation();
+                            beginRenameRecent(entry);
+                          }}
+                        >
+                          ✎
+                        </button>
+                      )}
                       <button
                         className="workbench-action"
                         aria-label="Show in Explorer"
@@ -3597,13 +3609,6 @@ function App() {
                         >
                           ✕
                         </button>
-                      )}
-                    </div>
-                    <div className="workbench-thumb">
-                      {entry.thumbnail ? (
-                        <img src={entry.thumbnail} alt="" draggable={false} />
-                      ) : (
-                        <span className="workbench-thumb-placeholder">◆</span>
                       )}
                     </div>
                   </div>
