@@ -119,6 +119,16 @@ interface AutosaveInfo {
   savedAt: number;
   projectName: string;
 }
+interface RecentProject {
+  path: string;
+  name: string;
+  width: number;
+  height: number;
+  fps: number;
+  duration: number;
+  updatedAt: number;
+  thumbnail?: string | null;
+}
 interface MissingMedia {
   layerId: string;
   name: string;
@@ -626,6 +636,18 @@ function frameToTimecode(frames: number, fps: number): string {
   return hrs > 0 ? `${hrs}:${mm}:${ss}:${ff}` : `${mins}:${ss}:${ff}`;
 }
 
+function formatFps(fps: number): string {
+  return Number.isInteger(fps) ? String(fps) : fps.toFixed(1);
+}
+
+function aspectLabel(width: number, height: number): string {
+  const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+  const safeWidth = Math.max(1, Math.round(width));
+  const safeHeight = Math.max(1, Math.round(height));
+  const divisor = gcd(safeWidth, safeHeight) || 1;
+  return `${safeWidth / divisor}:${safeHeight / divisor}`;
+}
+
 function round(n: number, digits = 1): string {
   const f = Math.pow(10, digits);
   return String(Math.round(n * f) / f);
@@ -707,6 +729,13 @@ function App() {
   // Content width of the clip viewport, measured in a ResizeObserver.
   const [viewportWidth, setViewportWidth] = useState(0);
   const [autosave, setAutosave] = useState<AutosaveInfo | null>(null);
+  // Saved projects shown on the splash workbench.
+  const [recentProjects, setRecentProjects] = useState<RecentProject[]>([]);
+  const [recentLoading, setRecentLoading] = useState(true);
+  const [editingRecentPath, setEditingRecentPath] = useState<string | null>(null);
+  const [recentNameDraft, setRecentNameDraft] = useState("");
+  const thumbnailRequestsRef = useRef<Set<string>>(new Set());
+  const renameCancelRef = useRef(false);
   const [missingMedia, setMissingMedia] = useState<MissingMedia[]>([]);
   const [busy, setBusy] = useState(false);
   // New-project creation modal state
@@ -1286,6 +1315,96 @@ function App() {
     }
   }, [applyProject, applyLayerSelection, flashStatus, refreshMissing]);
 
+  // ── Workbench (splash recent projects) ────────────────────────────────────
+  const refreshRecent = useCallback(async () => {
+    try {
+      const list = await invoke<RecentProject[]>("list_recent_projects");
+      setRecentProjects(list);
+      setRecentLoading(false);
+      // Thumbnails render lazily, one at a time: show the list first, then fill
+      // in the cards without a burst of compositor work.
+      void (async () => {
+        for (const entry of list) {
+          if (entry.thumbnail || thumbnailRequestsRef.current.has(entry.path)) continue;
+          thumbnailRequestsRef.current.add(entry.path);
+          try {
+            const data = await invoke<string>("project_thumbnail", { path: entry.path });
+            setRecentProjects(current =>
+              current.map(item =>
+                item.path === entry.path ? { ...item, thumbnail: data } : item,
+              ),
+            );
+          } catch (e) {
+            console.error(e);
+          } finally {
+            thumbnailRequestsRef.current.delete(entry.path);
+          }
+        }
+      })();
+    } catch (e) {
+      console.error(e);
+      setRecentLoading(false);
+    }
+  }, []);
+
+  const openRecent = useCallback(async (entry: RecentProject) => {
+    setBusy(true);
+    try {
+      const p = await invoke<Project>("load_project", { path: entry.path });
+      applyProject(p);
+      await refreshMissing();
+      setCurrentFrame(0);
+      setPlaying(false);
+      const initial = p.layers.length > 1 ? p.layers[1].id : p.layers[0]?.id ?? null;
+      applyLayerSelection(initial ? [initial] : [], initial);
+      setAutosave(null);
+      invoke("clear_autosave").catch(() => {});
+      flashStatus(`Opened ${p.name}`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not open the project");
+    } finally {
+      setBusy(false);
+    }
+  }, [applyProject, applyLayerSelection, flashStatus, refreshMissing]);
+
+  const beginRenameRecent = useCallback((entry: RecentProject) => {
+    renameCancelRef.current = false;
+    setRecentNameDraft(entry.name);
+    setEditingRecentPath(entry.path);
+  }, []);
+
+  const cancelRenameRecent = useCallback(() => {
+    renameCancelRef.current = true;
+    setEditingRecentPath(null);
+  }, []);
+
+  const commitRenameRecent = useCallback(async () => {
+    if (renameCancelRef.current) {
+      renameCancelRef.current = false;
+      return;
+    }
+    const path = editingRecentPath;
+    if (!path) return;
+    const name = recentNameDraft.trim();
+    const existing = recentProjects.find(entry => entry.path === path)?.name;
+    setEditingRecentPath(null);
+    if (!name || name === existing) return;
+    try {
+      const list = await invoke<RecentProject[]>("rename_recent_project", { path, name });
+      setRecentProjects(list);
+      flashStatus(`Renamed to ${name}`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not rename the project");
+    }
+  }, [editingRecentPath, recentNameDraft, recentProjects, flashStatus]);
+
+  // Load the workbench when the splash screen mounts.
+  useEffect(() => {
+    void refreshRecent();
+  }, [refreshRecent]);
+
   // Persist an autosave shortly after the project stops changing.
   const autosaveTimer = useRef<number | null>(null);
   useEffect(() => {
@@ -1355,11 +1474,12 @@ function App() {
     try {
       const path = await invoke<string>("save_project", { path: "openflow-project.ofproj" });
       flashStatus(`Saved to ${path}`);
+      void refreshRecent();
     } catch (e) {
       console.error(e);
       flashStatus("Save failed");
     }
-  }, [project, flashStatus]);
+  }, [project, flashStatus, refreshRecent]);
 
   const openProject = useCallback(async () => {
     setBusy(true);
@@ -1395,11 +1515,12 @@ function App() {
       if (!path) return;
       await invoke<string>("save_project", { path });
       flashStatus(`Saved to ${path}`);
+      void refreshRecent();
     } catch (e) {
       console.error(e);
       flashStatus("Save failed");
     }
-  }, [project, flashStatus]);
+  }, [project, flashStatus, refreshRecent]);
 
   // ── Media relinking ────────────────────────────────────────────────────────
   const relinkMissing = useCallback(async (entry: MissingMedia) => {
@@ -3188,35 +3309,145 @@ function App() {
     return (
       <div className="app dark">
         <div className="splash-screen">
-          <div className="splash-logo">
-            <span className="splash-icon">◆</span>
-            <span className="splash-title">OPENFLOW</span>
-          </div>
-          <p className="splash-sub">Professional Motion Compositing &amp; VFX Editor</p>
-          <div className="splash-actions">
-            {autosave && (
-              <button
-                className="btn-secondary"
-                onClick={restoreAutosave}
-                disabled={busy}
-                title={`Autosaved ${new Date(autosave.savedAt).toLocaleString()}`}
-              >
-                ↺ Restore “{autosave.projectName}”
+          <div className="splash-hero">
+            <div className="splash-logo">
+              <span className="splash-icon">◆</span>
+              <span className="splash-title">OPENFLOW</span>
+            </div>
+            <p className="splash-sub">Professional Motion Compositing &amp; VFX Editor</p>
+            <div className="splash-actions">
+              {autosave && (
+                <button
+                  className="btn-secondary"
+                  onClick={restoreAutosave}
+                  disabled={busy}
+                  title={`Autosaved ${new Date(autosave.savedAt).toLocaleString()}`}
+                >
+                  ↺ Restore “{autosave.projectName}”
+                </button>
+              )}
+              <button className="btn-primary" onClick={() => setShowNewProjectModal(true)} disabled={busy}>
+                ✦ New Project
               </button>
-            )}
-            <button className="btn-primary" onClick={() => setShowNewProjectModal(true)} disabled={busy}>
-              ✦ New Project
-            </button>
-            <button className="btn-secondary" onClick={openProject} disabled={busy}>
-              📂 Open Existing…
-            </button>
-            <button className="btn-ghost" disabled>Templates</button>
+              <button className="btn-secondary" onClick={openProject} disabled={busy}>
+                📂 Open Existing…
+              </button>
+              <button className="btn-ghost" disabled>Templates</button>
+            </div>
+            <div className="splash-meta">
+              <span>v0.1.0</span>
+              <span>•</span>
+              <span>Tauri 2.0 · React · wgpu</span>
+            </div>
           </div>
-          <div className="splash-meta">
-            <span>v0.1.0</span>
-            <span>•</span>
-            <span>Tauri 2.0 · React · wgpu</span>
-          </div>
+
+          <aside className="workbench">
+            <div className="workbench-head">
+              <span className="workbench-title">Your workbench</span>
+              <span className="workbench-count">
+                {recentProjects.length} {recentProjects.length === 1 ? "project" : "projects"}
+              </span>
+            </div>
+            <div className="workbench-list">
+              {recentProjects.map((entry, index) => {
+                const editing = editingRecentPath === entry.path;
+                return (
+                  <div
+                    key={entry.path}
+                    className={`workbench-row ${editing ? "editing" : ""}`}
+                    onClick={() => { if (!editing) void openRecent(entry); }}
+                    onKeyDown={e => {
+                      if (editing) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        void openRecent(entry);
+                      }
+                    }}
+                    role="button"
+                    tabIndex={editing ? -1 : 0}
+                    title={entry.path}
+                  >
+                    <span className="workbench-index">
+                      {String(index + 1).padStart(2, "0")}
+                    </span>
+                    <div className="workbench-info">
+                      <div className="workbench-name-row">
+                        {editing ? (
+                          <input
+                            className="workbench-name-input"
+                            value={recentNameDraft}
+                            onChange={e => setRecentNameDraft(e.target.value)}
+                            onClick={e => e.stopPropagation()}
+                            onBlur={() => void commitRenameRecent()}
+                            onKeyDown={e => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                e.currentTarget.blur();
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                cancelRenameRecent();
+                              }
+                            }}
+                            onFocus={e => e.currentTarget.select()}
+                            maxLength={80}
+                            spellCheck={false}
+                            autoFocus
+                          />
+                        ) : (
+                          <span
+                            className="workbench-name"
+                            onDoubleClick={e => {
+                              e.stopPropagation();
+                              beginRenameRecent(entry);
+                            }}
+                          >
+                            {entry.name}
+                          </span>
+                        )}
+                        {!editing && (
+                          <button
+                            className="workbench-rename"
+                            title="Rename project"
+                            onClick={e => {
+                              e.stopPropagation();
+                              beginRenameRecent(entry);
+                            }}
+                          >
+                            ✎
+                          </button>
+                        )}
+                      </div>
+                      <div className="workbench-meta">
+                        {entry.width}p · {formatFps(entry.fps)} FPS · {aspectLabel(entry.width, entry.height)}
+                      </div>
+                    </div>
+                    <div className="workbench-thumb">
+                      {entry.thumbnail ? (
+                        <img src={entry.thumbnail} alt="" draggable={false} />
+                      ) : (
+                        <span className="workbench-thumb-placeholder">◆</span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+              {recentLoading && recentProjects.length === 0 && (
+                <div className="workbench-empty">
+                  <p>Loading projects…</p>
+                </div>
+              )}
+              {!recentLoading && recentProjects.length === 0 && (
+                <div className="workbench-empty">
+                  <span>◇</span>
+                  <p>No saved projects yet.</p>
+                  <small>Save a project and it will appear here.</small>
+                </div>
+              )}
+            </div>
+            <p className="workbench-hint">
+              Click a project to open it · double-click the name to rename
+            </p>
+          </aside>
 
           {/* ── New Project Modal ── */}
           {showNewProjectModal && (

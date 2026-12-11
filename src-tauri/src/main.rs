@@ -17,6 +17,7 @@ use uuid::Uuid;
 mod audio;
 mod export;
 mod history;
+mod recent;
 
 // ─── App State ───────────────────────────────────────────────────────────────
 
@@ -359,21 +360,30 @@ struct RelinkReport {
 
 // ─── Project Commands ────────────────────────────────────────────────────────
 
-#[tauri::command]
-fn new_project(
-    name: String,
-    width: Option<u32>,
-    height: Option<u32>,
-    fps: Option<f64>,
-    duration: Option<f64>,
-    state: State<AppState>,
-) -> Result<Project, String> {
-    // Resolve composition parameters with defaults; clamp fps to [1, 240].
-    let w = width.unwrap_or(1920).clamp(1, 7680);
-    let h = height.unwrap_or(1080).clamp(1, 4320);
-    let fps_val = fps.map(|f| f.clamp(1.0, 240.0)).unwrap_or(30.0);
-    let dur = duration.unwrap_or(10.0).clamp(0.5, 9999.0);
-    let mut project = Project::new(&name);
+/// Build the starter composition used for new projects and the workbench demo.
+///
+/// Keeping this in one place means the demo project on the splash screen looks
+/// exactly like a freshly created project.
+pub(crate) fn starter_project(
+    name: &str,
+    width: u32,
+    height: u32,
+    fps: f64,
+    duration: f64,
+) -> Project {
+    let w = width.clamp(1, 7680);
+    let h = height.clamp(1, 4320);
+    let fps_val = if fps.is_finite() {
+        fps.clamp(1.0, 240.0)
+    } else {
+        30.0
+    };
+    let dur = if duration.is_finite() {
+        duration.clamp(0.5, 9999.0)
+    } else {
+        10.0
+    };
+    let mut project = Project::new(name);
     project.composition.width = w;
     project.composition.height = h;
     project.composition.fps = fps_val;
@@ -412,7 +422,25 @@ fn new_project(
     project.add_layer(title);
     project.add_layer(accent);
     project.touch();
+    project
+}
 
+#[tauri::command]
+fn new_project(
+    name: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<f64>,
+    duration: Option<f64>,
+    state: State<AppState>,
+) -> Result<Project, String> {
+    let project = starter_project(
+        &name,
+        width.unwrap_or(1920),
+        height.unwrap_or(1080),
+        fps.unwrap_or(30.0),
+        duration.unwrap_or(10.0),
+    );
     *state.timeline.lock().map_err(|e| e.to_string())? = Timeline::new();
     *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
     clear_history(&state);
@@ -429,7 +457,11 @@ fn get_project(state: State<AppState>) -> Result<Option<Project>, String> {
 }
 
 #[tauri::command]
-fn save_project(path: String, state: State<AppState>) -> Result<String, String> {
+fn save_project(
+    app: tauri::AppHandle,
+    path: String,
+    state: State<AppState>,
+) -> Result<String, String> {
     let project = state.project.lock().map_err(|e| e.to_string())?;
     if let Some(p) = project.as_ref() {
         // Store media paths relative to the project file when possible so the
@@ -448,20 +480,24 @@ fn save_project(path: String, state: State<AppState>) -> Result<String, String> 
         }
         let json = serde_json::to_string_pretty(&portable).map_err(|e| e.to_string())?;
         std::fs::write(&path, json).map_err(|e| e.to_string())?;
+        // Keep the splash workbench in sync and refresh its thumbnail from the
+        // in-memory project (which still has absolute media paths).
+        recent::record_saved(&app, p, &path);
         Ok(path)
     } else {
         Err("No project loaded".to_string())
     }
 }
 
-#[tauri::command]
-fn load_project(path: String, state: State<AppState>) -> Result<Project, String> {
-    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+/// Read a `.ofproj` from disk and resolve relative media paths against its
+/// directory. Shared by the open command and the workbench thumbnailer.
+pub(crate) fn read_project_file(path: &str) -> Result<Project, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut project: Project = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     // Projects saved by this build store relative media paths; resolve them
     // against the project directory so the rest of the app always sees
     // absolute paths.
-    let project_dir = project_directory(&path);
+    let project_dir = project_directory(path);
     for layer in all_layers_mut(&mut project) {
         let absolute = layer
             .media_path
@@ -471,6 +507,16 @@ fn load_project(path: String, state: State<AppState>) -> Result<Project, String>
             layer.media_path = Some(absolute);
         }
     }
+    Ok(project)
+}
+
+#[tauri::command]
+fn load_project(
+    app: tauri::AppHandle,
+    path: String,
+    state: State<AppState>,
+) -> Result<Project, String> {
+    let project = read_project_file(&path)?;
     *state.timeline.lock().map_err(|e| e.to_string())? = Timeline::new();
     *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
     clear_history(&state);
@@ -478,7 +524,35 @@ fn load_project(path: String, state: State<AppState>) -> Result<Project, String>
     if let Ok(mut cache) = state.waveforms.lock() {
         cache.clear();
     }
+    recent::record_and_thumb(&app, &project, &path);
     Ok(project)
+}
+
+// ─── Workbench Commands ─────────────────────────────────────────────────────
+
+/// Saved projects shown on the splash screen's workbench.
+#[tauri::command]
+fn list_recent_projects(app: tauri::AppHandle) -> Vec<recent::RecentProject> {
+    recent::list(&app)
+}
+
+/// Render (or return the cached) thumbnail for one workbench entry.
+#[tauri::command]
+async fn project_thumbnail(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    // Compositing is blocking, so keep it off the UI thread.
+    tokio::task::spawn_blocking(move || recent::thumbnail(&app, &path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Rename a workbench project, updating both the `.ofproj` and the index.
+#[tauri::command]
+fn rename_recent_project(
+    app: tauri::AppHandle,
+    path: String,
+    name: String,
+) -> Result<Vec<recent::RecentProject>, String> {
+    recent::rename(&app, &path, &name)
 }
 
 // ─── Project File Dialog ─────────────────────────────────────────────────────
@@ -2343,6 +2417,9 @@ fn main() {
             get_project,
             save_project,
             load_project,
+            list_recent_projects,
+            project_thumbnail,
+            rename_recent_project,
             choose_project_path,
             missing_media,
             choose_media_path,
