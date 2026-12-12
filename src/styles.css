@@ -441,6 +441,10 @@ body {
 .tool-btn.active {
   background: #00d4aa22; color: #00d4aa; border-color: #00d4aa44;
 }
+/* Draft-quality toggle: compact text-only tool button, same active state. */
+.viewer-toolbar .tool-btn.draft-btn {
+  font-size: 11px; padding: 3px 8px; user-select: none;
+}
 .view-select {
   background: #2a2a2a; border: 1px solid #3a3a3a; color: #aaa;
   font-size: 11px; padding: 2px 6px; border-radius: 4px; outline: none;
