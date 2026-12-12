@@ -744,6 +744,15 @@ Merged on `integration/base3` and validated by CI run 48907216525 (`feab914`).
   to the on-screen composition after any project swap (settings, undo, pre-comp
   changes), and the Tauri window-close event asks before quitting with unsaved
   work. Editor shortcuts are suppressed while a modal or the File menu is open.
+- **Settings playhead time** (`6865090`): changing the composition fps rescales
+  the playhead frame index so it keeps the same timecode instead of jumping.
+- **Frameless window chrome**: the custom titlebar is a Tauri drag region and now
+  has minimize / maximize / close buttons; close goes through the same
+  unsaved-work guard. `src-tauri/capabilities/default.json` grants `core:default`
+  plus `allow-close`, `allow-destroy`, `allow-minimize`,
+  `allow-toggle-maximize` and `allow-start-dragging`. `allow-destroy` is
+  mandatory: `onCloseRequested` finishes a confirmed close by calling the JS
+  `destroy()` command, which `core:window:default` does not include.
 
 ### Other known gaps
 - The workbench only lists projects saved/opened through the app; there is no

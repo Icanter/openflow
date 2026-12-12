@@ -4054,20 +4054,20 @@ function App() {
           </div>
         </div>
       )}
-      <header className="titlebar">
-        <div className="titlebar-left">
-          <span className="logo">OPENFLOW</span>
-          <span className="proj-name" title={projectFile ?? undefined}>
+      <header className="titlebar" data-tauri-drag-region>
+        <div className="titlebar-left" data-tauri-drag-region>
+          <span className="logo" data-tauri-drag-region>OPENFLOW</span>
+          <span className="proj-name" data-tauri-drag-region title={projectFile ?? undefined}>
             — {project.name}
             {dirty && (
-              <span className="proj-dirty" title="Unsaved changes" aria-label="Unsaved changes">●</span>
+              <span className="proj-dirty" data-tauri-drag-region title="Unsaved changes" aria-label="Unsaved changes">●</span>
             )}
           </span>
         </div>
-        <div className="titlebar-center">
+        <div className="titlebar-center" data-tauri-drag-region>
           {status
-            ? <span className="title-status status-flash">{status}</span>
-            : <span className="title-status">
+            ? <span className="title-status status-flash" data-tauri-drag-region>{status}</span>
+            : <span className="title-status" data-tauri-drag-region>
                 {playing ? "▶ PLAYING" : "■ STOPPED"} · {frameToTimecode(currentFrame, fps)} / {frameToTimecode(durationFrames, fps)}
               </span>}
         </div>
@@ -4079,6 +4079,25 @@ function App() {
           <span className="tb-sep" />
           <button className="tb-btn" title="Save (Ctrl+S)" onClick={saveProject}>💾</button>
           <button className="tb-btn" title="Save As… (Ctrl+Shift+S)" onClick={() => { void saveProjectAs(); }}>🗂</button>
+          <span className="tb-sep" />
+          <button
+            className="tb-btn tb-window-btn"
+            title="Minimize"
+            aria-label="Minimize window"
+            onClick={() => { void getCurrentWindow().minimize().catch(() => {}); }}
+          >—</button>
+          <button
+            className="tb-btn tb-window-btn"
+            title="Maximize / Restore"
+            aria-label="Maximize or restore window"
+            onClick={() => { void getCurrentWindow().toggleMaximize().catch(() => {}); }}
+          >□</button>
+          <button
+            className="tb-btn tb-window-btn tb-close"
+            title="Close window"
+            aria-label="Close window"
+            onClick={() => { void getCurrentWindow().close().catch(() => {}); }}
+          >✕</button>
         </div>
       </header>
 

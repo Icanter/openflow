@@ -269,6 +269,9 @@ body {
   font-size: 14px; padding: 2px 6px; border-radius: 4px;
 }
 .tb-btn:hover { background: #2d2d2d; color: #fff; }
+/* Frameless window controls: compact glyphs, red close hover. */
+.tb-window-btn { min-width: 22px; font-size: 11px; line-height: 1; }
+.tb-close:hover { background: #b33939; color: #fff; }
 .tb-sep { width: 1px; height: 14px; background: #333; margin: 0 2px; }
 
 /* ═══════════════════════════════════════════════════════════════════════════
