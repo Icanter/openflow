@@ -753,6 +753,19 @@ Merged on `integration/base3` and validated by CI run 48907216525 (`feab914`).
   `allow-toggle-maximize` and `allow-start-dragging`. `allow-destroy` is
   mandatory: `onCloseRequested` finishes a confirmed close by calling the JS
   `destroy()` command, which `core:window:default` does not include.
+- **App-crate CI tests** (`feat/app-tests`, merged as `12977fd`): the workbench
+  index in `src-tauri/src/recent.rs` is split into pure, path-based functions
+  (`read_index_file`/`write_index_file`/`upsert`/`remove_entry`/`normalize`)
+  so it can be unit-tested without a Tauri runtime. A new `src-tauri/src/lib.rs`
+  exposes `pub mod recent;` and `main.rs` now reaches it as `openflow_app::recent`
+  (a `pub(crate) use recent::starter_project;` and
+  `pub(crate) use recent::read_project_file;` re-export keeps command call sites
+  unchanged). Tests cover normalize case/slashes, upsert ordering/refresh/cap at
+  `MAX_RECENTS = 12`/thumbnail preservation, remove by normalized path, and a
+  write/read round-trip in a unique temp dir (plus missing/corrupt-index
+  behavior). CI's `test-libs` job now also runs `npm install` +
+  `npm run build` and `cargo test -p openflow-app --lib` (timeout raised to 15);
+  `build-windows` is unchanged.
 
 ### Other known gaps
 - The workbench only lists projects saved/opened through the app; there is no
@@ -778,7 +791,9 @@ Merged on `integration/base3` and validated by CI run 48907216525 (`feab914`).
 - Per-layer effects are a full-canvas isolate pass; depth-of-field remains a
   radial approximation.
 - `openflow-ml` ONNX inference and the wgpu renderer are scaffolds.
-- No code signing; `cargo test` covers library crates only (not `src-tauri`).
+- No code signing; `cargo test` covers library crates plus the app crate's
+  workbench index (`openflow-app --lib`), but not the Tauri binary's remaining
+  modules (`audio`, `export`, `history` are private to `main.rs`).
 
 ### Build, push and CI recipe
 Pushing `main` triggers CI automatically. Pushing a feature branch does **not**
