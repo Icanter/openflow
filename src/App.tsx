@@ -730,6 +730,15 @@ function App() {
   const [activeTool, setActiveTool] = useState<Tool>("selection");
   const [playing, setPlaying] = useState(false);
   const [currentFrame, setCurrentFrame] = useState(0);
+  // Draft preview: renders at half resolution for smoother playback on heavy
+  // projects. Persisted across sessions, like the snap toggle.
+  const [draftPreview, setDraftPreview] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("openflow-draft-preview") === "true";
+    } catch {
+      return false;
+    }
+  });
   const [selectedLayerIds, setSelectedLayerIds] = useState<string[]>([]);
   // The last clicked layer drives the properties panel, keyframe editor and
   // the "Selected layer" effect scope.
@@ -855,7 +864,7 @@ function App() {
   const scrubAudioRef = useRef(0);
   // Preview frame cache + request bookkeeping. Declared early so project
   // mutations can invalidate cached/in-flight frames.
-  const frameCacheRef = useRef(new Map<number, string>());
+  const frameCacheRef = useRef(new Map<string, string>());
   const lastFrameRef = useRef(-1);
   const previewSeqRef = useRef(0);
   const lastRequestMsRef = useRef(0);
@@ -1216,6 +1225,24 @@ function App() {
     lastFrameRef.current = -1;
     previewSeqRef.current += 1;
   }, []);
+
+  // ── Preview quality ─────────────────────────────────────────────────────────
+  // Draft mode halves the preview render resolution (640→320 while playing,
+  // 960→480 paused) to keep playback smooth on heavy compositions. Fit/zoom
+  // display scaling is unaffected — the smaller image is stretched the same way.
+  const toggleDraftPreview = useCallback(() => {
+    setDraftPreview(prev => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("openflow-draft-preview", String(next));
+      } catch {
+        // Storage can be unavailable in private/embedded contexts; draft
+        // quality still works for this session.
+      }
+      return next;
+    });
+    invalidatePreview();
+  }, [invalidatePreview]);
 
   // Apply a layer-list transform to the active composition (main or pre-comp).
   const patchActiveLayers = useCallback(
@@ -2304,7 +2331,7 @@ function App() {
   useEffect(() => {
     if (!project || currentFrame === lastFrameRef.current) return;
     lastFrameRef.current = currentFrame;
-    const key = currentFrame;
+    const key = `${draftPreview ? "d" : "f"}${currentFrame}`;
     const cached = frameCacheRef.current.get(key);
     if (cached) {
       // Showing a cached frame must also invalidate any render already in
@@ -2329,11 +2356,14 @@ function App() {
     pendingRenderRef.current = window.setTimeout(() => {
       lastRequestMsRef.current = performance.now();
       invoke<string>("render_frame_command", {
-        timeSeconds: key / fps,
+        timeSeconds: currentFrame / fps,
         // Playback runs at the decoder's native preview width (640 px), which
         // avoids compositing and PNG-encoding pixels that were never decoded.
-        // A paused frame gets the sharper 960 px preview.
-        maxWidth: playingRef.current ? 640 : 960,
+        // A paused frame gets the sharper 960 px preview. Draft mode halves
+        // both so playback stays smooth on heavy compositions.
+        maxWidth: draftPreview
+          ? (playingRef.current ? 320 : 480)
+          : (playingRef.current ? 640 : 960),
         compId: activeCompId ?? undefined,
       })
         .then(dataUrl => {
@@ -2353,18 +2383,18 @@ function App() {
             if (nowMs - lastPrefetchMsRef.current > 200) {
               lastPrefetchMsRef.current = nowMs;
               void invoke("prefetch_preview", {
-                timeSeconds: key / fps,
+                timeSeconds: currentFrame / fps,
                 fps,
                 frames: 30,
-                maxWidth: 640,
+                maxWidth: draftPreview ? 320 : 640,
               }).catch(() => {});
             }
           }
           // Bound the frontend frame cache. Entries are removed by distance
           // from the playhead so looping does not leave old frames pinned.
           if (frameCacheRef.current.size > 240) {
-            const distance = (k: number) => {
-              const raw = Math.abs(k - key);
+            const distance = (k: string) => {
+              const raw = Math.abs(Number(k.slice(1)) - currentFrame);
               return Math.min(raw, Math.max(0, durationFrames - raw));
             };
             const ordered = [...frameCacheRef.current.keys()]
@@ -2386,7 +2416,7 @@ function App() {
         window.clearTimeout(pendingRenderRef.current);
       }
     };
-  }, [currentFrame, project, fps, activeCompId]);
+  }, [currentFrame, project, fps, activeCompId, draftPreview]);
 
   // Decode-ahead: start warming frames as soon as playback begins and cancel
   // the pass when it stops, so a paused editor does not keep decoding.
@@ -2408,7 +2438,7 @@ function App() {
       timeSeconds: frameRef.current / fps,
       fps,
       frames: 30,
-      maxWidth: 640,
+      maxWidth: draftPreview ? 320 : 640,
     }).catch(() => {});
     return () => {
       void invoke("prefetch_preview", {
@@ -2418,7 +2448,7 @@ function App() {
         maxWidth: 640,
       }).catch(() => {});
     };
-  }, [playing, fps]);
+  }, [playing, fps, draftPreview]);
 
   // ── Layer operations ───────────────────────────────────────────────────────
   const addLayer = useCallback(async (layerType: string) => {
@@ -4266,6 +4296,15 @@ function App() {
             </div>
             <div className="tools-group tools-group-right">
               <span className="viewer-meta">{comp.name}</span>
+              <button
+                className={`tool-btn draft-btn ${draftPreview ? "active" : ""}`}
+                title="Render preview at half resolution for smoother playback"
+                aria-label="Draft preview quality (half resolution)"
+                aria-pressed={draftPreview}
+                onClick={toggleDraftPreview}
+              >
+                Draft
+              </button>
               <select className="view-select" defaultValue="Fit">
                 <option>Fit</option>
                 <option>50%</option>
