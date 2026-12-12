@@ -5,9 +5,9 @@
 //! `f32` samples on demand; the mixer in the app crate resamples and sums them
 //! against the timeline clock.
 //!
-//! Symphonia 0.5 has no Opus decoder and does not map AC-3/E-AC-3 at all, so
-//! those two families are decoded with small pure-Rust crates instead of OS
-//! codecs. Windows 11 24H2 removed its built-in AC-3 decoder, so Media
+//! Symphonia 0.5 has no Opus or DTS decoder and does not map AC-3/E-AC-3 at
+//! all, so those families are decoded with small pure-Rust crates instead of
+//! OS codecs. Windows 11 24H2 removed its built-in AC-3 decoder, so Media
 //! Foundation is not a reliable fallback and no `ffmpeg` is shipped.
 
 use std::path::Path;
@@ -15,6 +15,7 @@ use std::path::Path;
 use anyhow::{anyhow, Result};
 use filmcraft_ac3::Decoder as Ac3Decoder;
 use opus_decoder::{OpusDecoder, OpusMultistreamDecoder};
+use oxideav_dts::CoreStreamDecoder as DtsStreamDecoder;
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer};
 use symphonia::core::codecs::{
     CodecParameters, Decoder, DecoderOptions, CODEC_TYPE_NULL, CODEC_TYPE_OPUS,
@@ -101,8 +102,8 @@ fn open_and_probe(path: &Path) -> Result<Box<dyn symphonia::core::formats::Forma
 ///
 /// A known codec is preferred, but a track is still usable when the container
 /// reports [`CODEC_TYPE_NULL`] and fills in a sample rate, as MKV does for
-/// AC-3/E-AC-3. Video and subtitle tracks do not carry a sample rate, so they
-/// are never selected here.
+/// AC-3/E-AC-3 and DTS. Video and subtitle tracks do not carry a sample rate,
+/// so they are never selected here.
 fn pick_audio_track(tracks: &[Track]) -> Option<&Track> {
     tracks
         .iter()
@@ -249,7 +250,7 @@ struct AudioSource {
 
 /// Whether a container might hide an audio codec Symphonia 0.5 does not
 /// recognise at the sample-entry level. Only ISO-BMFF files need the packet
-/// sniff; MKV already fills a sample rate for AC-3/E-AC-3 tracks.
+/// sniff; MKV already fills a sample rate for AC-3/E-AC-3 and DTS tracks.
 fn may_need_ac3_sniff(path: &Path) -> bool {
     matches!(
         path.extension()
@@ -361,8 +362,8 @@ fn decode_audio_window(path: &Path, start_seconds: f64, max_seconds: f64) -> Res
 fn decode_audio_seeked(path: &Path, start_seconds: f64, max_seconds: f64) -> Result<DecodedAudio> {
     let mut source = open_audio_source(path)?;
 
-    // Unknown codecs can only be AC-3/E-AC-3 at this stage; their IMDCT
-    // overlap only needs one frame of priming.
+    // Unknown codecs can only be AC-3/E-AC-3 or DTS at this stage; their
+    // IMDCT/filter overlap only needs one frame of priming.
     let lead = match source.params.codec {
         CODEC_TYPE_OPUS => OPUS_SEEK_LEAD_SECONDS,
         CODEC_TYPE_NULL => AC3_SEEK_LEAD_SECONDS,
@@ -446,14 +447,16 @@ enum TrackDecoder {
     Symphonia(Box<dyn Decoder>),
     Opus(OpusState),
     Ac3(Ac3State),
+    Dts(DtsState),
 }
 
 /// Build the decoder for a track.
 ///
 /// Symphonia is tried first so every previously supported codec keeps using
 /// exactly the same decoder. If it has no implementation, an Opus track is
-/// recognised by codec type and an AC-3/E-AC-3 track by the `0x0B77` sync word
-/// at the start of its first packet.
+/// recognised by codec type, an AC-3/E-AC-3 track by the `0x0B77` sync word,
+/// and a DTS track by the `0x7FFE8001` sync word at the start of its first
+/// packet.
 fn open_track_decoder(
     params: &CodecParameters,
     first_packet: Option<&[u8]>,
@@ -470,6 +473,9 @@ fn open_track_decoder(
             if params.codec == CODEC_TYPE_NULL && first_packet.is_some_and(is_ac3_sync) {
                 return Ok(TrackDecoder::Ac3(Ac3State::new()));
             }
+            if params.codec == CODEC_TYPE_NULL && first_packet.is_some_and(is_dts_sync) {
+                return Ok(TrackDecoder::Dts(DtsState::new()));
+            }
             Err(anyhow!("unsupported audio codec: {codec_err}"))
         }
     }
@@ -477,6 +483,24 @@ fn open_track_decoder(
 
 fn is_ac3_sync(data: &[u8]) -> bool {
     data.len() >= 2 && data[0] == 0x0B && data[1] == 0x77
+}
+
+/// The DTS Core sync word in its most common big-endian raw form
+/// (`0x7FFE8001`), plus the byte-swapped little-endian variant some muxers
+/// store. Both are what `oxideav-dts`'s `parse_frame_header` accepts at
+/// offset zero.
+fn is_dts_sync(data: &[u8]) -> bool {
+    data.len() >= 4
+        && (data[0..4] == [0x7F, 0xFE, 0x80, 0x01]
+            || data[0..4] == [0xFE, 0x7F, 0x01, 0x80])
+}
+
+/// Locate the first DTS Core sync word in `data`, for tracks whose packets
+/// carry padding or several concatenated frames. Matches only raw 16-bit
+/// syncs; the 14-bit-packed forms are not decoded.
+fn find_dts_sync(data: &[u8]) -> Option<usize> {
+    data.windows(4)
+        .position(|window| window == [0x7F, 0xFE, 0x80, 0x01] || window == [0xFE, 0x7F, 0x01, 0x80])
 }
 
 // ---------------------------------------------------------------------------
@@ -781,6 +805,140 @@ fn interleave_planar(channels: &[Vec<f32>], samples: usize) -> Option<Vec<f32>> 
     Some(out)
 }
 
+/// Normalise DTS's full-scale integer PCM (at the source resolution declared
+/// by the frame header) into `[-1.0, 1.0]` `f32`.
+fn dts_pcm_to_float(sample: i32, scale: f32) -> f32 {
+    (sample as f32) * scale
+}
+
+// ---------------------------------------------------------------------------
+// DTS Core
+// ---------------------------------------------------------------------------
+
+/// DTS Core decoding. `CoreStreamDecoder` carries the QMF filter tail across
+/// frames, which is why one decoder instance is kept for a constant channel
+/// count. The LFE plane is interpolated to the primary sample rate and
+/// calibrated by the crate to the same full-scale integer domain as the
+/// primary channels, so both use the frame's PCMR scale.
+
+struct DtsState {
+    decoder: Option<DtsStreamDecoder>,
+    consecutive_errors: usize,
+}
+
+impl DtsState {
+    fn new() -> Self {
+        DtsState {
+            decoder: None,
+            consecutive_errors: 0,
+        }
+    }
+
+    /// Decode one DTS Core frame's bytes into planar `f32` PCM and record a
+    /// `DecodedFrame`. The inter-frame QMF filter tail only carries when the
+    /// channel count stays constant, so the stream decoder is rebuilt on a
+    /// count change. `take_last_lfe_pcm` is drained after every successful
+    /// decode so an LFE channel is never dropped or double-counted.
+    fn push_frame(
+        &mut self,
+        bytes: &[u8],
+        header: &oxideav_dts::DtsFrameHeader,
+        out: &mut Vec<DecodedFrame>,
+    ) -> Result<()> {
+        // A frame whose channel count disagrees with the current stream
+        // decoder is decoded in isolation; the next frame with the matching
+        // count starts a fresh decoder, which is the closest a changing
+        // channel count can come to a contiguous stream.
+        if self.decoder.as_ref().map(|d| d.channel_count())
+            != header.channel_count().map(|count| count as usize)
+        {
+            if let Some(channels) = header.channel_count() {
+                self.decoder = Some(DtsStreamDecoder::new(channels as usize));
+            } else {
+                // No channel count in the header: nothing to decode to.
+                return Ok(());
+            }
+        }
+        let decoder = self.decoder.as_mut().expect("decoder just constructed");
+        let pcm = match decoder.decode_frame(bytes, header) {
+            Ok(pcm) => pcm,
+            Err(_) => {
+                self.consecutive_errors += 1;
+                if self.consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                    return Err(anyhow!("DTS audio decode failed"));
+                }
+                // A single bad frame is skipped, not fatal; the stream decoder
+                // keeps its state and the next frame may recover.
+                return Ok(());
+            }
+        };
+        self.consecutive_errors = 0;
+        // `pcm` is planar i32 (one Vec per primary channel). LFE comes back
+        // separately from the same decode and is appended as its own channel.
+        // Both planes are full-scale at the frame's PCMR resolution.
+        let lfe = decoder.take_last_lfe_pcm();
+        let scale = header
+            .source_pcm_bits_per_sample()
+            .map(|bits| 1.0 / (1i64 << (bits.saturating_sub(1))) as f32)
+            .unwrap_or(1.0 / 32768.0);
+        let mut planar: Vec<Vec<f32>> = pcm
+            .iter()
+            .map(|channel| channel.iter().map(|&sample| dts_pcm_to_float(sample, scale)).collect())
+            .collect();
+        if !lfe.is_empty() {
+            planar.push(lfe.iter().map(|&sample| dts_pcm_to_float(sample, scale)).collect());
+        }
+        let samples_per_channel = planar.first().map(|channel| channel.len()).unwrap_or(0);
+        if samples_per_channel == 0 {
+            return Ok(());
+        }
+        if let Some(samples) = interleave_planar(&planar, samples_per_channel) {
+            out.push(DecodedFrame {
+                sample_rate: header.sample_rate_hz().unwrap_or(OPUS_SAMPLE_RATE),
+                channels: planar.len(),
+                samples,
+            });
+        }
+        Ok(())
+    }
+
+    /// Decode every Core frame in one container packet, advancing by the size
+    /// reported by each frame header. If a sync word does not parse, the rest
+    /// of the packet is dropped rather than scanned, so payload bytes cannot
+    /// be mistaken for a frame boundary (same policy as the AC-3 path).
+    fn decode_packet(&mut self, data: &[u8]) -> Result<Vec<DecodedFrame>> {
+        let mut frames = Vec::new();
+        let mut start = match find_dts_sync(data) {
+            Some(position) => position,
+            None => return Ok(frames),
+        };
+
+        loop {
+            if start + 4 > data.len() || !is_dts_sync(&data[start..]) {
+                break;
+            }
+            let header = match oxideav_dts::parse_frame_header(&data[start..]) {
+                Ok(header) => header,
+                Err(_) => {
+                    self.consecutive_errors += 1;
+                    if self.consecutive_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
+                        return Err(anyhow!("DTS audio decode failed"));
+                    }
+                    break;
+                }
+            };
+            let frame_end = start.saturating_add(header.frame_size_bytes as usize);
+            if frame_end > data.len() || header.frame_size_bytes < 2 {
+                break;
+            }
+            self.push_frame(&data[start..frame_end], &header, &mut frames)?;
+            start = frame_end;
+        }
+
+        Ok(frames)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Packet loop
 // ---------------------------------------------------------------------------
@@ -862,6 +1020,7 @@ fn decode_packets(
             },
             TrackDecoder::Opus(state) => state.decode_packet(packet.buf())?,
             TrackDecoder::Ac3(state) => state.decode_packet(packet.buf())?,
+            TrackDecoder::Dts(state) => state.decode_packet(packet.buf())?,
         };
 
         let mut produced_frames = 0usize;
@@ -1090,5 +1249,30 @@ mod tests {
         assert_eq!(sliced.samples[29], 49.0);
         // A window past the end simply yields no samples.
         assert!(slice_decoded(&audio, 50.0, 3.0).samples.is_empty());
+    }
+
+    #[test]
+    fn detects_dts_sync_words() {
+        // Raw 16-bit big-endian core sync.
+        assert!(is_dts_sync(&[0x7F, 0xFE, 0x80, 0x01]));
+        // Byte-swapped little-endian variant some muxers store.
+        assert!(is_dts_sync(&[0xFE, 0x7F, 0x01, 0x80]));
+        // Truncated or wrong syncs are rejected.
+        assert!(!is_dts_sync(&[0x7F, 0xFE]));
+        assert!(!is_dts_sync(&[0x7F, 0xFE, 0x80]));
+        assert!(!is_dts_sync(&[0x7F, 0xFE, 0x80, 0x02]));
+        assert!(!is_dts_sync(&[]));
+    }
+
+    #[test]
+    fn finds_dts_sync_after_padding() {
+        // A DTS frame whose packet starts with container padding.
+        let mut data = vec![0x00, 0x00, 0xAA, 0x55];
+        data.extend_from_slice(&[0x7F, 0xFE, 0x80, 0x01, 0x12, 0x34]);
+        assert_eq!(find_dts_sync(&data), Some(4));
+        // No sync anywhere.
+        assert_eq!(find_dts_sync(&[0x7F, 0xFE, 0x80, 0x02, 0x7F, 0xFE]), None);
+        // A truncated sync at the very end is not reported.
+        assert_eq!(find_dts_sync(&[0x7F, 0xFE, 0x80]), None);
     }
 }
