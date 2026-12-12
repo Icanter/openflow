@@ -8,6 +8,7 @@ import type {
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 // ─── Backend Types (mirror openflow-core serde output) ───────────────────────
 interface Point { x: number; y: number }
@@ -878,6 +879,47 @@ function App() {
   // Unsaved edits since the last load/save; drives the titlebar dot.
   const dirty = !!project && project !== savedProjectRef.current;
 
+  // Mirror the project in a ref so the long-lived window-close listener sees
+  // the latest object without re-registering on every edit.
+  const projectRef = useRef<Project | null>(null);
+  useEffect(() => {
+    projectRef.current = project;
+  }, [project]);
+
+  // Ask before the OS closes the window with unsaved work. Tauri's close
+  // event is the only hook WebView2 gives us; a browser preview has no Tauri
+  // window handle and simply skips the guard.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    try {
+      const win = getCurrentWindow();
+      void win
+        .onCloseRequested(event => {
+          const p = projectRef.current;
+          if (!p || p === savedProjectRef.current) return;
+          if (
+            !window.confirm(
+              `"${p.name}" has unsaved changes. Quit without saving?`,
+            )
+          ) {
+            event.preventDefault();
+          }
+        })
+        .then(stop => {
+          if (disposed) stop();
+          else unlisten = stop;
+        })
+        .catch(() => {});
+    } catch {
+      // Not running inside a Tauri window (e.g. the browser preview harness).
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   // Ask before any action that would replace the open project on disk state.
   const confirmDiscard = useCallback((action: string): boolean => {
     if (!dirty) return true;
@@ -1206,6 +1248,15 @@ function App() {
     }
     setProject(p);
     setLayers(layersForComp(p, keepComp ? compId : null));
+    // Keep the playhead inside the composition that is on screen: it may have
+    // shrunk (project settings, undo) while the playhead was parked past the
+    // new end. While playing, the RAF loop wraps on its own.
+    const activeDuration = keepComp
+      ? (p.precomps ?? []).find(precomp => precomp.id === compId)?.duration ??
+        p.composition.duration
+      : p.composition.duration;
+    const lastFrame = Math.max(0, Math.round(activeDuration * p.composition.fps) - 1);
+    setCurrentFrame(frame => Math.min(frame, lastFrame));
     // The project changed: cached frames and in-flight renders are stale.
     invalidatePreview();
     audioSigRef.current = "";
@@ -1855,8 +1906,6 @@ function App() {
           return next.length === prev.length ? prev : next;
         });
         setPrimaryLayerId(prev => (prev && valid.has(prev) ? prev : null));
-        const last = Math.max(0, Math.round(p.composition.duration * p.composition.fps) - 1);
-        setCurrentFrame(frame => Math.min(frame, last));
       }
       flashStatus(direction === "undo" ? "Undo" : "Redo");
     } catch (e) {
@@ -2201,6 +2250,8 @@ function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target)) return;
+      // Editor shortcuts stay out of the way while a modal or menu is open.
+      if (showProjectSettings || showNewProjectModal || exportOpen || fileMenuOpen) return;
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === "z") {
         e.preventDefault();
@@ -2229,7 +2280,7 @@ function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [togglePlay, stepFrame, applyHistory, saveProject, saveProjectAs, openProject]);
+  }, [togglePlay, stepFrame, applyHistory, saveProject, saveProjectAs, openProject, showProjectSettings, showNewProjectModal, exportOpen, fileMenuOpen]);
 
   // Evaluate the primary selected layer from the Rust animation engine
   useEffect(() => {
@@ -3056,6 +3107,8 @@ function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target)) return;
+      // Editor shortcuts stay out of the way while a modal or menu is open.
+      if (showProjectSettings || showNewProjectModal || exportOpen || fileMenuOpen) return;
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === "c") {
         if (selectedLayerIds.length > 0) {
@@ -3110,6 +3163,10 @@ function App() {
     groupSelectedLayers,
     ungroupSelectedLayers,
     clearLayerSelection,
+    showProjectSettings,
+    showNewProjectModal,
+    exportOpen,
+    fileMenuOpen,
   ]);
 
   const toggleLayerFlag = useCallback(async (layer: Layer, key: "visible" | "locked" | "enabled") => {
@@ -4018,6 +4075,7 @@ function App() {
               <button
                 className="file-menu-item"
                 role="menuitem"
+                disabled={!project}
                 onClick={() => {
                   setFileMenuOpen(false);
                   void saveProject();
@@ -4028,6 +4086,7 @@ function App() {
               <button
                 className="file-menu-item"
                 role="menuitem"
+                disabled={!project}
                 onClick={() => {
                   setFileMenuOpen(false);
                   void saveProjectAs();
