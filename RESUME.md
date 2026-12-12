@@ -144,11 +144,14 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   back into the main composition. Rendering recurses through nested comps with
   a depth/cycle guard; nested audio is flattened onto the main timeline for
   export.
-- **Opus and AC-3/E-AC-3 audio** (`feat/audio-codecs`): pure-Rust decoders
-  (`opus-decoder`, `filmcraft-ac3`) extend the symphonia path so MKV/MP4 Opus
-  and AC-3/E-AC-3 tracks decode without Media Foundation. Opus handles pre-skip,
-  output gain and mono/stereo multistream layouts; AC-3 splits packets into
-  syncframes before decoding. DTS is still unimplemented.
+- **Opus, AC-3/E-AC-3 and DTS audio** (`feat/audio-codecs`, `feat/dts-audio`):
+  pure-Rust decoders (`opus-decoder`, `filmcraft-ac3`, `oxideav-dts`) extend the
+  symphonia path so MKV/MP4 Opus, AC-3/E-AC-3 and MKV DTS tracks decode without
+  Media Foundation. Opus handles pre-skip, output gain and mono/stereo
+  multistream layouts; AC-3 splits packets into syncframes before decoding; DTS
+  Core frames are advanced by the header frame size, the inter-frame QMF tail is
+  carried across packets, and the LFE plane is appended at the primary rate with
+  the frame's PCMR full-scale scaling.
 - **Audio scrubbing** (`feat/audio-scrub`): dragging the playhead plays a short
   (~120 ms) audio burst at the dragged time, throttled to one request per 80 ms.
   The burst stops itself on the audio thread and is skipped during normal
@@ -705,8 +708,8 @@ the compositor fallbacks, so newly applied effects are visible immediately.
   `--no-bundle` and skip artifact upload, and the libde265 cmake build is cached.
   A full bundled run is reserved for `main`.
 
-### Task 21: close project, project settings, first-save flow — DONE (local only, 2026-12-11)
-Implemented on `integration/base3`; **not pushed and not run through CI yet**.
+### Task 21: close project, project settings, first-save flow — DONE (2026-12-11)
+Merged on `integration/base3` and validated by CI run 48907216525 (`feab914`).
 - Rust: `update_composition` (name/width/height/fps/duration with the same
   clamps as `new_project`; clears undo history and the preview cache, never
   touches layer timing, geometry or media offsets) and `close_project` (drops
@@ -725,11 +728,28 @@ Implemented on `integration/base3`; **not pushed and not run through CI yet**.
 - Opening another project (dialog, File-menu recent or workbench) asks before
   discarding unsaved edits.
 
+### Task 22: base completion — draft preview, DTS, app-crate tests (2026-12-12)
+- **Draft preview** (`feat/draft-preview`, merged): a Draft toggle in the viewer
+  toolbar halves preview rendering (640→320 px while playing, 960→480 px paused)
+  for smoother playback on heavy compositions. Cached frames are keyed by quality
+  (`f`/`d` prefix) so toggling never shows a stale resolution, and the setting
+  persists in `localStorage["openflow-draft-preview"]`.
+- **DTS audio** (`feat/dts-audio`, merged): `oxideav-dts` (pure Rust, no FFI, no
+  build script) decodes DTS Core from MKV. Detection uses the `7FFE8001` sync
+  (byte-swapped variant included); packets advance by the header frame size, a
+  bad frame is skipped, and 16 consecutive errors abort the decode. The stream
+  decoder carries the QMF filter tail and its LFE plane is interleaved with the
+  primary channels.
+- **Playhead/window-close fixes** (`390bba7`): `applyProject` clamps the playhead
+  to the on-screen composition after any project swap (settings, undo, pre-comp
+  changes), and the Tauri window-close event asks before quitting with unsaved
+  work. Editor shortcuts are suppressed while a modal or the File menu is open.
+
 ### Other known gaps
 - The workbench only lists projects saved/opened through the app; there is no
   "add folder"/watch mode, and removing an entry forgets it without an undo.
-- DTS audio is still not decoded; MKV files with only a DTS track preview
-  silently.
+- DTS support is DTS Core only: 14-bit packed sync words and the DTS-HD/XLL
+  extensions are ignored (a Core stream inside DTS-HD still decodes).
 - Preview decode is still per requested frame (decode-ahead + LRU cache, no
   streaming ring buffer).
 - Still missing: nested groups and snapping in the project panel. Pre-comps are

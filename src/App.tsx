@@ -1697,7 +1697,18 @@ function App() {
         fps: Math.round(fps),
         duration,
       });
+      // The playhead is stored as a frame index, so carry the current time
+      // across an fps change instead of keeping the index (which would make
+      // the playhead jump to a different moment in the composition).
+      const timeBefore = currentFrame / project.composition.fps;
       applyProject(updated);
+      const lastFrame = Math.max(
+        0,
+        Math.round(updated.composition.duration * updated.composition.fps) - 1,
+      );
+      setCurrentFrame(
+        Math.min(Math.round(timeBefore * updated.composition.fps), lastFrame),
+      );
       setShowProjectSettings(false);
       flashStatus("Updated project settings");
     } catch (e) {
@@ -1711,6 +1722,7 @@ function App() {
     settingsHeight,
     settingsFps,
     settingsDuration,
+    currentFrame,
     applyProject,
     flashStatus,
   ]);
