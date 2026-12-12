@@ -14,19 +14,27 @@ on:
         default: "true"
 
 jobs:
-  # Only the pure library crates are tested here. `openflow-app` (src-tauri)
-  # requires the frontend bundle, Tauri resources and app environment at
-  # runtime, so it is built (not tested) by the build-windows job below.
+  # Cheap checks on every push/PR: the library crates' unit tests, the
+  # `openflow-app` workbench tests (compiled from the lib target so no Tauri
+  # runtime is needed), and the frontend TypeScript/Vite build.
   # libde265 is loaded at runtime via LoadLibraryW / OPENFLOW_LIBDE265, so the
   # DLL is not a compile-time dependency and is not built in this job; the
   # de265 test asserts the loader reports a helpful error when it is missing.
-  test-libs:
-    name: Test library crates
+  test:
+    name: Test crates and frontend build
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install frontend dependencies
+        run: npm install
+      - name: Build frontend
+        run: npm run build
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo
@@ -35,6 +43,8 @@ jobs:
           shared-key: openflow-windows
       - name: Run library tests
         run: cargo test -p openflow-core -p openflow-gpu -p openflow-ml -p openflow-media --lib
+      - name: Run app (src-tauri) tests
+        run: cargo test -p openflow-app --lib
 
   build-windows:
     runs-on: windows-latest

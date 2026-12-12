@@ -3,7 +3,7 @@
 use openflow_core::animation::evaluate_keyframe;
 use openflow_core::timeline::Timeline;
 use openflow_core::{
-    ActiveEffect, BlendMode, EasingType, Keyframe, Layer, LayerType, Point, Precomp, Project,
+    ActiveEffect, EasingType, Keyframe, Layer, LayerType, Point, Precomp, Project,
 };
 use openflow_gpu::compositor::render_comp_frame_scaled;
 use std::collections::HashMap;
@@ -14,10 +14,11 @@ use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
+use openflow_app::recent;
+
 mod audio;
 mod export;
 mod history;
-mod recent;
 
 // ─── App State ───────────────────────────────────────────────────────────────
 
@@ -362,68 +363,9 @@ struct RelinkReport {
 
 /// Build the starter composition used for new projects and the workbench demo.
 ///
-/// Keeping this in one place means the demo project on the splash screen looks
-/// exactly like a freshly created project.
-pub(crate) fn starter_project(
-    name: &str,
-    width: u32,
-    height: u32,
-    fps: f64,
-    duration: f64,
-) -> Project {
-    let w = width.clamp(1, 7680);
-    let h = height.clamp(1, 4320);
-    let fps_val = if fps.is_finite() {
-        fps.clamp(1.0, 240.0)
-    } else {
-        30.0
-    };
-    let dur = if duration.is_finite() {
-        duration.clamp(0.5, 9999.0)
-    } else {
-        10.0
-    };
-    let mut project = Project::new(name);
-    project.composition.width = w;
-    project.composition.height = h;
-    project.composition.fps = fps_val;
-    project.composition.duration = dur;
-    let (fw, fh) = (w as f64, h as f64);
-
-    // Seed a small starter stack so the timeline is immediately useful.
-    let mut background = Layer::new("Background", LayerType::Video);
-    background.width = fw;
-    background.height = fh;
-    background.x = fw / 2.0;
-    background.y = fh / 2.0;
-    background.duration = project.composition.duration;
-    background.color = Some("#101820".to_string());
-
-    let mut title = Layer::new("Title Text", LayerType::Text);
-    title.x = fw / 2.0;
-    title.y = fh / 2.0;
-    title.text_content = Some("OPENFLOW".to_string());
-    title.font_size = Some(120.0);
-    title.color = Some("#00d4aa".to_string());
-    title.start_time = 0.5;
-    title.duration = 4.0;
-
-    let mut accent = Layer::new("Accent Shape", LayerType::Shape);
-    accent.x = fw / 2.0;
-    accent.y = fh / 2.0 + 140.0;
-    accent.width = 480.0;
-    accent.height = 6.0;
-    accent.fill = Some("#00d4aa".to_string());
-    accent.start_time = 1.0;
-    accent.duration = 3.0;
-    accent.blend_mode = BlendMode::Screen;
-
-    project.add_layer(background);
-    project.add_layer(title);
-    project.add_layer(accent);
-    project.touch();
-    project
-}
+/// Kept in `recent.rs` next to the workbench that seeds it; this wrapper makes
+/// it available to the commands without importing the whole workbench module.
+pub(crate) use recent::starter_project;
 
 #[tauri::command]
 fn new_project(
@@ -543,24 +485,7 @@ fn save_project(
 
 /// Read a `.ofproj` from disk and resolve relative media paths against its
 /// directory. Shared by the open command and the workbench thumbnailer.
-pub(crate) fn read_project_file(path: &str) -> Result<Project, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let mut project: Project = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    // Projects saved by this build store relative media paths; resolve them
-    // against the project directory so the rest of the app always sees
-    // absolute paths.
-    let project_dir = project_directory(path);
-    for layer in all_layers_mut(&mut project) {
-        let absolute = layer
-            .media_path
-            .as_deref()
-            .map(|media| absolute_media_path(media, &project_dir));
-        if let Some(absolute) = absolute {
-            layer.media_path = Some(absolute);
-        }
-    }
-    Ok(project)
-}
+pub(crate) use recent::read_project_file;
 
 #[tauri::command]
 fn load_project(
