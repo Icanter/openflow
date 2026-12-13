@@ -122,6 +122,63 @@ pub struct LayerAnimation {
     pub scale: Vec<Keyframe<Point>>,
     pub rotation: Vec<Keyframe<f64>>,
     pub opacity: Vec<Keyframe<f64>>,
+    /// Keyframes for arbitrary scalar parameters, keyed by target string.
+    ///
+    /// Supported targets:
+    /// - `"volume"` — the layer's audio gain.
+    /// - `"effect:<effectId>:<param>"` — a project-level effect parameter
+    ///   applied to this layer's composition.
+    /// - `"layerEffect:<effectId>:<param>"` — a parameter of an effect that
+    ///   is attached to this layer.
+    ///
+    /// Older projects omit the field and load with an empty map.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub params: std::collections::HashMap<String, Vec<Keyframe<f64>>>,
+}
+
+/// True when `target` names a generic animated parameter.
+///
+/// Built-in transform properties are handled separately; this only accepts
+/// `volume` and the two effect-parameter prefixes.
+pub fn is_valid_param_target(target: &str) -> bool {
+    if target == "volume" {
+        return true;
+    }
+    for prefix in ["effect:", "layerEffect:"] {
+        if let Some(rest) = target.strip_prefix(prefix) {
+            let mut parts = rest.splitn(2, ':');
+            let id = parts.next().unwrap_or("");
+            let param = parts.next().unwrap_or("");
+            return !id.is_empty() && !param.is_empty() && !param.contains(':');
+        }
+    }
+    false
+}
+
+impl LayerAnimation {
+    /// Keyframes for a generic parameter target, or an empty slice.
+    pub fn param_keyframes(&self, target: &str) -> &[Keyframe<f64>] {
+        self.params
+            .get(target)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Mutable keyframe list for a generic parameter target.
+    ///
+    /// The entry is created on first use, so callers can insert directly.
+    pub fn param_keyframes_mut(&mut self, target: &str) -> &mut Vec<Keyframe<f64>> {
+        self.params.entry(target.to_string()).or_default()
+    }
+
+    /// Sample a generic parameter at `local_time` seconds.
+    ///
+    /// Returns `None` when the target has no keyframes, letting callers keep
+    /// their static value.
+    pub fn sample_param(&self, target: &str, local_time: f64) -> Option<f64> {
+        let frames = self.params.get(target)?;
+        crate::animation::evaluate_keyframe(frames, local_time)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

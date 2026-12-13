@@ -206,6 +206,43 @@ fn remove_keyframe_at<T>(frames: &mut Vec<Keyframe<T>>, time: f64) {
     frames.retain(|k| (k.time - time).abs() >= 1e-4);
 }
 
+/// Resolve a generic parameter target from an `add_keyframe`-style property.
+///
+/// Built-in transform properties never reach this helper. `volume` is matched
+/// case-insensitively; effect targets keep their original casing because ids
+/// and parameter names are case-sensitive in the project file.
+fn param_target(property: &str) -> Result<String, String> {
+    let target = if property.eq_ignore_ascii_case("volume") {
+        "volume".to_string()
+    } else {
+        property.to_string()
+    };
+    if openflow_core::is_valid_param_target(&target) {
+        Ok(target)
+    } else {
+        Err(format!("Unknown animated property: {property}"))
+    }
+}
+
+/// Insert or replace a generic numeric keyframe, clamping layer volume.
+fn insert_param_keyframe(
+    animation: &mut openflow_core::LayerAnimation,
+    target: &str,
+    time: f64,
+    value: f64,
+    easing: EasingType,
+) {
+    let value = if target == "volume" {
+        value.clamp(0.0, 4.0)
+    } else {
+        value
+    };
+    insert_keyframe(
+        animation.param_keyframes_mut(target),
+        Keyframe { time, value, easing },
+    );
+}
+
 // ─── Portable media paths ────────────────────────────────────────────────────
 
 /// Directory that a `.ofproj` lives in, made absolute so relative media paths
@@ -1438,7 +1475,10 @@ fn add_keyframe(
                 easing,
             },
         ),
-        other => return Err(format!("Unknown animated property: {other}")),
+        _ => {
+            let target = param_target(&property)?;
+            insert_param_keyframe(&mut layer.animation, &target, time, x, easing);
+        }
     }
 
     let layer = layer.clone();
