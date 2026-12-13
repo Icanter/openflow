@@ -10,6 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use openflow_core::{fade_envelope, pan_gains};
+use openflow_media::mix::downmix_frame;
+
+/// Ramp applied to both edges of a scrub burst so starting and stopping mid
+/// waveform cannot click. Four milliseconds is short enough to stay inaudible
+/// as a fade and long enough to cover a full cycle at the lowest musical notes.
+const SCRUB_RAMP_SECONDS: f64 = 0.004;
 
 /// One decoded clip positioned on the timeline.
 struct Clip {
@@ -21,6 +28,11 @@ struct Clip {
     gain: f32,
     /// Source seconds consumed per timeline second. `1.0` is normal speed.
     speed: f64,
+    /// Linear fade lengths in timeline seconds, clamped by the fade envelope.
+    fade_in: f64,
+    fade_out: f64,
+    /// Stereo balance, `-1.0` left to `1.0` right.
+    pan: f64,
 }
 
 struct MixState {
@@ -28,8 +40,10 @@ struct MixState {
     position: f64,
     duration: f64,
     clips: Vec<Clip>,
-    /// End of the short burst started by a scrub. When set, playback stops by
-    /// itself once `position` reaches this time instead of continuing.
+    /// Start and end of the short burst started by a scrub. When set, playback
+    /// stops by itself once `position` reaches the end instead of continuing,
+    /// and the burst is ramped in/out to avoid edge clicks.
+    scrub_start: Option<f64>,
     scrub_end: Option<f64>,
 }
 
@@ -40,6 +54,7 @@ impl Default for MixState {
             position: 0.0,
             duration: 0.0,
             clips: Vec::new(),
+            scrub_start: None,
             scrub_end: None,
         }
     }
@@ -49,6 +64,8 @@ enum Command {
     Sync(Vec<Clip>),
     /// Update the gain of each clip in order, without re-decoding.
     Gains(Vec<f32>),
+    /// Update gain, fades and pan per clip without re-decoding.
+    Params(Vec<AudioClipParams>),
     Play { from: f64, duration: f64 },
     Pause,
     Seek(f64),
@@ -77,6 +94,10 @@ impl AudioEngine {
 
     fn gains(&self, gains: Vec<f32>) {
         let _ = self.tx.send(Command::Gains(gains));
+    }
+
+    fn params(&self, params: Vec<AudioClipParams>) {
+        let _ = self.tx.send(Command::Params(params));
     }
 
     fn play(&self, from: f64, duration: f64) {
@@ -146,15 +167,29 @@ fn audio_thread(rx: Receiver<Command>) {
                     }
                 }
             }
+            Command::Params(params) => {
+                // Same staleness rule as `Gains`: a list that does not match
+                // the last sync would update the wrong clips.
+                if params.len() == state.clips.len() {
+                    for (clip, params) in state.clips.iter_mut().zip(params) {
+                        clip.gain = params.gain.clamp(0.0, 4.0) as f32;
+                        clip.fade_in = sanitize_seconds(params.fade_in);
+                        clip.fade_out = sanitize_seconds(params.fade_out);
+                        clip.pan = sanitize_pan(params.pan);
+                    }
+                }
+            }
             Command::Play { from, duration } => {
                 state.position = from.max(0.0);
                 state.duration = duration.max(0.0);
                 state.playing = true;
                 // Real playback must not be cut short by a leftover burst end.
+                state.scrub_start = None;
                 state.scrub_end = None;
             }
             Command::Pause => {
                 state.playing = false;
+                state.scrub_start = None;
                 state.scrub_end = None;
             }
             Command::Seek(time) => state.position = time.max(0.0),
@@ -163,7 +198,10 @@ fn audio_thread(rx: Receiver<Command>) {
                 state.position = time;
                 state.playing = true;
                 // ~120 ms of local audio is enough to hear what is under the
-                // playhead while dragging, then it stops on its own.
+                // playhead while dragging, then it stops on its own. The ramp
+                // envelope is anchored to the requested start, not the buffer
+                // position, so repeated fills of one burst stay continuous.
+                state.scrub_start = Some(time);
                 state.scrub_end = Some(time + 0.12);
             }
             Command::Position(reply) => {
@@ -229,7 +267,15 @@ fn fill<T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>>(
 
     let playing = state.playing;
     let position = state.position;
+    let scrub_start = state.scrub_start;
     let scrub_end = state.scrub_end;
+    // A scrub burst is ramped in and out over `SCRUB_RAMP_SECONDS` so dragging
+    // the playhead cannot click. Regular playback has no scrub end and keeps
+    // its unity envelope.
+    let scrub_ramp = match (scrub_start, scrub_end) {
+        (Some(start), Some(end)) => Some((start, end)),
+        _ => None,
+    };
 
     // Wrap at the composition end so a looping transport keeps audio aligned.
     // Scrubs bypass the wrap so a burst near the very end still plays locally
@@ -250,11 +296,16 @@ fn fill<T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>>(
         let clips = &state.clips;
         for (frame_index, frame) in data.chunks_mut(out_channels).enumerate() {
             let time = position + frame_index as f64 / out_rate;
-            let (left, right) = if playing {
+            let (mut left, mut right) = if playing {
                 mix(clips, time)
             } else {
                 (0.0, 0.0)
             };
+            if let Some((start, end)) = scrub_ramp {
+                let envelope = scrub_envelope(time, start, end) as f32;
+                left *= envelope;
+                right *= envelope;
+            }
             for (channel, sample) in frame.iter_mut().enumerate() {
                 let value = match channel {
                     0 => left,
@@ -275,6 +326,7 @@ fn fill<T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>>(
         if let Some(end) = scrub_end {
             if next >= end {
                 state.playing = false;
+                state.scrub_start = None;
                 state.scrub_end = None;
             }
         }
@@ -308,21 +360,53 @@ fn mix(clips: &[Clip], time: f64) -> (f32, f32) {
         let next = if index + 1 < total_frames { index + 1 } else { index };
         let (a_l, a_r) = read_frame(&clip.samples, index, channels);
         let (b_l, b_r) = read_frame(&clip.samples, next, channels);
-        left += (a_l + (b_l - a_l) * frac) * clip.gain;
-        right += (a_r + (b_r - a_r) * frac) * clip.gain;
+        // Per-sample fade and pan so both curves are continuous even inside a
+        // single output block. Both helpers are pure and allocation-free.
+        let envelope = fade_envelope(
+            time - clip.start,
+            clip.end - clip.start,
+            clip.fade_in,
+            clip.fade_out,
+        );
+        let (pan_l, pan_r) = pan_gains(clip.pan);
+        let gain = clip.gain as f64 * envelope;
+        left += ((a_l + (b_l - a_l) * frac) as f64 * gain * pan_l) as f32;
+        right += ((a_r + (b_r - a_r) * frac) as f64 * gain * pan_r) as f32;
     }
     (left.clamp(-1.0, 1.0), right.clamp(-1.0, 1.0))
 }
 
 fn read_frame(samples: &[f32], frame: usize, channels: usize) -> (f32, f32) {
-    let base = frame * channels;
-    let left = samples.get(base).copied().unwrap_or(0.0);
-    let right = if channels >= 2 {
-        samples.get(base + 1).copied().unwrap_or(left)
+    // `downmix_frame` handles mono duplication, stereo passthrough and the
+    // documented >2-channel fold-down shared with the export mixer.
+    downmix_frame(samples, frame, channels)
+}
+
+fn sanitize_seconds(value: f64) -> f64 {
+    if value.is_finite() {
+        value.max(0.0)
     } else {
-        left
-    };
-    (left, right)
+        0.0
+    }
+}
+
+fn sanitize_pan(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Short linear in/out ramp for a scrub burst.
+///
+/// Returns `0.0` at and outside both edges, ramping to `1.0` one
+/// [`SCRUB_RAMP_SECONDS`] inside them. Outside the burst window it is zero, so
+/// a buffer that overshoots `end` cannot leak a partial sample.
+fn scrub_envelope(time: f64, start: f64, end: f64) -> f64 {
+    let rise = ((time - start) / SCRUB_RAMP_SECONDS).clamp(0.0, 1.0);
+    let fall = ((end - time) / SCRUB_RAMP_SECONDS).clamp(0.0, 1.0);
+    rise * fall
 }
 
 #[derive(serde::Deserialize)]
@@ -344,6 +428,32 @@ pub struct AudioClipSpec {
     /// mixer never asks for samples past the end of the file.
     #[serde(default)]
     pub source_duration: Option<f64>,
+    /// Linear fade-in length in seconds. Older callers omit it and get none.
+    #[serde(default)]
+    pub fade_in: f64,
+    /// Linear fade-out length in seconds. Older callers omit it and get none.
+    #[serde(default)]
+    pub fade_out: f64,
+    /// Stereo balance, `-1.0` left to `1.0` right.
+    #[serde(default)]
+    pub pan: f64,
+}
+
+/// Live per-clip parameters, in the order of the last `audio_sync`.
+///
+/// Gains, fades and pan can change without re-decoding; the decoded samples
+/// stay in memory and only the mixer coefficients are updated.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioClipParams {
+    #[serde(default = "default_gain")]
+    pub gain: f64,
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+    #[serde(default)]
+    pub pan: f64,
 }
 
 fn default_gain() -> f64 {
@@ -388,6 +498,9 @@ fn decode_clips(specs: Vec<AudioClipSpec>) -> Vec<Clip> {
                 end: spec.start.max(0.0) + spec.duration,
                 gain: spec.gain.clamp(0.0, 4.0) as f32,
                 speed,
+                fade_in: sanitize_seconds(spec.fade_in),
+                fade_out: sanitize_seconds(spec.fade_out),
+                pan: sanitize_pan(spec.pan),
             }),
             Ok(_) => {}
             Err(err) => eprintln!("audio: could not decode {}: {err}", spec.path),
@@ -443,6 +556,23 @@ pub fn audio_gains(gains: Vec<f32>, state: tauri::State<'_, AudioState>) -> Resu
         .lock()
         .map_err(|err| err.to_string())?
         .gains(gains);
+    Ok(())
+}
+
+/// Update gains, fades and pan together without re-decoding the clips.
+///
+/// Fade envelopes and pan are evaluated per sample from these coefficients, so
+/// this command also covers live edits while the transport is playing.
+#[tauri::command]
+pub fn audio_params(
+    params: Vec<AudioClipParams>,
+    state: tauri::State<'_, AudioState>,
+) -> Result<(), String> {
+    state
+        .0
+        .lock()
+        .map_err(|err| err.to_string())?
+        .params(params);
     Ok(())
 }
 

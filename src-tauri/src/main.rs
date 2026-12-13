@@ -2512,6 +2512,7 @@ fn main() {
             audio::audio_play,
             audio::audio_pause,
             audio::audio_gains,
+            audio::audio_params,
             audio::audio_seek,
             audio::audio_scrub,
             audio::audio_position,

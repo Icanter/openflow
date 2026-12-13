@@ -279,6 +279,47 @@ pub fn transition_progress(
     raw.clamp(0.0, 1.0)
 }
 
+/// Linear clip fade envelope at `local_time` seconds into a clip of
+/// `duration` seconds.
+///
+/// Both fades are clamped to the clip length. Outside the clip the envelope is
+/// silent; inside, the gain ramps linearly from `0.0` to `1.0` over `fade_in`
+/// seconds and back to `0.0` over the last `fade_out` seconds. When the two
+/// ramps overlap (short clip, long fades) they multiply, which keeps the
+/// envelope continuous instead of jumping at the crossing point.
+pub fn fade_envelope(local_time: f64, duration: f64, fade_in: f64, fade_out: f64) -> f64 {
+    let duration = if duration.is_finite() { duration.max(0.0) } else { 0.0 };
+    let local_time = if local_time.is_finite() { local_time } else { 0.0 };
+    if duration <= 0.0 || local_time < 0.0 || local_time > duration {
+        return 0.0;
+    }
+    let fade_in = if fade_in.is_finite() { fade_in.clamp(0.0, duration) } else { 0.0 };
+    let fade_out = if fade_out.is_finite() { fade_out.clamp(0.0, duration) } else { 0.0 };
+    let rise = if fade_in > 0.0 { (local_time / fade_in).clamp(0.0, 1.0) } else { 1.0 };
+    let fall = if fade_out > 0.0 {
+        ((duration - local_time) / fade_out).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    (rise * fall).clamp(0.0, 1.0)
+}
+
+/// Stereo pan gains for `pan` in `-1.0` (hard left) `..= 1.0` (hard right).
+///
+/// This is a linear balance law rather than an equal-power law: the centre
+/// position is `(1.0, 1.0)`, so adding a pan of `0.0` to an existing project
+/// leaves its mix unchanged. Turning fully to one side keeps that side at
+/// unity and fades the other side to silence, matching a stereo balance
+/// control. Non-finite values fall back to centre.
+pub fn pan_gains(pan: f64) -> (f64, f64) {
+    let pan = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
+    if pan <= 0.0 {
+        (1.0, 1.0 + pan)
+    } else {
+        (1.0 - pan, 1.0)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Layer {
@@ -305,6 +346,19 @@ pub struct Layer {
     /// Playback gain for this layer's audio, where `1.0` is unity.
     #[serde(default = "default_volume")]
     pub volume: f64,
+    /// Linear fade-in length in seconds from the clip's in point. Clamped to
+    /// the clip length when the gain is evaluated. Older projects default to
+    /// no fade.
+    #[serde(default)]
+    pub fade_in: f64,
+    /// Linear fade-out length in seconds before the clip's out point. Clamped
+    /// to the clip length when the gain is evaluated.
+    #[serde(default)]
+    pub fade_out: f64,
+    /// Stereo balance, `-1.0` hard left to `1.0` hard right. `0.0` is centre
+    /// and leaves both channels at unity, so older projects mix unchanged.
+    #[serde(default)]
+    pub pan: f64,
     /// Silences this layer's audio without changing its stored volume.
     #[serde(default)]
     pub muted: bool,
@@ -399,6 +453,9 @@ impl Layer {
             media_offset: 0.0,
             media_duration: None,
             volume: default_volume(),
+            fade_in: 0.0,
+            fade_out: 0.0,
+            pan: 0.0,
             muted: false,
             solo: false,
             speed: default_speed(),
@@ -500,6 +557,21 @@ impl Layer {
         } else {
             self.volume.clamp(0.0, 4.0)
         }
+    }
+
+    /// Effective gain at `local_time` seconds into a clip of `duration`
+    /// seconds, after the volume, mute flag and fade ramps.
+    ///
+    /// `duration` is the clip's on-timeline length, so fades always resolve in
+    /// the same time base as the mixer. Muted layers stay at `0.0`.
+    pub fn effective_gain_at(&self, local_time: f64, duration: f64) -> f64 {
+        self.effective_gain()
+            * fade_envelope(local_time, duration, self.fade_in, self.fade_out)
+    }
+
+    /// Left/right pan gains for this layer's [`Layer::pan`].
+    pub fn pan_gains(&self) -> (f64, f64) {
+        pan_gains(self.pan)
     }
 
     /// Clamp a requested source in/out window to the known source length.
@@ -744,6 +816,71 @@ mod tests {
         layer.muted = false;
         layer.volume = 99.0;
         assert_eq!(layer.effective_gain(), 4.0);
+    }
+
+    #[test]
+    fn fade_envelope_ramps_from_silence_to_full_and_back() {
+        // 5 s clip with a 1 s fade-in and 2 s fade-out.
+        assert_eq!(fade_envelope(-0.1, 5.0, 1.0, 2.0), 0.0);
+        assert_eq!(fade_envelope(0.0, 5.0, 1.0, 2.0), 0.0);
+        assert!((fade_envelope(0.5, 5.0, 1.0, 2.0) - 0.5).abs() < 1e-9);
+        assert_eq!(fade_envelope(2.5, 5.0, 1.0, 2.0), 1.0);
+        assert!((fade_envelope(4.0, 5.0, 1.0, 2.0) - 0.5).abs() < 1e-9);
+        assert_eq!(fade_envelope(5.0, 5.0, 1.0, 2.0), 0.0);
+        assert_eq!(fade_envelope(5.1, 5.0, 1.0, 2.0), 0.0);
+        // No fades is the identity inside the clip.
+        assert_eq!(fade_envelope(1.0, 5.0, 0.0, 0.0), 1.0);
+        // Fades longer than the clip are clamped to its length.
+        assert!((fade_envelope(2.5, 5.0, 100.0, 0.0) - 0.5).abs() < 1e-9);
+        // A zero-length clip has no audible region.
+        assert_eq!(fade_envelope(0.0, 0.0, 0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn layer_gain_at_applies_volume_fades_and_mute() {
+        let mut layer = video_layer();
+        layer.fade_in = 1.0;
+        layer.fade_out = 1.0;
+        layer.volume = 2.0;
+        // Duration 5 s: fade in 0..1, fade out 4..5.
+        assert_eq!(layer.effective_gain_at(-1.0, 5.0), 0.0);
+        assert!((layer.effective_gain_at(0.5, 5.0) - 1.0).abs() < 1e-9);
+        assert_eq!(layer.effective_gain_at(2.5, 5.0), 2.0);
+        assert!((layer.effective_gain_at(4.5, 5.0) - 1.0).abs() < 1e-9);
+        assert_eq!(layer.effective_gain_at(5.0, 5.0), 0.0);
+        layer.muted = true;
+        assert_eq!(layer.effective_gain_at(2.5, 5.0), 0.0);
+    }
+
+    #[test]
+    fn pan_is_a_linear_balance_with_unity_centre() {
+        assert_eq!(pan_gains(0.0), (1.0, 1.0));
+        assert_eq!(pan_gains(-1.0), (1.0, 0.0));
+        assert_eq!(pan_gains(1.0), (0.0, 1.0));
+        assert_eq!(pan_gains(-0.5), (1.0, 0.5));
+        assert_eq!(pan_gains(0.25), (0.75, 1.0));
+        // Out-of-range pans clamp; non-finite values fall back to centre.
+        assert_eq!(pan_gains(9.0), (0.0, 1.0));
+        assert_eq!(pan_gains(f64::NAN), (1.0, 1.0));
+
+        let mut layer = video_layer();
+        layer.pan = -1.0;
+        assert_eq!(layer.pan_gains(), (1.0, 0.0));
+    }
+
+    #[test]
+    fn old_layer_json_defaults_audio_edit_fields() {
+        let layer = video_layer();
+        let json = serde_json::to_value(&layer).unwrap();
+        // Older builds wrote layers without fade or pan fields.
+        let mut old = json.as_object().unwrap().clone();
+        old.remove("fadeIn");
+        old.remove("fadeOut");
+        old.remove("pan");
+        let parsed: Layer = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
+        assert_eq!(parsed.fade_in, 0.0);
+        assert_eq!(parsed.fade_out, 0.0);
+        assert_eq!(parsed.pan, 0.0);
     }
 
     #[test]

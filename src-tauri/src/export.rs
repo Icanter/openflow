@@ -175,6 +175,11 @@ fn build_mix_clips(project: &Project) -> Vec<MixClip> {
                 // `entry.speed` folds in the pre-comp playback speeds; the
                 // decode window itself stays in the layer's own source time.
                 speed: entry.speed * layer_speed,
+                // Fades resolve against the flattened clip window, which is
+                // what the mixer knows about; the export mixer clamps them.
+                fade_in: layer.fade_in,
+                fade_out: layer.fade_out,
+                pan: layer.pan,
             }),
             Ok(_) => {}
             Err(err) => eprintln!(
