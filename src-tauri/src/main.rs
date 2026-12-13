@@ -146,6 +146,27 @@ fn ripple_delete_in_container(layers: &mut Vec<Layer>, ids: &[Uuid]) {
     }
 }
 
+/// Split every layer in `layers` whose id is in `ids` at `time`, inserting each
+/// right half directly after its original so the layer order is preserved.
+/// Returns the ids of the new right halves. Layers the cut misses are skipped.
+fn split_in_container(layers: &mut Vec<Layer>, ids: &[Uuid], time: f64) -> Vec<Uuid> {
+    let mut rights = Vec::new();
+    let mut index = 0;
+    while index < layers.len() {
+        if ids.contains(&layers[index].id) {
+            if let Some((left, right)) = layers[index].split_at(time) {
+                rights.push(right.id);
+                layers[index] = left;
+                layers.insert(index + 1, right);
+                index += 2;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    rights
+}
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 fn parse_layer_type(raw: &str) -> Result<LayerType, String> {
@@ -1130,6 +1151,13 @@ fn set_layer_trim(
     if !matches!(layer_ref.layer_type, LayerType::Video | LayerType::Audio) {
         return Err("Only video and audio layers can be trimmed".to_string());
     }
+    // Remember the old window and link group before mutating so linked
+    // siblings can mirror the same source-window change.
+    let (old_offset, old_duration, link_group) = (
+        layer_ref.media_offset,
+        layer_ref.duration,
+        layer_ref.link_group.clone(),
+    );
     record_history(&state, project);
     let layer = project
         .layer_mut_any(id)
@@ -1142,9 +1170,38 @@ fn set_layer_trim(
         Layer::clamp_trim(offset, duration * speed, layer.media_duration);
     layer.media_offset = offset;
     layer.duration = source_duration / speed;
-    let layer = layer.clone();
+    let updated = layer.clone();
+
+    // Linked A/V partners share one source window, so mirror the in-point and
+    // duration deltas onto every sibling. This is deliberately conservative:
+    // start_time is untouched (trimming the source window must not move the
+    // clip on the timeline) and siblings are re-clamped to their own source.
+    if let Some(group) = link_group {
+        let offset_delta = updated.media_offset - old_offset;
+        let duration_delta = updated.duration - old_duration;
+        for sibling in all_layers_mut(project) {
+            if sibling.id == id || sibling.locked {
+                continue;
+            }
+            if sibling.link_group.as_deref() != Some(group.as_str()) {
+                continue;
+            }
+            if !matches!(sibling.layer_type, LayerType::Video | LayerType::Audio) {
+                continue;
+            }
+            let sibling_speed = sibling.effective_speed();
+            let (sibling_offset, sibling_source_duration) = Layer::clamp_trim(
+                sibling.media_offset + offset_delta,
+                (sibling.duration + duration_delta).max(0.05) * sibling_speed,
+                sibling.media_duration,
+            );
+            sibling.media_offset = sibling_offset;
+            sibling.duration = sibling_source_duration / sibling_speed;
+        }
+    }
+
     project.touch();
-    Ok(layer)
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -1345,6 +1402,158 @@ fn ungroup_layers(ids: Vec<String>, state: State<AppState>) -> Result<Project, S
     Ok(project.clone())
 }
 
+/// Split a layer at a timeline time, also splitting every linked A/V partner.
+///
+/// The split is one history step. Right halves are inserted directly after
+/// their originals, so layer order is preserved. Linked partners are found by
+/// walking link groups (a layer shares its group with every partner), and any
+/// partner whose window does not contain `time` is left alone. Locked layers
+/// reject the whole operation so linked clips can never drift out of sync.
+#[tauri::command]
+fn split_layer(layer_id: String, time: f64, state: State<AppState>) -> Result<Project, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let target = project
+        .layer_any(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    if target.locked {
+        return Err("Layer is locked".to_string());
+    }
+    if !time.is_finite() {
+        return Err("Split time must be finite".to_string());
+    }
+    // A cut outside the clip is a no-op, not an error: the UI may ask to split
+    // a multi-selection where only some clips span the playhead.
+    if target.split_at(time).is_none() {
+        return Ok(project.clone());
+    }
+
+    // Walk link groups starting from the target so every partner is included.
+    let mut ids: Vec<Uuid> = vec![id];
+    let mut groups: Vec<String> = target.link_group.iter().cloned().collect();
+    let mut index = 0;
+    while index < groups.len() {
+        let group = groups[index].clone();
+        for layer in all_layers(project) {
+            if layer.link_group.as_deref() != Some(group.as_str()) {
+                continue;
+            }
+            if !ids.contains(&layer.id) {
+                ids.push(layer.id);
+            }
+            if let Some(next) = layer.link_group.clone() {
+                if !groups.contains(&next) {
+                    groups.push(next);
+                }
+            }
+        }
+        index += 1;
+    }
+    for member in &ids {
+        if project
+            .layer_any(*member)
+            .map(|layer| layer.locked)
+            .unwrap_or(false)
+        {
+            return Err("A linked layer is locked".to_string());
+        }
+    }
+
+    record_history(&state, project);
+    let mut rights = split_in_container(&mut project.layers, &ids, time);
+    for precomp in &mut project.precomps {
+        rights.extend(split_in_container(&mut precomp.layers, &ids, time));
+    }
+    // Nothing actually split (partners all missed the cut): don't touch the
+    // project timestamp for a no-op.
+    if rights.is_empty() {
+        return Ok(project.clone());
+    }
+    project.touch();
+    Ok(project.clone())
+}
+
+/// Link several layers into one A/V group so moves, trims and splits stay in
+/// lockstep. Requires at least two existing layers.
+///
+/// The new group id replaces each selected layer's old link. Any unselected
+/// layer that shared one of those old groups is unlinked, so a selection pulled
+/// out of one link group never leaves dangling partners behind. One history
+/// step.
+#[tauri::command]
+fn link_layers(ids: Vec<String>, state: State<AppState>) -> Result<Project, String> {
+    let mut parsed = Vec::with_capacity(ids.len());
+    for id in ids {
+        parsed.push(Uuid::parse_str(&id).map_err(|e| e.to_string())?);
+    }
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let existing: Vec<Uuid> = parsed
+        .into_iter()
+        .filter(|id| project.layer_any(*id).is_some())
+        .collect();
+    if existing.len() < 2 {
+        return Err("Select at least two layers to link".to_string());
+    }
+    record_history(&state, project);
+    let prior_groups: Vec<String> = existing
+        .iter()
+        .filter_map(|id| project.layer_any(*id))
+        .filter_map(|layer| layer.link_group.clone())
+        .collect();
+    let group_id = Uuid::new_v4().to_string();
+    for layer in all_layers_mut(project) {
+        if existing.contains(&layer.id) {
+            layer.link_group = Some(group_id.clone());
+        } else if layer
+            .link_group
+            .as_ref()
+            .map_or(false, |group| prior_groups.contains(group))
+        {
+            layer.link_group = None;
+        }
+    }
+    project.touch();
+    Ok(project.clone())
+}
+
+/// Remove the link from the given layers and every partner that shared their
+/// link group. One history step; unlinked layers are left untouched.
+#[tauri::command]
+fn unlink_layers(ids: Vec<String>, state: State<AppState>) -> Result<Project, String> {
+    let mut parsed = Vec::with_capacity(ids.len());
+    for id in ids {
+        parsed.push(Uuid::parse_str(&id).map_err(|e| e.to_string())?);
+    }
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let mut groups: Vec<String> = Vec::new();
+    for id in &parsed {
+        if let Some(group) = project.layer_any(*id).and_then(|layer| layer.link_group.clone()) {
+            if !groups.contains(&group) {
+                groups.push(group);
+            }
+        }
+    }
+    if groups.is_empty() {
+        return Ok(project.clone());
+    }
+    record_history(&state, project);
+    for layer in all_layers_mut(project) {
+        let selected = parsed.contains(&layer.id);
+        let shares_group = layer
+            .link_group
+            .as_ref()
+            .map_or(false, |group| groups.contains(group));
+        if selected || shares_group {
+            layer.link_group = None;
+        }
+    }
+    project.touch();
+    Ok(project.clone())
+}
+
 /// Shift several layers on the timeline by the same delta.
 ///
 /// The delta is clamped so the earliest unlocked selected layer does not move
@@ -1378,6 +1587,27 @@ fn move_layers(
                 .group_id
                 .as_ref()
                 .map_or(false, |group_id| group_ids.contains(group_id))
+            {
+                parsed.push(layer.id);
+            }
+        }
+    }
+    // Linked A/V partners always move with their sibling, even when only one
+    // member was requested. Locked partners are skipped (they stay put).
+    let link_groups: Vec<String> = parsed
+        .iter()
+        .filter_map(|id| project.layer_any(*id))
+        .filter_map(|layer| layer.link_group.clone())
+        .collect();
+    if !link_groups.is_empty() {
+        for layer in all_layers(project) {
+            if layer.locked || parsed.contains(&layer.id) {
+                continue;
+            }
+            if layer
+                .link_group
+                .as_ref()
+                .map_or(false, |link| link_groups.contains(link))
             {
                 parsed.push(layer.id);
             }
@@ -2521,6 +2751,9 @@ fn main() {
             insert_layers,
             group_layers,
             ungroup_layers,
+            split_layer,
+            link_layers,
+            unlink_layers,
             move_layers,
             add_keyframe,
             remove_keyframe,

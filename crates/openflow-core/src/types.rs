@@ -481,10 +481,37 @@ pub struct Layer {
     /// Optional grouping id. Layers sharing a value move and select together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
+    /// Optional link id shared by linked A/V partners (e.g. a video clip and
+    /// its extracted audio). Unlike `group_id`, linked layers stay in lockstep
+    /// when moved, trimmed or split. `None` means the layer is unlinked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_group: Option<String>,
     /// Composition rendered by a `Precomp` layer. Older projects and ordinary
     /// layers omit this field and load with `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precomp_id: Option<Uuid>,
+}
+
+/// Partition keyframes around `cut` (layer-local seconds).
+///
+/// Keys before the cut stay in the left half unchanged; keys at/after it move
+/// into the right half and shift back by `cut` so both halves keep evaluating
+/// against their own local time. Times are clamped to zero so a corrupt key
+/// can never produce a negative local time.
+fn split_keyframes<T: Clone>(keys: &[Keyframe<T>], cut: f64) -> (Vec<Keyframe<T>>, Vec<Keyframe<T>>) {
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    for key in keys {
+        let mut copy = key.clone();
+        if key.time < cut {
+            copy.time = copy.time.max(0.0);
+            left.push(copy);
+        } else {
+            copy.time = (copy.time - cut).max(0.0);
+            right.push(copy);
+        }
+    }
+    (left, right)
 }
 
 impl Layer {
@@ -536,6 +563,7 @@ impl Layer {
             transition_in: None,
             transition_out: None,
             group_id: None,
+            link_group: None,
             precomp_id: None,
         }
     }
@@ -629,6 +657,95 @@ impl Layer {
     /// Left/right pan gains for this layer's [`Layer::pan`].
     pub fn pan_gains(&self) -> (f64, f64) {
         pan_gains(self.pan)
+    }
+
+    /// Split this clip at a timeline time strictly inside its window.
+    ///
+    /// Video, audio, image, text and shape layers can be split. The left half
+    /// keeps this layer's id and start time; the right half gets a fresh id,
+    /// starts at `time` and keeps the original end. Video/audio halves advance
+    /// `media_offset` by the consumed source time (`local * speed`) so both
+    /// halves play the same source region as the original clip. Effects, mask,
+    /// transitions, group id and link group are copied to both halves.
+    ///
+    /// Animation keyframes are stored in layer-local seconds, so keys at/after
+    /// the cut move into the right half and are shifted back by the cut offset.
+    /// Returns `None` when the layer cannot be split (wrong type, non-finite
+    /// time, or a cut outside/at the clip edges).
+    pub fn split_at(&self, time: f64) -> Option<(Layer, Layer)> {
+        if !matches!(
+            self.layer_type,
+            LayerType::Video
+                | LayerType::Audio
+                | LayerType::Image
+                | LayerType::Text
+                | LayerType::Shape
+        ) {
+            return None;
+        }
+        if !time.is_finite() || !self.start_time.is_finite() || !self.duration.is_finite() {
+            return None;
+        }
+        // Pieces must be non-empty; a cut on (or a hair inside) an edge would
+        // create a zero-length clip.
+        const MIN_PIECE: f64 = 1e-6;
+        let end = self.start_time + self.duration;
+        if time <= self.start_time + MIN_PIECE || time >= end - MIN_PIECE {
+            return None;
+        }
+
+        let left_duration = time - self.start_time;
+        let right_duration = end - time;
+        let local_cut = left_duration;
+
+        let mut left = self.clone();
+        left.duration = left_duration;
+
+        let mut right = self.clone();
+        right.id = Uuid::new_v4();
+        right.start_time = time;
+        right.duration = right_duration;
+        // Only media layers consume source time; images/text/shapes split by
+        // timeline position alone.
+        if matches!(self.layer_type, LayerType::Video | LayerType::Audio) {
+            right.media_offset =
+                self.media_offset.max(0.0) + local_cut * self.effective_speed();
+        }
+
+        let (left_position, right_position) =
+            split_keyframes(&self.animation.position, local_cut);
+        let (left_scale, right_scale) = split_keyframes(&self.animation.scale, local_cut);
+        let (left_rotation, right_rotation) =
+            split_keyframes(&self.animation.rotation, local_cut);
+        let (left_opacity, right_opacity) =
+            split_keyframes(&self.animation.opacity, local_cut);
+        let mut left_params = std::collections::HashMap::new();
+        let mut right_params = std::collections::HashMap::new();
+        for (target, keys) in &self.animation.params {
+            let (left_keys, right_keys) = split_keyframes(keys, local_cut);
+            if !left_keys.is_empty() {
+                left_params.insert(target.clone(), left_keys);
+            }
+            if !right_keys.is_empty() {
+                right_params.insert(target.clone(), right_keys);
+            }
+        }
+        left.animation = LayerAnimation {
+            position: left_position,
+            scale: left_scale,
+            rotation: left_rotation,
+            opacity: left_opacity,
+            params: left_params,
+        };
+        right.animation = LayerAnimation {
+            position: right_position,
+            scale: right_scale,
+            rotation: right_rotation,
+            opacity: right_opacity,
+            params: right_params,
+        };
+
+        Some((left, right))
     }
 
     /// Clamp a requested source in/out window to the known source length.
@@ -1265,5 +1382,138 @@ mod tests {
             .easing_type(),
             EasingType::Linear
         );
+    }
+
+    #[test]
+    fn split_at_midpoint_keeps_ids_and_windows() {
+        let mut layer = video_layer(); // start 1, duration 5, offset 2
+        layer.media_duration = Some(20.0);
+        layer.link_group = Some("av-1".to_string());
+        let original_id = layer.id;
+
+        let (left, right) = layer.split_at(3.5).expect("cut inside the clip");
+        assert_eq!(left.id, original_id);
+        assert_eq!(left.start_time, 1.0);
+        assert!((left.duration - 2.5).abs() < 1e-9);
+        assert_eq!(left.media_offset, 2.0);
+
+        assert_ne!(right.id, original_id);
+        assert_eq!(right.start_time, 3.5);
+        assert!((right.duration - 2.5).abs() < 1e-9);
+        // Speed 1: the right half resumes 2.5 source seconds later.
+        assert!((right.media_offset - 4.5).abs() < 1e-9);
+        assert_eq!(right.link_group, layer.link_group);
+        assert_eq!(right.group_id, layer.group_id);
+
+        // The two halves cover the original window without overlap or gaps.
+        assert!((left.duration + right.duration - layer.duration).abs() < 1e-9);
+    }
+
+    #[test]
+    fn split_at_speed_two_advances_media_offset_by_source_time() {
+        let mut layer = video_layer(); // start 1, duration 5, offset 2
+        layer.speed = 2.0;
+        let (left, right) = layer.split_at(3.0).expect("cut inside the clip");
+        // Two timeline seconds consumed four source seconds.
+        assert!((left.duration - 2.0).abs() < 1e-9);
+        assert_eq!(right.start_time, 3.0);
+        assert!((right.duration - 3.0).abs() < 1e-9);
+        assert!((right.media_offset - 6.0).abs() < 1e-9);
+        // The split preserves the overall source span.
+        assert!((right.source_span().1 - layer.source_span().1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn split_at_rebases_animation_keyframes() {
+        let mut layer = video_layer(); // start 1, duration 5
+        let easing = EasingType::Linear;
+        // Local keyframe times: 0, 1, 2, 3, 4.
+        layer.animation.opacity = (0..5)
+            .map(|i| Keyframe {
+                time: i as f64,
+                value: i as f64 * 0.2,
+                easing: easing.clone(),
+            })
+            .collect();
+        layer.animation.rotation = vec![Keyframe {
+            time: 3.0,
+            value: 90.0,
+            easing: easing.clone(),
+        }];
+
+        // Cut two timeline seconds in => local cut at 2.
+        let (left, right) = layer.split_at(3.0).expect("cut inside the clip");
+        let left_times: Vec<f64> = left.animation.opacity.iter().map(|k| k.time).collect();
+        let right_times: Vec<f64> = right.animation.opacity.iter().map(|k| k.time).collect();
+        assert_eq!(left_times, vec![0.0, 1.0]);
+        assert_eq!(right_times, vec![0.0, 1.0, 2.0]);
+        // Values travel with their keys, only the times are rebased.
+        assert_eq!(right.animation.opacity[0].value, 0.4);
+        assert_eq!(right.animation.opacity[2].value, 0.8);
+
+        // A key exactly on the cut belongs to the right half at local 0.
+        assert!(left.animation.rotation.is_empty());
+        assert_eq!(right.animation.rotation.len(), 1);
+        assert_eq!(right.animation.rotation[0].time, 1.0);
+        assert_eq!(right.animation.rotation[0].value, 90.0);
+    }
+
+    #[test]
+    fn split_outside_clip_returns_none() {
+        let layer = video_layer(); // start 1, duration 5, ends at 6
+        assert!(layer.split_at(0.5).is_none());
+        assert!(layer.split_at(1.0).is_none());
+        assert!(layer.split_at(6.0).is_none());
+        assert!(layer.split_at(99.0).is_none());
+        assert!(layer.split_at(f64::NAN).is_none());
+    }
+
+    #[test]
+    fn split_supports_non_media_layers_without_media_offset() {
+        for layer_type in [LayerType::Image, LayerType::Text, LayerType::Shape] {
+            let mut layer = Layer::new("Graphic", layer_type);
+            layer.start_time = 2.0;
+            layer.duration = 4.0;
+            layer.media_offset = 0.0;
+            let (left, right) = layer.split_at(4.0).expect("graphic splits by time");
+            assert_eq!(left.start_time, 2.0);
+            assert_eq!(left.duration, 2.0);
+            assert_eq!(right.start_time, 4.0);
+            assert_eq!(right.duration, 2.0);
+            assert_eq!(right.media_offset, 0.0);
+        }
+    }
+
+    #[test]
+    fn split_rejects_precomp_and_null_layers() {
+        let mut precomp = Layer::new("Nested", LayerType::Precomp);
+        precomp.start_time = 0.0;
+        precomp.duration = 4.0;
+        assert!(precomp.split_at(2.0).is_none());
+
+        let mut null = Layer::new("Adjustment", LayerType::Null);
+        null.start_time = 0.0;
+        null.duration = 4.0;
+        assert!(null.split_at(2.0).is_none());
+    }
+
+    #[test]
+    fn old_layer_json_defaults_link_group_to_none() {
+        let layer = video_layer();
+        let json = serde_json::to_value(&layer).unwrap();
+        let mut old = json.as_object().unwrap().clone();
+        old.remove("linkGroup");
+        let parsed: Layer = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
+        assert!(parsed.link_group.is_none());
+    }
+
+    #[test]
+    fn link_group_round_trips_through_json() {
+        let mut layer = video_layer();
+        layer.link_group = Some("link-7".to_string());
+        let json = serde_json::to_value(&layer).unwrap();
+        assert_eq!(json["linkGroup"], "link-7");
+        let parsed: Layer = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.link_group, layer.link_group);
     }
 }
