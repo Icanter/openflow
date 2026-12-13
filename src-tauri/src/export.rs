@@ -209,6 +209,30 @@ fn wav_header(
     header
 }
 
+/// Build a sorted, sanitised `"volume"` gain curve for the export mixer.
+///
+/// The layer stores volume keyframes as `Keyframe<f64>` with easing; the export
+/// mixer samples a plain piecewise-linear curve (shared with the preview mixer),
+/// so this drops the easing metadata, clamps values to the same `0..=4` range
+/// `Layer::effective_gain` uses, and sorts by time. An empty result keeps the
+/// static gain, which is the behaviour for projects without volume animation.
+///
+/// Keyframe times are layer-local seconds. The clip window in `MixClip` is
+/// clip-local, which matches for top-level clips; a speed-remapped nested layer
+/// can differ, in which case the curve is sampled in clip-local time (an
+/// approximation, but no worse than the previous static-only behaviour).
+fn volume_curve(layer: &Layer) -> Vec<(f64, f64)> {
+    let mut points: Vec<(f64, f64)> = layer
+        .animation
+        .param_keyframes("volume")
+        .iter()
+        .filter(|frame| frame.time.is_finite() && frame.value.is_finite())
+        .map(|frame| (frame.time, frame.value.clamp(0.0, 4.0)))
+        .collect();
+    points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    points
+}
+
 /// Decode the audio of every audible Video/Audio layer into timeline clips.
 ///
 /// This mirrors the preview mixer's rules: hidden or disabled layers are
@@ -285,6 +309,7 @@ fn build_mix_clips(project: &Project) -> Vec<MixClip> {
                 fade_in: layer.fade_in,
                 fade_out: layer.fade_out,
                 pan: layer.pan,
+                volume_keys: volume_curve(layer),
             }),
             Ok(_) => {}
             Err(err) => eprintln!(
@@ -930,6 +955,30 @@ mod tests {
         assert_eq!(u16::from_le_bytes(header[32..34].try_into().unwrap()), 4);
         assert_eq!(u16::from_le_bytes(header[34..36].try_into().unwrap()), 16);
         assert_eq!(u32::from_le_bytes(header[40..44].try_into().unwrap()), data_len);
+    }
+
+    #[test]
+    fn volume_curve_sanitises_and_sorts_keyframes() {
+        use openflow_core::{EasingType, Keyframe};
+
+        let mut layer = Layer::new("clip", LayerType::Video);
+        // Out-of-order and out-of-range values are cleaned up.
+        layer.animation.param_keyframes_mut("volume").push(Keyframe {
+            time: 2.0,
+            value: 0.25,
+            easing: EasingType::Linear,
+        });
+        layer.animation.param_keyframes_mut("volume").push(Keyframe {
+            time: 0.0,
+            value: 9.0,
+            easing: EasingType::Linear,
+        });
+        let curve = volume_curve(&layer);
+        assert_eq!(curve, vec![(0.0, 4.0), (2.0, 0.25)]);
+
+        // A layer with no volume keys yields an empty curve.
+        let plain = Layer::new("plain", LayerType::Audio);
+        assert!(volume_curve(&plain).is_empty());
     }
 
     #[test]

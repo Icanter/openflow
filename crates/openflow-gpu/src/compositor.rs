@@ -4,10 +4,11 @@ use openflow_core::{
     cross_dissolve_coverage, dissolve_partner, ActiveEffect, BlendMode, Layer, LayerType, Point,
     Precomp, Project, TransitionEdge, TransitionSpec, MAX_PRECOMP_DEPTH,
 };
-use std::collections::HashMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+use crate::preview_cache;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Frame entry point
@@ -39,8 +40,102 @@ pub fn render_frame_scaled(
     // Preview footage is decoded at 640 px wide and reused from the frame
     // cache. Export callers ask for a larger media width instead.
     let frame = render_frame_rgba(project, time_seconds, max_width, 640)?;
+    // Drop cached frames that have fallen outside the playback window so a
+    // long scrub cannot pin memory on stale frames. Cheap: one pass over the
+    // active video layers and a guarded lock inside `trim_windows`.
+    trim_preview_window(project, &project.layers, time_seconds);
     let png = encode_png(&frame.rgba, frame.width, frame.height)?;
     Ok(format!("data:image/png;base64,{}", base64_encode(&png)))
+}
+
+/// Frames of slack kept either side of the playhead in the preview cache.
+const PREVIEW_TRIM_RADIUS: u32 = 24;
+
+/// Trim the bounded preview cache to the video layers under the playhead.
+///
+/// Called after each preview render so stale frames far from the current
+/// position are dropped instead of lingering until LRU eviction. `layers` and
+/// `time_seconds` are the composition that was rendered and its local time, so
+/// previewing a pre-comp trims the pre-comp's layers. The trim is a no-op when
+/// the cache has not been initialised yet or its lock is poisoned
+/// (`trim_windows` guards both), so it can never fail a render.
+fn trim_preview_window(project: &Project, layers: &[Layer], time_seconds: f64) {
+    let fps = project.composition.fps;
+    let mut windows: Vec<(PathBuf, u32)> = Vec::new();
+    let mut stack: Vec<Uuid> = Vec::new();
+    collect_video_windows(
+        project,
+        layers,
+        time_seconds,
+        fps,
+        0,
+        &mut stack,
+        &mut windows,
+    );
+    if !windows.is_empty() {
+        preview_cache::trim_windows(&windows, PREVIEW_TRIM_RADIUS);
+    }
+}
+
+/// Collect `(media path, source frame)` for every active video layer.
+///
+/// Mirrors the renderer's visibility/window rules and recurses into pre-comps
+/// with the same source-time mapping, so the frames that were just decoded are
+/// exactly the ones the window trim keeps.
+#[allow(clippy::too_many_arguments)]
+fn collect_video_windows(
+    project: &Project,
+    layers: &[Layer],
+    time_seconds: f64,
+    fps: f64,
+    depth: usize,
+    stack: &mut Vec<Uuid>,
+    out: &mut Vec<(PathBuf, u32)>,
+) {
+    if depth > MAX_PRECOMP_DEPTH {
+        return;
+    }
+    for layer in layers {
+        if !layer.visible || !layer.enabled {
+            continue;
+        }
+        if time_seconds < layer.start_time || time_seconds > layer.start_time + layer.duration {
+            continue;
+        }
+        let elapsed = time_seconds - layer.start_time;
+        match layer.layer_type {
+            LayerType::Video => {
+                if let Some(raw) = layer.media_path.as_deref() {
+                    let source = layer.source_time_from_local(elapsed);
+                    out.push((
+                        PathBuf::from(raw),
+                        preview_cache::frame_index_for(source, fps),
+                    ));
+                }
+            }
+            LayerType::Precomp => {
+                if let Some(id) = layer.precomp_id {
+                    if let Some(precomp) = project.precomp(id) {
+                        if depth < MAX_PRECOMP_DEPTH && !stack.contains(&id) {
+                            stack.push(id);
+                            let inner_time = layer.source_time_from_local(elapsed);
+                            collect_video_windows(
+                                project,
+                                &precomp.layers,
+                                inner_time,
+                                fps,
+                                depth + 1,
+                                stack,
+                                out,
+                            );
+                            stack.pop();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Render a frame and return the PNG file bytes (used by frame export).
@@ -63,6 +158,11 @@ pub fn render_comp_frame_scaled(
     max_width: Option<u32>,
 ) -> Result<String> {
     let frame = render_comp_frame_rgba(project, comp_id, time_seconds, max_width, 640)?;
+    let layers = comp_id
+        .and_then(|id| project.precomp(id))
+        .map(|precomp| precomp.layers.as_slice())
+        .unwrap_or(project.layers.as_slice());
+    trim_preview_window(project, layers, time_seconds);
     let png = encode_png(&frame.rgba, frame.width, frame.height)?;
     Ok(format!("data:image/png;base64,{}", base64_encode(&png)))
 }
@@ -156,7 +256,7 @@ pub fn render_comp_frame_rgba(
 
     for effect in effects {
         if effect.enabled {
-            apply_effect_pass(&mut buf, w, h, effect);
+            apply_effect_pass_for_comp(&mut buf, w, h, effect, layers, time_seconds);
         }
     }
 
@@ -249,7 +349,7 @@ fn render_layers_into(
             );
             for effect in &layer.effects {
                 if effect.enabled {
-                    apply_effect_pass(&mut layer_buf, w, h, effect);
+                    apply_effect_pass_for_layer(&mut layer_buf, w, h, effect, layer, elapsed);
                 }
             }
             // Mask before the transition: effect blur must not smear outside
@@ -554,12 +654,25 @@ fn draw_layer(
             // `speed` source seconds per timeline second.
             let source_time = layer.source_time_from_local(elapsed);
             let media_width = ctx.media_width;
+            let fps = ctx.project.composition.fps;
             let decoded = layer.media_path.as_deref().map(Path::new).and_then(|p| {
                 if is_video {
                     if media_width > 704 {
+                        // Export asks for a larger media width; HQ frames are
+                        // never revisited, so they bypass the preview cache.
                         openflow_media::decode_video_frame_hq(p, source_time, media_width).ok()
                     } else {
-                        openflow_media::decode_video_frame(p, source_time, 640).ok()
+                        // Preview frames go through the bounded frame cache.
+                        // On a miss/error fall back to the legacy decoder so a
+                        // cache problem can never blank the frame.
+                        preview_cache::decode_preview_video_frame(
+                            p,
+                            source_time,
+                            media_width,
+                            layer.media_offset,
+                            fps,
+                        )
+                        .or_else(|| openflow_media::decode_video_frame(p, source_time, 640).ok())
                     }
                 } else if openflow_media::is_image_path(p) {
                     openflow_media::decode_image(p).ok()
@@ -693,7 +806,7 @@ fn render_precomp_rgba(
 
     for effect in &precomp.effects {
         if effect.enabled {
-            apply_effect_pass(&mut buf, w, h, effect);
+            apply_effect_pass_for_comp(&mut buf, w, h, effect, &precomp.layers, time_seconds);
         }
     }
 
@@ -1779,15 +1892,102 @@ fn brush(buf: &mut [u8], w: usize, h: usize, x: f64, y: f64, size: f64, rgb: (u8
 // Effects
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn apply_effect_pass(buf: &mut [u8], w: usize, h: usize, effect: &ActiveEffect) {
-    let mut params: HashMap<String, f64> = HashMap::new();
-    for (k, v) in &effect.params {
-        if let Some(f) = v.as_f64() {
-            params.insert(k.clone(), f);
-        }
+/// Resolve an animated effect parameter for `layer` at `local_time`.
+///
+/// Tries the layer-attached target first, then the project-effect target, so
+/// both `"layerEffect:<id>:<param>"` and `"effect:<id>:<param>"` keyframes are
+/// honoured. Returns `None` when neither target has keyframes, letting callers
+/// keep the static parameter value.
+fn animated_effect_param(
+    layer: &Layer,
+    effect_id: &str,
+    param: &str,
+    local_time: f64,
+) -> Option<f64> {
+    // Most layers animate no generic parameters; skip the key formatting
+    // entirely so the static path stays allocation-free.
+    if layer.animation.params.is_empty() {
+        return None;
     }
-    let get = |name: &str, default: f64| -> f64 { params.get(name).copied().unwrap_or(default) };
+    if let Some(value) =
+        layer
+            .animation
+            .sample_param(&format!("layerEffect:{effect_id}:{param}"), local_time)
+    {
+        return Some(value);
+    }
+    layer
+        .animation
+        .sample_param(&format!("effect:{effect_id}:{param}"), local_time)
+}
 
+/// Static value of an effect parameter, or `default` when missing/non-numeric.
+fn static_effect_param(effect: &ActiveEffect, name: &str, default: f64) -> f64 {
+    effect
+        .params
+        .get(name)
+        .and_then(|value| value.as_f64())
+        .unwrap_or(default)
+}
+
+/// Apply one of a layer's own effects, sampling animated parameters at
+/// `local_time` (the same local time used for transform keyframes).
+fn apply_effect_pass_for_layer(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    effect: &ActiveEffect,
+    layer: &Layer,
+    local_time: f64,
+) {
+    apply_effect_pass_with(buf, w, h, effect, |name, default| {
+        animated_effect_param(layer, &effect.effect_id, name, local_time)
+            .unwrap_or_else(|| static_effect_param(effect, name, default))
+    });
+}
+
+/// Apply a composition-level effect, sampling animated parameters from the
+/// first active layer in this composition that has keyframes for them.
+///
+/// A project effect has no owning layer, so either a `"effect:<id>:<param>"`
+/// or `"layerEffect:<id>:<param>"` curve on any active layer can drive it.
+/// Without any curve the static parameter is used, exactly as before.
+fn apply_effect_pass_for_comp(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    effect: &ActiveEffect,
+    layers: &[Layer],
+    time_seconds: f64,
+) {
+    apply_effect_pass_with(buf, w, h, effect, |name, default| {
+        for layer in layers {
+            if !layer.visible || !layer.enabled {
+                continue;
+            }
+            if time_seconds < layer.start_time || time_seconds > layer.start_time + layer.duration {
+                continue;
+            }
+            let elapsed = time_seconds - layer.start_time;
+            if let Some(value) = animated_effect_param(layer, &effect.effect_id, name, elapsed) {
+                return value;
+            }
+        }
+        static_effect_param(effect, name, default)
+    });
+}
+
+/// Shared effect dispatch.
+///
+/// `get(name, default)` resolves a single parameter; the wrappers above differ
+/// only in where animated values come from, so the pass list lives here once.
+fn apply_effect_pass_with(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    effect: &ActiveEffect,
+    get: impl Fn(&str, f64) -> f64,
+) {
     match effect.effect_id.as_str() {
         "gaussian_blur" => {
             let radius = get("radius", 2.0).round().clamp(0.0, 64.0) as usize;
@@ -2590,6 +2790,56 @@ mod tests {
                 assert!((0.0..=1.0).contains(&channel));
             }
         }
+    }
+
+    #[test]
+    fn animated_effect_param_prefers_layer_target_and_interpolates() {
+        use openflow_core::{EasingType, Keyframe};
+
+        let linear = |time: f64, value: f64| Keyframe {
+            time,
+            value,
+            easing: EasingType::Linear,
+        };
+
+        let mut layer = Layer::new("L", LayerType::Shape);
+        layer
+            .animation
+            .param_keyframes_mut("layerEffect:blur:radius")
+            .push(linear(0.0, 4.0));
+        layer
+            .animation
+            .param_keyframes_mut("effect:blur:radius")
+            .push(linear(0.0, 8.0));
+        // The layer-attached target wins when both are present.
+        assert_eq!(animated_effect_param(&layer, "blur", "radius", 5.0), Some(4.0));
+        // Unknown parameters/targets return None so the static value is kept.
+        assert_eq!(animated_effect_param(&layer, "blur", "amount", 0.0), None);
+        assert_eq!(animated_effect_param(&layer, "glow", "radius", 0.0), None);
+
+        let mut project_layer = Layer::new("P", LayerType::Shape);
+        project_layer
+            .animation
+            .param_keyframes_mut("effect:glow:radius")
+            .push(linear(0.0, 6.0));
+        project_layer
+            .animation
+            .param_keyframes_mut("effect:glow:radius")
+            .push(linear(2.0, 10.0));
+        assert_eq!(
+            animated_effect_param(&project_layer, "glow", "radius", 1.0),
+            Some(8.0)
+        );
+    }
+
+    #[test]
+    fn static_effect_param_falls_back_to_default() {
+        let effect = ActiveEffect {
+            effect_id: "gaussian_blur".to_string(),
+            params: std::collections::HashMap::new(),
+            enabled: true,
+        };
+        assert_eq!(static_effect_param(&effect, "radius", 2.0), 2.0);
     }
 
     #[test]
