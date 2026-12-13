@@ -842,3 +842,80 @@ slow in this environment; allow ~25 minutes or read sizes from the API/`curl.exe
 with a long timeout. The private repo has a monthly Actions minute quota: run CI
 once per integration branch, not per feature branch, and keep `main` pushes
 green.
+
+## P0 editor pass (local branch `integration/p0`, not pushed)
+
+Base: `1e08501` (local `integration/base3`). Six reviewed P0 gaps were
+implemented in parallel worktrees and merged into one local branch. Nothing was
+pushed and CI was not dispatched (Actions quota); GitHub `integration/base3`
+remains at `2c0738a`.
+
+### 1. Split / razor + linked A/V
+- `Layer.link_group` (`#[serde(default)]`) identifies linked A/V partners.
+- Pure `Layer::split_at(time)` in `openflow-core` splits Video/Audio/Image/
+  Text/Shape at a timeline time: left half keeps the id, right half gets a new
+  UUID, media halves advance `media_offset` by `local * speed`, effects/mask/
+  transitions/groups/links are copied, and animation keyframes (including the
+  generic param map) are rebased by the cut.
+- Commands: `split_layer` (splits the whole link group in one history step),
+  `link_layers`, `unlink_layers`. `move_layers`/`set_layer_trim` mirror
+  linked partners.
+- UI: toolbar **Split** button, `S` shortcut (playhead under the topmost layer
+  when nothing is selected), **Link/Unlink** toggle and a `Link` clip badge.
+
+### 2. Preview pipeline (GPU path still optional)
+- `crates/openflow-gpu/src/preview_cache.rs`: bounded LRU keyed by
+  (path, media offset, width, source frame) with entry + byte budgets, playback
+  window trimming, hit/miss stats and tests. Wired through
+  `decode_preview_video_frame`; the CPU compositor remains the default and the
+  fallback.
+- Full wgpu compositing is **not** implemented; the existing `renderer.rs` is
+  still a scaffold. The win here is memory-bounded decode-ahead caching.
+
+### 3. Generic keyframes
+- `LayerAnimation.params: HashMap<String, Vec<Keyframe<f64>>>` with targets
+  `volume`, `effect:<id>:<param>` and `layerEffect:<id>:<param>`.
+- `sample_param` in core; `add/remove/update_keyframe` accept any valid
+  target; new `evaluate_layer_params` command; compositor/export/preview mix
+  sample `volume` and effect parameters where present.
+- UI: diamond toggles next to the volume slider and every effect parameter
+  slider; param keys are included in timeline keyframe markers and the
+  double-click remove path. Bezier/curve editing is still not implemented.
+
+### 4. Export depth
+- `export_video` gained `range_start`/`range_end`, `fps_override` and
+  `audio_only`. Range is clamped to the composition; audio-only writes a
+  48 kHz stereo 16-bit PCM WAV (`wav_header`/`wav_data_len` tested) and
+  bypasses video entirely. Frame stepping and audio chunk math use the range.
+- UI: audio-only checkbox (extension switches to `.wav`), frame-rate select
+  (Project/24/25/30/50/60/custom, persisted), in/out range inputs + Clear,
+  `I`/`O` shortcuts and a shaded range band on the ruler.
+- HEVC still falls back to H.264 when the Windows extension is missing.
+
+### 5. Audio editing
+- `Layer.fade_in`, `fade_out`, `pan` (all `#[serde(default)]`),
+  `effective_gain_at` and `pan_gains` (linear balance).
+- Preview mixer and export mixer both apply fades per sample and pan; scrub
+  bursts get a 4 ms in/out ramp, and >2-channel sources are downmixed with a
+  documented FL/FR/FC/LFE/surround matrix.
+- `audio_params` updates gain/fades/pan live without re-decoding. UI exposes
+  Fade In, Fade Out and Pan for Video/Audio layers.
+
+### 6. Transitions + trim tools
+- `dissolve_partner`/`cross_dissolve_coverage` make a `fade` edge on an
+  upper visual clip dissolve over an overlapping lower clip instead of dipping
+  to black (only fades; wipes/iris keep edge behaviour).
+- Commands `ripple_trim` and `roll_trim` (same-class neighbour rule, one
+  frame minimum, one history step). UI: Alt+drag trim handles ripple,
+  Shift+Alt+drag rolls the shared boundary.
+
+### Validation status
+- `tsc --noEmit` and `vite build` pass locally.
+- Every touched Rust file passes `rustfmt --emit stdout` (syntax/parse only).
+- **Rust was not compiled or tested locally**: the MSVC linker (`link.exe`)
+  is not installed, so `cargo check` fails before type checking. CI is the
+  only real Rust validator and was not run because of the Actions quota.
+- Known risks: effect-param target strings must match between UI and compositor;
+  keyframe times are edited in timeline seconds but evaluated against layer-local
+  time (pre-existing convention); roll-trim neighbour selection approximates
+  tracks by layer-type family; GPU compositing remains a follow-up.

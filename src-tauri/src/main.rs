@@ -703,6 +703,7 @@ fn new_project(
     *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
     clear_history(&state);
     openflow_media::decoder::clear_preview_cache();
+    openflow_gpu::preview_cache::clear();
     if let Ok(mut cache) = state.waveforms.lock() {
         cache.clear();
     }
@@ -763,6 +764,7 @@ fn update_composition(
     // only depend on the clip's audio and stay valid.
     clear_history(&state);
     openflow_media::decoder::clear_preview_cache();
+    openflow_gpu::preview_cache::clear();
     Ok(updated)
 }
 
@@ -814,6 +816,7 @@ fn load_project(
     *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
     clear_history(&state);
     openflow_media::decoder::clear_preview_cache();
+    openflow_gpu::preview_cache::clear();
     if let Ok(mut cache) = state.waveforms.lock() {
         cache.clear();
     }
@@ -830,6 +833,7 @@ fn close_project(app: tauri::AppHandle, state: State<AppState>) -> Result<(), St
     *state.timeline.lock().map_err(|e| e.to_string())? = Timeline::new();
     clear_history(&state);
     openflow_media::decoder::clear_preview_cache();
+    openflow_gpu::preview_cache::clear();
     if let Ok(mut cache) = state.waveforms.lock() {
         cache.clear();
     }
@@ -1228,6 +1232,7 @@ fn restore_autosave(app: tauri::AppHandle, state: State<AppState>) -> Result<Pro
     *state.project.lock().map_err(|e| e.to_string())? = Some(project.clone());
     clear_history(&state);
     openflow_media::decoder::clear_preview_cache();
+    openflow_gpu::preview_cache::clear();
     if let Ok(mut cache) = state.waveforms.lock() {
         cache.clear();
     }
@@ -2099,11 +2104,13 @@ fn remove_keyframe(
         "opacity" => remove_keyframe_at(&mut layer.animation.opacity, time),
         _ => {
             let target = param_target(&property)?;
+            let mut now_empty = false;
             if let Some(frames) = layer.animation.params.get_mut(&target) {
                 remove_keyframe_at(frames, time);
-                if frames.is_empty() {
-                    layer.animation.params.remove(&target);
-                }
+                now_empty = frames.is_empty();
+            }
+            if now_empty {
+                layer.animation.params.remove(&target);
             }
         }
     }
@@ -2782,11 +2789,15 @@ fn prefetch_preview(
                         }
                     }
                     // Already-cached frames return immediately, so this loop
-                    // naturally skips over anything the cache still holds.
-                    let _ = openflow_media::decode_video_frame(
+                    // naturally skips over anything the cache still holds. The
+                    // bounded preview cache is the same one the compositor
+                    // reads, so prefetched frames are actually reused.
+                    let _ = openflow_gpu::preview_cache::decode_preview_video_frame(
                         std::path::Path::new(path),
                         source,
                         width,
+                        layer.media_offset,
+                        fps,
                     );
                     if worker.generation.load(Ordering::SeqCst) != generation {
                         break 'frames;

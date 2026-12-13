@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use openflow_core::{fade_envelope, pan_gains};
-use openflow_media::mix::downmix_frame;
+use openflow_media::mix::{downmix_frame, sample_linear_curve};
 
 /// Ramp applied to both edges of a scrub burst so starting and stopping mid
 /// waveform cannot click. Four milliseconds is short enough to stay inaudible
@@ -33,6 +33,9 @@ struct Clip {
     fade_out: f64,
     /// Stereo balance, `-1.0` left to `1.0` right.
     pan: f64,
+    /// Per-clip volume curve in clip-local seconds, sampled on top of `gain`.
+    /// Empty means no animation, so the static gain is used unchanged.
+    volume_keys: Vec<(f64, f64)>,
 }
 
 struct MixState {
@@ -369,7 +372,13 @@ fn mix(clips: &[Clip], time: f64) -> (f32, f32) {
             clip.fade_out,
         );
         let (pan_l, pan_r) = pan_gains(clip.pan);
-        let gain = clip.gain as f64 * envelope;
+        // An animated volume curve multiplies the static gain; an empty curve
+        // leaves the gain untouched. Shared with the export mixer so preview and
+        // export sample the same curve identically.
+        let volume = sample_linear_curve(&clip.volume_keys, time - clip.start)
+            .map(|value| value.clamp(0.0, 4.0))
+            .unwrap_or(1.0);
+        let gain = clip.gain as f64 * envelope * volume;
         left += ((a_l + (b_l - a_l) * frac) as f64 * gain * pan_l) as f32;
         right += ((a_r + (b_r - a_r) * frac) as f64 * gain * pan_r) as f32;
     }
@@ -398,6 +407,21 @@ fn sanitize_pan(value: f64) -> f64 {
     }
 }
 
+/// Sanitise and sort a spec's volume curve for the mixer.
+///
+/// Non-finite points are dropped, values are clamped to the same `0..=4` range
+/// as the static gain, and points are sorted by time so the shared
+/// `sample_linear_curve` can interpolate with a single pass.
+fn clean_volume_curve(points: &[AudioCurvePoint]) -> Vec<(f64, f64)> {
+    let mut curve: Vec<(f64, f64)> = points
+        .iter()
+        .filter(|point| point.time.is_finite() && point.value.is_finite())
+        .map(|point| (point.time, point.value.clamp(0.0, 4.0)))
+        .collect();
+    curve.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    curve
+}
+
 /// Short linear in/out ramp for a scrub burst.
 ///
 /// Returns `0.0` at and outside both edges, ramping to `1.0` one
@@ -407,6 +431,18 @@ fn scrub_envelope(time: f64, start: f64, end: f64) -> f64 {
     let rise = ((time - start) / SCRUB_RAMP_SECONDS).clamp(0.0, 1.0);
     let fall = ((end - time) / SCRUB_RAMP_SECONDS).clamp(0.0, 1.0);
     rise * fall
+}
+
+/// One point on a serialised per-clip audio curve (currently volume).
+///
+/// Time is clip-local seconds; value is a gain multiplier with `1.0` unity.
+/// Sent by the frontend; a missing or empty list leaves the static gain
+/// unchanged, so older callers are unaffected.
+#[derive(Debug, Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioCurvePoint {
+    pub time: f64,
+    pub value: f64,
 }
 
 #[derive(serde::Deserialize)]
@@ -437,6 +473,10 @@ pub struct AudioClipSpec {
     /// Stereo balance, `-1.0` left to `1.0` right.
     #[serde(default)]
     pub pan: f64,
+    /// Optional volume curve in clip-local seconds, applied on top of `gain`.
+    /// Older callers omit it and keep the static gain.
+    #[serde(default)]
+    pub volume_keys: Vec<AudioCurvePoint>,
 }
 
 /// Live per-clip parameters, in the order of the last `audio_sync`.
@@ -501,6 +541,7 @@ fn decode_clips(specs: Vec<AudioClipSpec>) -> Vec<Clip> {
                 fade_in: sanitize_seconds(spec.fade_in),
                 fade_out: sanitize_seconds(spec.fade_out),
                 pan: sanitize_pan(spec.pan),
+                volume_keys: clean_volume_curve(&spec.volume_keys),
             }),
             Ok(_) => {}
             Err(err) => eprintln!("audio: could not decode {}: {err}", spec.path),
@@ -600,4 +641,29 @@ pub fn audio_scrub(time: f64, state: tauri::State<'_, AudioState>) -> Result<(),
 #[tauri::command]
 pub fn audio_position(state: tauri::State<'_, AudioState>) -> Result<f64, String> {
     Ok(state.0.lock().map_err(|err| err.to_string())?.position())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_curve_sanitises_and_sorts_points() {
+        let points = [
+            AudioCurvePoint {
+                time: 2.0,
+                value: 0.25,
+            },
+            AudioCurvePoint {
+                time: 0.0,
+                value: 9.0,
+            },
+            AudioCurvePoint {
+                time: f64::NAN,
+                value: 1.0,
+            },
+        ];
+        assert_eq!(clean_volume_curve(&points), vec![(0.0, 4.0), (2.0, 0.25)]);
+        assert!(clean_volume_curve(&[]).is_empty());
+    }
 }

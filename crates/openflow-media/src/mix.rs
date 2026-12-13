@@ -22,6 +22,42 @@ fn clip_gain(local: f64, duration: f64, fade_in: f64, fade_out: f64) -> f64 {
     fade_envelope(local, duration, fade_in, fade_out)
 }
 
+/// Sample a piecewise-linear gain curve at `time` seconds.
+///
+/// `points` is a `(time, value)` list sorted by time; the caller sorts it once
+/// when building a clip, so this stays a single linear pass with no allocation.
+/// Returns `None` for an empty curve, so callers keep their static gain. Before
+/// the first point and after the last the curve holds its edge value, matching
+/// how a single-keyframe animation is evaluated elsewhere.
+///
+/// The preview (`src-tauri/src/audio.rs`) and export mixers both call this, so
+/// an animated volume renders identically in both.
+pub fn sample_linear_curve(points: &[(f64, f64)], time: f64) -> Option<f64> {
+    let first = points.first()?;
+    if points.len() == 1 || !time.is_finite() {
+        return Some(first.1);
+    }
+    if time <= first.0 {
+        return Some(first.1);
+    }
+    let (last_time, last_value) = points[points.len() - 1];
+    if time >= last_time {
+        return Some(last_value);
+    }
+    for pair in points.windows(2) {
+        let (t0, v0) = pair[0];
+        let (t1, v1) = pair[1];
+        if time >= t0 && time <= t1 {
+            let span = t1 - t0;
+            if span <= 0.0 {
+                return Some(v1);
+            }
+            return Some(v0 + (v1 - v0) * (time - t0) / span);
+        }
+    }
+    Some(last_value)
+}
+
 /// One decoded clip positioned on the timeline.
 ///
 /// `samples` are interleaved at `sample_rate` with `channels` values per frame.
@@ -40,6 +76,10 @@ pub struct MixClip {
     pub fade_out: f64,
     /// Stereo balance, `-1.0` left to `1.0` right. `0.0` is unity on both.
     pub pan: f64,
+    /// Optional per-clip volume curve in clip-local seconds, sampled on top of
+    /// `gain`. Empty means no animation, so the static gain is used unchanged.
+    /// Built from the layer's `"volume"` keyframes in `build_mix_clips`.
+    pub volume_keys: Vec<(f64, f64)>,
 }
 
 /// Mix every clip covering `time` into a stereo pair.
@@ -78,7 +118,13 @@ pub fn mix_at(clips: &[MixClip], time: f64) -> (f32, f32) {
         let local = time - clip.start;
         let envelope = clip_gain(local, clip.end - clip.start, clip.fade_in, clip.fade_out);
         let (pan_l, pan_r) = pan_gains(clip.pan);
-        let gain = clip.gain as f64 * envelope;
+        // An animated volume curve multiplies the static gain; an empty curve
+        // leaves the gain untouched. Values are clamped the same way
+        // `Layer::effective_gain` clamps a static volume.
+        let volume = sample_linear_curve(&clip.volume_keys, local)
+            .map(|value| value.clamp(0.0, 4.0))
+            .unwrap_or(1.0);
+        let gain = clip.gain as f64 * envelope * volume;
         left += ((a_l + (b_l - a_l) * frac) as f64 * gain * pan_l) as f32;
         right += ((a_r + (b_r - a_r) * frac) as f64 * gain * pan_r) as f32;
     }
@@ -189,6 +235,7 @@ mod tests {
             fade_in: 0.0,
             fade_out: 0.0,
             pan: 0.0,
+            volume_keys: Vec::new(),
         }
     }
 
@@ -234,6 +281,7 @@ mod tests {
             fade_in: 0.0,
             fade_out: 0.0,
             pan: 0.0,
+            volume_keys: Vec::new(),
         };
         // Half a timeline second consumes one source second (frame 10).
         let (left, _) = mix_at(&[clip], 0.5);
@@ -284,5 +332,29 @@ mod tests {
         // The second frame is read at the interleaved offset.
         let frames = [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.9, -0.9];
         assert_eq!(downmix_frame(&frames, 1, 2), (0.9, -0.9));
+    }
+
+    #[test]
+    fn linear_curve_holds_edges_and_interpolates() {
+        assert_eq!(sample_linear_curve(&[], 1.0), None);
+        assert_eq!(sample_linear_curve(&[(2.0, 0.5)], 9.0), Some(0.5));
+        let points = [(0.0, 1.0), (1.0, 0.0), (2.0, 2.0)];
+        // Before/after the range hold the edge values.
+        assert_eq!(sample_linear_curve(&points, -1.0), Some(1.0));
+        assert_eq!(sample_linear_curve(&points, 5.0), Some(2.0));
+        // Linear between points.
+        assert_eq!(sample_linear_curve(&points, 0.25), Some(0.75));
+        assert_eq!(sample_linear_curve(&points, 1.5), Some(1.0));
+        // Non-finite time falls back to the first value instead of NaN.
+        assert_eq!(sample_linear_curve(&points, f64::NAN), Some(1.0));
+    }
+
+    #[test]
+    fn volume_keys_scale_the_mixed_clip() {
+        let mut clip = tone_clip(0.0, 1.0);
+        clip.volume_keys = vec![(0.0, 1.0), (1.0, 0.0)];
+        // Halfway through the ramp the gain is halved.
+        let (left, _) = mix_at(&[clip], 0.5);
+        assert!((left.abs() - 0.25).abs() < 1e-4);
     }
 }

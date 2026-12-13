@@ -189,18 +189,33 @@ pub fn decode_video_frame(
         return Ok(frame);
     }
 
+    let frame = decode_video_frame_uncached(path, time, target_width)?;
+    video_cache_insert(key, frame.clone());
+    Ok(frame)
+}
+
+/// Decode a single preview video frame without touching any cache.
+///
+/// This is the decode half of [`decode_video_frame`], split out so the bounded
+/// preview cache in `openflow-gpu` can own caching without duplicating the
+/// decoder selection. Width is clamped to `VIDEO_PREVIEW_WIDTH` so callers can
+/// never allocate a full-resolution frame here; use [`decode_video_frame_hq`]
+/// for export.
+pub fn decode_video_frame_uncached(
+    path: &Path,
+    time: f64,
+    max_width: u32,
+) -> Result<Arc<DecodedImage>> {
+    let target_width = max_width.min(VIDEO_PREVIEW_WIDTH).max(1);
+
     #[cfg(windows)]
     if let Ok(image) = crate::mf::decode_frame(path, time, target_width) {
-        let frame = Arc::new(image);
-        video_cache_insert(key, frame.clone());
-        return Ok(frame);
+        return Ok(Arc::new(image));
     }
 
     #[cfg(windows)]
     if let Ok(image) = crate::native::decode_frame(path, time, target_width) {
-        let frame = Arc::new(image);
-        video_cache_insert(key, frame.clone());
-        return Ok(frame);
+        return Ok(Arc::new(image));
     }
 
     Err(anyhow!(
