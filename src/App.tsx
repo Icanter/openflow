@@ -79,6 +79,7 @@ interface Layer {
   transitionIn?: TransitionSpec | null;
   transitionOut?: TransitionSpec | null;
   groupId?: string | null;
+  linkGroup?: string | null;
   precompId?: string | null;
 }
 interface Composition {
@@ -378,6 +379,30 @@ const IconEffect = () => (
   <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
     <circle cx="8" cy="8" r="2" />
     <path d="M8 1v3M8 12v3M1 8h3M12 8h3M2.5 2.5l2 2M11.5 11.5l2 2M2.5 13.5l2-2M11.5 4.5l2-2" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+  </svg>
+);
+const IconScissors = () => (
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="3.5" cy="12.5" r="1.75" />
+    <circle cx="12.5" cy="12.5" r="1.75" />
+    <path d="M4.7 11.2 12.5 2M11.3 11.2 3.5 2" />
+  </svg>
+);
+const IconLink = ({ broken = false }: { broken?: boolean }) => (
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    {broken ? (
+      <>
+        <path d="M6.5 9.5 4.8 11.2a2.3 2.3 0 0 1-3.3-3.3L3.2 6.2" />
+        <path d="M9.5 6.5l1.7-1.7a2.3 2.3 0 0 1 3.3 3.3l-1.7 1.7" />
+        <path d="M6 2l.8 1.4M10 14l-.8-1.4" />
+      </>
+    ) : (
+      <>
+        <path d="M6.5 9.5 9.5 6.5" />
+        <path d="M6.8 5.2 8.5 3.5a2.6 2.6 0 0 1 3.7 3.7L10.5 9" />
+        <path d="M9.2 10.8 7.5 12.5a2.6 2.6 0 0 1-3.7-3.7L5.5 7" />
+      </>
+    )}
   </svg>
 );
 
@@ -1092,6 +1117,17 @@ function App() {
     sourceIn + (selectedLayer?.duration ?? 0) * clampSpeed(selectedLayer?.speed ?? 1),
     selectedLayer?.mediaDuration ?? Number.POSITIVE_INFINITY,
   );
+  // True when every selected layer already shares one link group; drives the
+  // toolbar link toggle (link when false, unlink when true).
+  const selectedForLink = layers.filter(layer => selectedLayerIds.includes(layer.id));
+  const selectionLinkGroup =
+    selectedForLink.length >= 2 &&
+    selectedForLink.every(layer => !!layer.linkGroup) &&
+    new Set(selectedForLink.map(layer => layer.linkGroup)).size === 1
+      ? selectedForLink[0].linkGroup ?? null
+      : null;
+  const selectionLinked = selectionLinkGroup !== null;
+  const selectionHasLink = selectedForLink.some(layer => !!layer.linkGroup);
 
   // Layer scope only makes sense while at least one layer is selected.
   useEffect(() => {
@@ -2729,6 +2765,92 @@ function App() {
     }
   }, [selectedLayerIds, applyProject, flashStatus]);
 
+  // Split at the playhead. With no selection the topmost layer under the
+  // playhead is split instead, matching the "razor" tool. Linked A/V partners
+  // are split by the backend, so one call per selected id is enough; asking
+  // again for a partner that already moved past the cut is a no-op.
+  const splitSelectedLayers = useCallback(async () => {
+    const time = currentFrame / fps;
+    let targets = selectedLayerIds;
+    if (targets.length === 0) {
+      const under = layers
+        .slice()
+        .reverse()
+        .find(layer =>
+          !layer.locked &&
+          layer.startTime < time &&
+          time < layer.startTime + layer.duration
+        );
+      if (!under) {
+        flashStatus("Playhead is not over a layer");
+        return;
+      }
+      targets = [under.id];
+    }
+    const beforeIds = new Set(layers.map(layer => layer.id));
+    let latest: Project | null = null;
+    let failed = 0;
+    for (const id of targets) {
+      try {
+        latest = await invoke<Project>("split_layer", { layerId: id, time });
+      } catch (e) {
+        console.error(e);
+        failed += 1;
+      }
+    }
+    if (!latest) {
+      flashStatus("Could not split layer");
+      return;
+    }
+    applyProject(latest);
+    // The new ids are exactly the right halves. Keep them selected so a
+    // second press of S splits the right half again rather than a stale clip.
+    const rights = layersForComp(latest, activeCompId)
+      .filter(layer => !beforeIds.has(layer.id))
+      .map(layer => layer.id);
+    if (rights.length > 0) {
+      applyLayerSelection(rights, rights[rights.length - 1]);
+      const summary = `Split ${rights.length} clip${rights.length === 1 ? "" : "s"} at ${frameToTimecode(currentFrame, fps)}`;
+      flashStatus(failed > 0 ? `${summary} · ${failed} failed` : summary);
+    } else {
+      flashStatus("Playhead is outside the selected clips");
+    }
+  }, [currentFrame, fps, selectedLayerIds, layers, activeCompId, applyProject, applyLayerSelection, flashStatus]);
+
+  const linkSelectedLayers = useCallback(async () => {
+    if (selectedLayerIds.length < 2) {
+      flashStatus("Select at least two layers to link");
+      return;
+    }
+    try {
+      const p = await invoke<Project>("link_layers", { ids: selectedLayerIds });
+      applyProject(p);
+      flashStatus(`Linked ${selectedLayerIds.length} layers`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not link layers");
+    }
+  }, [selectedLayerIds, applyProject, flashStatus]);
+
+  const unlinkSelectedLayers = useCallback(async () => {
+    if (selectedLayerIds.length === 0) return;
+    try {
+      const p = await invoke<Project>("unlink_layers", { ids: selectedLayerIds });
+      applyProject(p);
+      flashStatus("Unlinked layers");
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not unlink layers");
+    }
+  }, [selectedLayerIds, applyProject, flashStatus]);
+
+  // One toolbar/menu action: unlink when anything in the selection is linked,
+  // otherwise link the selection into a fresh group.
+  const toggleSelectedLink = useCallback(() => {
+    if (selectionHasLink) void unlinkSelectedLayers();
+    else void linkSelectedLayers();
+  }, [selectionHasLink, linkSelectedLayers, unlinkSelectedLayers]);
+
   const copySelectedLayers = useCallback(() => {
     const snapshot = cloneSelectedLayers();
     if (snapshot.length === 0) return;
@@ -3179,6 +3301,11 @@ function App() {
           if (e.shiftKey) void ungroupSelectedLayers();
           else void groupSelectedLayers();
         }
+        return;
+      }
+      if (!mod && !e.altKey && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void splitSelectedLayers();
         return;
       }
       if (!mod && (e.key === "Delete" || e.key === "Backspace")) {
