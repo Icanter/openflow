@@ -104,6 +104,111 @@ fn ensure_output_folder(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Force the `.wav` extension for an audio-only export.
+///
+/// A path picked for a video is often named `*.mp4`; writing a RIFF/WAVE file
+/// under that name would confuse players, so the extension is replaced instead
+/// of merely filled in when missing.
+fn normalize_audio_output(raw: &str) -> Result<PathBuf, String> {
+    let mut path = normalize_output(raw, "wav")?;
+    if !path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.eq_ignore_ascii_case("wav"))
+        .unwrap_or(false)
+    {
+        path.set_extension("wav");
+    }
+    Ok(path)
+}
+
+/// Resolve an optional in/out range against the composition duration.
+///
+/// Missing, non-finite or out-of-bounds values fall back to the full
+/// composition. A range whose end is not after its start (including an
+/// inverted range) is treated as "no range" and also exports everything, which
+/// matches the frontend's Clear button.
+fn normalize_range(
+    start: Option<f64>,
+    end: Option<f64>,
+    duration: f64,
+) -> (f64, f64) {
+    let duration = if duration.is_finite() {
+        duration.max(0.0)
+    } else {
+        0.0
+    };
+    let start = start
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0)
+        .clamp(0.0, duration);
+    let end = end
+        .filter(|value| value.is_finite())
+        .unwrap_or(duration)
+        .clamp(0.0, duration);
+    if end <= start {
+        return (0.0, duration);
+    }
+    (start, end)
+}
+
+/// Resolve the export frame rate, defaulting to the project and clamping both
+/// the override and the project value to the range Media Foundation accepts.
+fn normalize_fps(fps_override: Option<f64>, project_fps: f64) -> f64 {
+    let project_fps = if project_fps.is_finite() {
+        project_fps
+    } else {
+        30.0
+    };
+    match fps_override.filter(|value| value.is_finite()) {
+        Some(fps) => fps.clamp(1.0, 240.0),
+        None => project_fps.clamp(1.0, 240.0),
+    }
+}
+
+/// Audio-only exports always write 16-bit PCM at the same 48 kHz stereo layout
+/// the muxed AAC track uses, so both paths consume the exact same mix.
+const WAV_BITS_PER_SAMPLE: u16 = 16;
+
+/// One second of stereo audio per mixing block keeps peak memory small.
+const AUDIO_ONLY_CHUNK_FRAMES: usize = 48_000;
+
+/// Byte length of the `data` chunk for a WAV file.
+fn wav_data_len(sample_frames: u64, channels: u16, bits: u16) -> u64 {
+    let bytes_per_sample = (bits as u64 + 7) / 8;
+    sample_frames
+        .saturating_mul(channels.max(1) as u64)
+        .saturating_mul(bytes_per_sample)
+}
+
+/// Build a canonical 44-byte RIFF/WAVE header for uncompressed PCM.
+fn wav_header(
+    data_len: u32,
+    sample_rate: u32,
+    channels: u16,
+    bits: u16,
+) -> [u8; 44] {
+    let channels = channels.max(1);
+    let bits = bits.max(8);
+    let block_align = channels as u32 * ((bits as u32 + 7) / 8);
+    let byte_rate = sample_rate.max(1).saturating_mul(block_align);
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&(36u32.saturating_add(data_len)).to_le_bytes());
+    header[8..12].copy_from_slice(b"WAVE");
+    header[12..16].copy_from_slice(b"fmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    header[22..24].copy_from_slice(&channels.to_le_bytes());
+    header[24..28].copy_from_slice(&sample_rate.max(1).to_le_bytes());
+    header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    header[32..34].copy_from_slice(&(block_align as u16).to_le_bytes());
+    header[34..36].copy_from_slice(&bits.to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_len.to_le_bytes());
+    header
+}
+
 /// Decode the audio of every audible Video/Audio layer into timeline clips.
 ///
 /// This mirrors the preview mixer's rules: hidden or disabled layers are
@@ -259,6 +364,119 @@ fn flatten_audio_layers<'a>(
     }
 }
 
+/// Mix the timeline audio for one in/out range into a PCM WAV file.
+///
+/// This is the audio-only export branch: no frame is rendered and no video
+/// encoder is opened. It reuses [`render_block`] with the same clips, master
+/// volume and gains as the muxed path, so a WAV export is sample-for-sample the
+/// audio that would have accompanied the MP4 (minus AAC lossy encoding).
+#[allow(clippy::too_many_arguments)]
+fn write_audio_only(
+    output: &Path,
+    mix_clips: &[MixClip],
+    start_time: f64,
+    end_time: f64,
+    total: u64,
+    width: u32,
+    height: u32,
+    app: &tauri::AppHandle,
+    cancel: &AtomicBool,
+    output_label: &str,
+) -> Result<ExportResult, String> {
+    use std::io::Write;
+
+    let sample_rate = EXPORT_AUDIO_RATE;
+    let channels = EXPORT_AUDIO_CHANNELS as u16;
+    let frames =
+        ((end_time - start_time).max(0.0) * sample_rate as f64).round() as u64;
+    if frames == 0 {
+        return Err("Nothing to export in this range".into());
+    }
+
+    let data_len = wav_data_len(frames, channels, WAV_BITS_PER_SAMPLE);
+    let data_len = u32::try_from(data_len).map_err(|_| {
+        "Audio export is too long for a WAV file (about six hours maximum)".to_string()
+    })?;
+
+    let file = std::fs::File::create(output)
+        .map_err(|e| format!("Could not create {}: {e}", output.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    writer
+        .write_all(&wav_header(
+            data_len,
+            sample_rate,
+            channels,
+            WAV_BITS_PER_SAMPLE,
+        ))
+        .map_err(|e| format!("Could not write WAV header: {e}"))?;
+
+    let emit_every = (total / 500).max(1);
+    let mut last_emit = 0u64;
+    let mut written = 0u64;
+    while written < frames {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CANCELLED.to_string());
+        }
+        let block_frames = (frames - written).min(AUDIO_ONLY_CHUNK_FRAMES as u64) as usize;
+        let block = render_block(
+            mix_clips,
+            start_time + written as f64 / sample_rate as f64,
+            block_frames,
+            sample_rate,
+        );
+        let mut pcm = Vec::with_capacity(block.len() * 2);
+        for sample in &block {
+            let scaled = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            pcm.extend_from_slice(&scaled.to_le_bytes());
+        }
+        writer
+            .write_all(&pcm)
+            .map_err(|e| format!("Could not write audio: {e}"))?;
+        written += block_frames as u64;
+
+        let progress_frame = ((written as f64 / frames as f64) * total as f64)
+            .round()
+            .min(total as f64) as u64;
+        if written == frames || progress_frame.saturating_sub(last_emit) >= emit_every {
+            last_emit = progress_frame;
+            let _ = app.emit(
+                "export-progress",
+                ExportProgress {
+                    frame: progress_frame.max(1).min(total),
+                    total,
+                    phase: "audio".into(),
+                    width,
+                    height,
+                    output: output_label.to_string(),
+                },
+            );
+        }
+    }
+
+    writer
+        .flush()
+        .map_err(|e| format!("Could not finish audio file: {e}"))?;
+    drop(writer);
+
+    let _ = app.emit(
+        "export-progress",
+        ExportProgress {
+            frame: total,
+            total,
+            phase: "done".into(),
+            width,
+            height,
+            output: output_label.to_string(),
+        },
+    );
+
+    Ok(ExportResult {
+        output: output_label.to_string(),
+        codec: "WAV 16-bit PCM".to_string(),
+        fallback: None,
+    })
+}
+
 /// Open a native save dialog for a video or frame export and return the chosen
 /// path. Returns `None` when the user cancels the dialog.
 #[tauri::command]
@@ -267,15 +485,21 @@ pub async fn choose_export_path(
     kind: Option<String>,
     default_name: Option<String>,
 ) -> Result<Option<String>, String> {
-    let frame_export = kind.as_deref() == Some("png");
+    let kind = kind.as_deref().unwrap_or("mp4");
+    let frame_export = kind == "png";
+    let audio_export = kind == "wav";
     let fallback = if frame_export {
         "openflow-frame.png"
+    } else if audio_export {
+        "openflow-export.wav"
     } else {
         "openflow-export.mp4"
     };
     let name = default_name.unwrap_or_else(|| fallback.to_string());
     let title = if frame_export {
         "Export Frame"
+    } else if audio_export {
+        "Export Audio"
     } else {
         "Export Video"
     };
@@ -284,6 +508,8 @@ pub async fn choose_export_path(
     let mut builder = app.dialog().file().set_title(title).set_file_name(name);
     builder = if frame_export {
         builder.add_filter("PNG image", &["png"])
+    } else if audio_export {
+        builder.add_filter("WAV audio", &["wav"])
     } else {
         builder.add_filter("MP4 video", &["mp4"])
     };
@@ -304,7 +530,7 @@ pub async fn choose_export_path(
 }
 
 /// Render the whole composition to an H.264/HEVC MP4 with the in-process
-/// Media Foundation encoder.
+/// Media Foundation encoder, or mix the timeline audio into a PCM WAV.
 ///
 /// `codec` is optional so older callers keep exporting H.264; unknown values
 /// also fall back to H.264. `bitrate_mbps` is optional and clamped to
@@ -312,8 +538,13 @@ pub async fn choose_export_path(
 /// silently fall back to H.264 when the Windows HEVC encoder is missing, and
 /// the result reports the codec that actually ran.
 ///
+/// The optional `range_start`/`range_end` pair exports only that slice of the
+/// composition and defaults to the full duration. `fps_override` changes the
+/// exported frame rate without touching the project; `audio_only` bypasses
+/// video rendering and writes a 48 kHz stereo 16-bit PCM `.wav` instead.
+///
 /// Rendering and encoding both happen off the UI thread. Progress is emitted
-/// as `export-progress` events and the render can be stopped with
+/// as `export-progress` events and the job can be stopped with
 /// `cancel_export`.
 #[tauri::command]
 pub async fn export_video(
@@ -324,6 +555,10 @@ pub async fn export_video(
     include_audio: Option<bool>,
     codec: Option<String>,
     bitrate_mbps: Option<f64>,
+    range_start: Option<f64>,
+    range_end: Option<f64>,
+    fps_override: Option<f64>,
+    audio_only: Option<bool>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     export_state: State<'_, ExportState>,
@@ -338,7 +573,12 @@ pub async fn export_video(
     export_state.cancel.store(false, Ordering::SeqCst);
 
     let project = clone_project(&state)?;
-    let output = normalize_output(&path, "mp4")?;
+    let audio_only = audio_only.unwrap_or(false);
+    let output = if audio_only {
+        normalize_audio_output(&path)?
+    } else {
+        normalize_output(&path, "mp4")?
+    };
     ensure_output_folder(&output)?;
 
     let scale = scale.unwrap_or(1.0).clamp(0.1, 2.0);
@@ -356,9 +596,13 @@ pub async fn export_video(
         bitrate_bps: bitrate_mbps.and_then(bitrate_bps_from_mbps),
     };
 
-    let fps = project.composition.fps.clamp(1.0, 240.0);
-    let total = ((project.composition.duration.max(0.0) * fps).round() as u64).max(1);
+    let (range_start, range_end) =
+        normalize_range(range_start, range_end, project.composition.duration);
+    let fps = normalize_fps(fps_override, project.composition.fps);
+    let total = (((range_end - range_start) * fps).round() as u64).max(1);
     let target_width = ((project.composition.width.max(2) as f64 * scale).round() as u32).max(2);
+    let target_height =
+        ((project.composition.height.max(2) as f64 * scale).round() as u32).max(2);
 
     let app_handle = app.clone();
     let cancel = export_state.cancel.clone();
@@ -373,12 +617,38 @@ pub async fn export_video(
         let mut fallback_note: Option<String> = None;
 
         // Decode the timeline audio once before rendering. An empty list means
-        // there is nothing to mux and the file stays video-only.
-        let mix_clips = if include_audio.unwrap_or(true) {
+        // there is nothing to mux and the file stays video-only. An audio-only
+        // export always decodes, because a silent WAV would not be useful.
+        let mix_clips = if include_audio.unwrap_or(true) || audio_only {
             build_mix_clips(&project)
         } else {
             Vec::new()
         };
+
+        if audio_only {
+            if mix_clips.is_empty() {
+                return Err(
+                    "No audio to export (every audio layer is muted or empty)".into(),
+                );
+            }
+            let outcome = write_audio_only(
+                &output,
+                &mix_clips,
+                range_start,
+                range_end,
+                total,
+                target_width,
+                target_height,
+                &app_handle,
+                &cancel,
+                &output_label,
+            );
+            if outcome.is_err() {
+                let _ = std::fs::remove_file(&output);
+            }
+            return outcome;
+        }
+
         let audio_spec = if mix_clips.is_empty() {
             None
         } else {
@@ -397,7 +667,7 @@ pub async fn export_video(
                     return Err(CANCELLED.to_string());
                 }
 
-                let time = frame as f64 / fps;
+                let time = range_start + frame as f64 / fps;
                 let rendered = render_frame_rgba(&project, time, Some(target_width), target_width)
                     .map_err(|e| e.to_string())?;
                 last_width = rendered.width;
@@ -465,8 +735,9 @@ pub async fn export_video(
                         // Cover exactly this frame's slice of the timeline.
                         let start_sample =
                             (time * EXPORT_AUDIO_RATE as f64).round() as u64;
-                        let end_sample =
-                            (((frame + 1) as f64 / fps) * EXPORT_AUDIO_RATE as f64).round() as u64;
+                        let end_sample = ((range_start + (frame + 1) as f64 / fps)
+                            * EXPORT_AUDIO_RATE as f64)
+                            .round() as u64;
                         let wanted = end_sample.saturating_sub(start_sample) as usize;
                         if wanted > 0 {
                             let block = render_block(
@@ -580,4 +851,96 @@ pub async fn export_frame(
 #[tauri::command]
 pub fn cancel_export(export_state: State<'_, ExportState>) {
     export_state.cancel.store(true, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_defaults_to_the_whole_composition() {
+        assert_eq!(normalize_range(None, None, 10.0), (0.0, 10.0));
+    }
+
+    #[test]
+    fn range_is_clamped_to_the_composition() {
+        assert_eq!(normalize_range(Some(-4.0), Some(99.0), 10.0), (0.0, 10.0));
+        assert_eq!(normalize_range(Some(2.5), Some(8.0), 10.0), (2.5, 8.0));
+        assert_eq!(normalize_range(Some(4.0), None, 10.0), (4.0, 10.0));
+        assert_eq!(normalize_range(None, Some(4.0), 10.0), (0.0, 4.0));
+    }
+
+    #[test]
+    fn range_with_non_finite_values_falls_back_to_defaults() {
+        assert_eq!(
+            normalize_range(Some(f64::NAN), Some(f64::INFINITY), 10.0),
+            (0.0, 10.0)
+        );
+        assert_eq!(normalize_range(None, None, f64::NAN), (0.0, 0.0));
+    }
+
+    #[test]
+    fn empty_or_inverted_range_exports_everything() {
+        assert_eq!(normalize_range(Some(4.0), Some(4.0), 10.0), (0.0, 10.0));
+        assert_eq!(normalize_range(Some(8.0), Some(2.0), 10.0), (0.0, 10.0));
+        // A start past the end clamps to the duration and therefore also
+        // collapses into the full-composition fallback.
+        assert_eq!(normalize_range(Some(42.0), None, 10.0), (0.0, 10.0));
+    }
+
+    #[test]
+    fn fps_defaults_to_the_project_and_clamps_overrides() {
+        assert_eq!(normalize_fps(None, 29.97), 29.97);
+        assert_eq!(normalize_fps(Some(60.0), 29.97), 60.0);
+        assert_eq!(normalize_fps(Some(0.0), 30.0), 1.0);
+        assert_eq!(normalize_fps(Some(1000.0), 30.0), 240.0);
+        assert_eq!(normalize_fps(Some(f64::NAN), 30.0), 30.0);
+        assert_eq!(normalize_fps(None, 0.0), 1.0);
+        assert_eq!(normalize_fps(None, f64::NAN), 30.0);
+    }
+
+    #[test]
+    fn wav_data_length_matches_pcm_layout() {
+        // One second of 48 kHz stereo 16-bit audio.
+        assert_eq!(wav_data_len(48_000, 2, 16), 192_000);
+        assert_eq!(wav_data_len(1, 1, 16), 2);
+        assert_eq!(wav_data_len(0, 2, 16), 0);
+        // 24-bit would use three bytes per sample per channel.
+        assert_eq!(wav_data_len(10, 2, 24), 60);
+    }
+
+    #[test]
+    fn wav_header_describes_a_stereo_pcm_stream() {
+        let data_len = 192_000u32;
+        let header = wav_header(data_len, 48_000, 2, 16);
+        assert_eq!(&header[0..4], b"RIFF");
+        assert_eq!(&header[8..12], b"WAVE");
+        assert_eq!(&header[12..16], b"fmt ");
+        assert_eq!(&header[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(header[4..8].try_into().unwrap()), data_len + 36);
+        assert_eq!(u16::from_le_bytes(header[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(header[22..24].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(header[24..28].try_into().unwrap()), 48_000);
+        assert_eq!(u32::from_le_bytes(header[28..32].try_into().unwrap()), 192_000);
+        assert_eq!(u16::from_le_bytes(header[32..34].try_into().unwrap()), 4);
+        assert_eq!(u16::from_le_bytes(header[34..36].try_into().unwrap()), 16);
+        assert_eq!(u32::from_le_bytes(header[40..44].try_into().unwrap()), data_len);
+    }
+
+    #[test]
+    fn audio_output_forces_the_wav_extension() {
+        assert_eq!(
+            normalize_audio_output(r"D:\clips\take.mp4").unwrap(),
+            PathBuf::from(r"D:\clips\take.wav")
+        );
+        assert_eq!(
+            normalize_audio_output("mix.WAV").unwrap(),
+            PathBuf::from("mix.WAV")
+        );
+        assert_eq!(
+            normalize_audio_output("no-extension").unwrap(),
+            PathBuf::from("no-extension.wav")
+        );
+        assert!(normalize_audio_output("   ").is_err());
+    }
 }
