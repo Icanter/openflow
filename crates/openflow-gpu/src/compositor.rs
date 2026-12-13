@@ -1,8 +1,8 @@
 use anyhow::Result;
 use openflow_core::animation::{ease, evaluate_keyframe};
 use openflow_core::{
-    ActiveEffect, BlendMode, Layer, LayerType, Point, Precomp, Project, TransitionEdge,
-    TransitionSpec, MAX_PRECOMP_DEPTH,
+    cross_dissolve_coverage, dissolve_partner, ActiveEffect, BlendMode, Layer, LayerType, Point,
+    Precomp, Project, TransitionEdge, TransitionSpec, MAX_PRECOMP_DEPTH,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -187,7 +187,7 @@ fn render_layers_into(
     stack: &mut Vec<Uuid>,
 ) -> Result<()> {
     // Last layer in the list is drawn last (front-most).
-    for layer in layers {
+    for (index, layer) in layers.iter().enumerate() {
         if !layer.visible || !layer.enabled {
             continue;
         }
@@ -197,6 +197,19 @@ fn render_layers_into(
             continue;
         }
         let elapsed = time_seconds - layer.start_time;
+        // ── Cross-clip dissolve ───────────────────────────────────────────────
+        // A `fade` edge blends the clip with whatever is already in the frame
+        // buffer. When a visual layer from lower in the list (behind this one)
+        // covers the clip's start (in edge) or end (out edge) instant, that
+        // backdrop contains the overlapping clip, so ramping this clip's alpha
+        // reads as a cross-dissolve instead of a fade to the project background.
+        // `dissolve_partner` owns the overlap/visual/fade decision; all other
+        // transition kinds keep their single-clip behaviour. Dissolves are only
+        // possible when the transitioned clip is above its partner: see the
+        // `dissolve_partner` docs for that limitation.
+        let in_dissolve = dissolve_partner(layer, TransitionEdge::In, &layers[..index]).is_some();
+        let out_dissolve =
+            dissolve_partner(layer, TransitionEdge::Out, &layers[..index]).is_some();
         let has_effects = layer.effects.iter().any(|effect| effect.enabled);
         let has_transition =
             layer.transition_in.is_some() || layer.transition_out.is_some();
@@ -242,7 +255,15 @@ fn render_layers_into(
             // Mask before the transition: effect blur must not smear outside
             // the mask, and the transition then reveals what remains.
             apply_layer_mask(&mut layer_buf, w, h, layer, elapsed, comp_w, comp_h);
-            apply_transitions(&mut layer_buf, w, h, layer, elapsed);
+            apply_transitions(
+                &mut layer_buf,
+                w,
+                h,
+                layer,
+                elapsed,
+                in_dissolve,
+                out_dissolve,
+            );
             composite_layer_buffer_blend(&mut buf, &layer_buf, &layer.blend_mode);
         } else {
             let mut ctx = RenderContext {
@@ -890,14 +911,30 @@ fn transition_kind(raw: &str) -> TransitionKind {
 /// overlap the result matches the `min(in_p, out_p)` coverage described by the
 /// data model. Transitions with no spec are skipped, keeping the fast path
 /// untouched for projects that never use them.
-fn apply_transitions(buf: &mut [u8], w: usize, h: usize, layer: &Layer, elapsed: f64) {
+///
+/// `in_dissolve`/`out_dissolve` report that an overlapping visual clip was
+/// found behind this layer for that edge (see [`dissolve_partner`]). A fade
+/// edge with a partner is a cross-dissolve: the incoming layer ramps from
+/// transparent to opaque over the partner already in the frame, and the
+/// outgoing layer ramps the other way. No extra blend pass is needed because
+/// the alpha ramp is applied during the isolated-buffer composite. Edges
+/// without a partner keep the historical fade-to-background behaviour.
+fn apply_transitions(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    layer: &Layer,
+    elapsed: f64,
+    in_dissolve: bool,
+    out_dissolve: bool,
+) {
     if let Some(spec) = layer.transition_in.as_ref() {
         let progress = layer.transition_progress(elapsed, TransitionEdge::In);
-        apply_transition_pass(buf, w, h, spec, progress);
+        apply_transition_pass(buf, w, h, spec, progress, in_dissolve);
     }
     if let Some(spec) = layer.transition_out.as_ref() {
         let progress = layer.transition_progress(elapsed, TransitionEdge::Out);
-        apply_transition_pass(buf, w, h, spec, progress);
+        apply_transition_pass(buf, w, h, spec, progress, out_dissolve);
     }
 }
 
@@ -905,13 +942,15 @@ fn apply_transitions(buf: &mut [u8], w: usize, h: usize, layer: &Layer, elapsed:
 ///
 /// `progress` is the raw `0..=1` edge progress; easing is applied here so both
 /// edges can use different curves. At full progress the pass is the identity
-/// and returns without touching a pixel.
+/// and returns without touching a pixel. `dissolve` only affects fade edges and
+/// documents that the alpha ramp blends against an overlapping clip.
 fn apply_transition_pass(
     buf: &mut [u8],
     w: usize,
     h: usize,
     spec: &TransitionSpec,
     progress: f64,
+    dissolve: bool,
 ) {
     let p = ease(progress.clamp(0.0, 1.0), &spec.easing_type());
     if p >= 1.0 {
@@ -920,8 +959,17 @@ fn apply_transition_pass(
 
     match transition_kind(&spec.kind) {
         TransitionKind::Fade => {
+            // With a partner this is a cross-dissolve: `1.0 - p` of the
+            // overlapping clip shows through. Without one it fades to the
+            // composition background. `cross_dissolve_coverage` also guards
+            // against non-finite progress.
+            let coverage = if dissolve {
+                cross_dissolve_coverage(p)
+            } else {
+                p
+            };
             for pix in buf.chunks_exact_mut(4) {
-                pix[3] = (pix[3] as f64 * p).round().clamp(0.0, 255.0) as u8;
+                pix[3] = (pix[3] as f64 * coverage).round().clamp(0.0, 255.0) as u8;
             }
         }
         TransitionKind::DipToBlack => {

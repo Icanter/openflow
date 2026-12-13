@@ -146,6 +146,264 @@ fn ripple_delete_in_container(layers: &mut Vec<Layer>, ids: &[Uuid]) {
     }
 }
 
+// ─── Trim helpers (ripple / roll) ────────────────────────────────────────────
+
+/// Which edge of a clip a trim command edits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrimEdge {
+    Start,
+    End,
+}
+
+impl TrimEdge {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "start" | "in" => Ok(Self::Start),
+            "end" | "out" => Ok(Self::End),
+            other => Err(format!("Unknown trim edge: {other} (expected start or end)")),
+        }
+    }
+}
+
+/// One frame in seconds at the composition frame rate.
+///
+/// Used as the minimum clip length for ripple/roll trims so a boundary can
+/// never collapse a clip to zero frames.
+fn frame_duration(project: &Project) -> f64 {
+    let fps = project.composition.fps;
+    if fps.is_finite() && fps > 0.0 {
+        1.0 / fps
+    } else {
+        1.0 / 30.0
+    }
+}
+
+/// Class of clips that share a roll boundary.
+///
+/// There are no tracks in this project, so a "track row" is approximated by the
+/// layer type family: video/image clips roll against each other because both
+/// are timed visual media, audio rolls against audio. Text, shape, precomp and
+/// null layers are overlays and never roll.
+fn roll_class(layer_type: &LayerType) -> Option<&'static str> {
+    match layer_type {
+        LayerType::Video | LayerType::Image => Some("video"),
+        LayerType::Audio => Some("audio"),
+        _ => None,
+    }
+}
+
+/// True for layers whose trim is expressed through a source offset.
+fn has_source_offset(layer: &Layer) -> bool {
+    matches!(layer.layer_type, LayerType::Video | LayerType::Audio)
+}
+
+/// Clamp a requested edge trim to what the layer can actually accept.
+///
+/// Returns the delta that will be applied (timeline seconds, positive trims
+/// inward): the edge never crosses the other edge, the clip keeps at least
+/// `min_duration`, media never starts before its source in point and an end
+/// trim never runs past a known source out point. Mirrors the frontend clamps
+/// without touching the layer.
+fn clamped_trim_delta(layer: &Layer, edge: TrimEdge, delta: f64, min_duration: f64) -> f64 {
+    if !delta.is_finite() {
+        return 0.0;
+    }
+    let min_duration = min_duration.max(1e-3);
+    let speed = layer.effective_speed();
+    match edge {
+        TrimEdge::Start => {
+            let end = layer.timeline_end();
+            let latest = (end - min_duration).max(0.0);
+            let earliest = if has_source_offset(layer) {
+                (layer.start_time - layer.media_offset.max(0.0) / speed).max(0.0)
+            } else {
+                0.0
+            };
+            let lower = earliest.min(latest);
+            let new_start = (layer.start_time + delta).clamp(lower, latest);
+            new_start - layer.start_time
+        }
+        TrimEdge::End => {
+            let start = layer.start_time;
+            let end = layer.timeline_end();
+            let mut new_end = (end + delta).max(start + min_duration);
+            if let Some(length) = layer.media_duration.filter(|seconds| *seconds > 0.0) {
+                let available = ((length - layer.media_offset.max(0.0)).max(0.0)) / speed;
+                new_end = new_end.min(start + available);
+            }
+            let new_end = new_end.max(start + min_duration);
+            new_end - end
+        }
+    }
+}
+
+/// Apply an already-clamped trim delta to one layer.
+fn apply_trim_delta(layer: &mut Layer, edge: TrimEdge, applied: f64) {
+    if applied == 0.0 {
+        return;
+    }
+    let speed = layer.effective_speed();
+    let end = layer.timeline_end();
+    match edge {
+        TrimEdge::Start => {
+            layer.start_time = (layer.start_time + applied).max(0.0);
+            layer.duration = (end - layer.start_time).max(0.0);
+            if has_source_offset(layer) {
+                layer.media_offset = (layer.media_offset + applied * speed).max(0.0);
+            }
+        }
+        TrimEdge::End => {
+            layer.duration = (end + applied - layer.start_time).max(0.0);
+        }
+    }
+}
+
+/// Roll the shared boundary between `id` and its nearest same-class neighbour.
+///
+/// Neighbour selection (there are no tracks, so `roll_class` approximates a
+/// track row):
+/// - end edge: the clip with the smallest `start_time` strictly after the
+///   edited clip's start, among clips of the same class;
+/// - start edge: the clip with the largest `start_time` strictly before it.
+///
+/// The boundary moves to `original_end + delta` (end) or `original_start +
+/// delta` (start). It is clamped so both clips keep at least `min_duration`
+/// (one frame) and so media keeps a non-negative source in point and stays
+/// inside a known source out point. Trimming the end moves the neighbour's
+/// start and source offset by the same applied delta; trimming the start moves
+/// the previous clip's end. Returns whether the timeline changed.
+fn roll_trim_in_container(
+    layers: &mut Vec<Layer>,
+    id: Uuid,
+    edge: TrimEdge,
+    delta: f64,
+    min_duration: f64,
+) -> Result<bool, String> {
+    if !delta.is_finite() {
+        return Ok(false);
+    }
+    let index = layers
+        .iter()
+        .position(|layer| layer.id == id)
+        .ok_or_else(|| format!("Layer {id} not found"))?;
+    let class = roll_class(&layers[index].layer_type)
+        .ok_or_else(|| "This layer type has no roll boundary".to_string())?;
+    let edited = layers[index].clone();
+    let edited_start = edited.start_time;
+    let edited_end = edited.timeline_end();
+
+    let mut neighbour_index: Option<usize> = None;
+    for (i, layer) in layers.iter().enumerate() {
+        if i == index || roll_class(&layer.layer_type) != Some(class) {
+            continue;
+        }
+        let starts_after = layer.start_time > edited_start + 1e-9;
+        let starts_before = layer.start_time < edited_start - 1e-9;
+        let candidate = match edge {
+            TrimEdge::End => starts_after,
+            TrimEdge::Start => starts_before,
+        };
+        if !candidate {
+            continue;
+        }
+        neighbour_index = match neighbour_index {
+            None => Some(i),
+            Some(best) => {
+                let best_start = layers[best].start_time;
+                let better = match edge {
+                    TrimEdge::End => layer.start_time < best_start,
+                    TrimEdge::Start => layer.start_time > best_start,
+                };
+                if better { Some(i) } else { Some(best) }
+            }
+        };
+    }
+    let neighbour_index =
+        neighbour_index.ok_or_else(|| "No neighbouring clip to roll".to_string())?;
+    if layers[neighbour_index].locked {
+        return Err("Neighbouring layer is locked".to_string());
+    }
+    let neighbour = layers[neighbour_index].clone();
+
+    let boundary = match edge {
+        TrimEdge::End => {
+            let neighbour_end = neighbour.timeline_end();
+            let mut lower = (edited_start + min_duration).max(0.0);
+            // The neighbour's head cannot extend before its source in point.
+            if has_source_offset(&neighbour) {
+                lower = lower.max(
+                    neighbour.start_time - neighbour.media_offset.max(0.0) / neighbour.effective_speed(),
+                );
+            }
+            let upper = neighbour_end - min_duration;
+            if upper < lower - 1e-9 {
+                return Ok(false);
+            }
+            (edited_end + delta).clamp(lower, upper)
+        }
+        TrimEdge::Start => {
+            let mut lower = (neighbour.start_time + min_duration).max(0.0);
+            let mut upper = edited_end - min_duration;
+            // Moving this clip's head left cannot read before its source in.
+            if has_source_offset(&edited) {
+                lower = lower.max(
+                    edited.start_time - edited.media_offset.max(0.0) / edited.effective_speed(),
+                );
+            }
+            // Moving the previous clip's out point right is limited by its
+            // known source length.
+            if let Some(length) = neighbour.media_duration.filter(|seconds| *seconds > 0.0) {
+                let available = ((length - neighbour.media_offset.max(0.0)).max(0.0))
+                    / neighbour.effective_speed();
+                upper = upper.min(neighbour.start_time + available);
+            }
+            if upper < lower - 1e-9 {
+                return Ok(false);
+            }
+            (edited_start + delta).clamp(lower, upper)
+        }
+    };
+
+    let applied = match edge {
+        TrimEdge::End => boundary - edited_end,
+        TrimEdge::Start => boundary - edited_start,
+    };
+    if applied.abs() < 1e-9 {
+        return Ok(false);
+    }
+
+    match edge {
+        TrimEdge::End => {
+            {
+                let edited_slot = &mut layers[index];
+                edited_slot.duration = (boundary - edited_slot.start_time).max(0.0);
+            }
+            let speed = neighbour.effective_speed();
+            let slot = &mut layers[neighbour_index];
+            slot.start_time = boundary;
+            slot.duration = (neighbour.timeline_end() - boundary).max(0.0);
+            if has_source_offset(&neighbour) {
+                slot.media_offset = (neighbour.media_offset + applied * speed).max(0.0);
+            }
+        }
+        TrimEdge::Start => {
+            let speed = edited.effective_speed();
+            {
+                let edited_slot = &mut layers[index];
+                edited_slot.start_time = boundary;
+                edited_slot.duration = (edited_end - boundary).max(0.0);
+                if has_source_offset(&edited) {
+                    edited_slot.media_offset =
+                        (edited.media_offset + applied * speed).max(0.0);
+                }
+            }
+            let slot = &mut layers[neighbour_index];
+            slot.duration = (boundary - neighbour.start_time).max(0.0);
+        }
+    }
+    Ok(true)
+}
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 fn parse_layer_type(raw: &str) -> Result<LayerType, String> {
@@ -1108,6 +1366,102 @@ fn set_layer_trim(
     let layer = layer.clone();
     project.touch();
     Ok(layer)
+}
+
+/// Ripple trim: trim one edge and keep the gap/overlap to later clips constant.
+///
+/// The edge is clamped like [`set_layer_trim`], additionally limited to one
+/// composition frame as the minimum clip length. Every unlocked layer in the
+/// same composition whose start is at or after the clip's *original* end (end
+/// edge) or strictly after its *original* start (start edge) is then shifted by
+/// the applied delta. The whole edit is one history step.
+#[tauri::command]
+fn ripple_trim(
+    layer_id: String,
+    edge: String,
+    delta: f64,
+    state: State<AppState>,
+) -> Result<Project, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let edge = TrimEdge::parse(&edge)?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let (comp_id, _) =
+        layer_location(project, id).ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    let original = project
+        .layer_any(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?
+        .clone();
+    if original.locked {
+        return Err("Layer is locked".to_string());
+    }
+    let original_start = original.start_time;
+    let original_end = original.timeline_end();
+    let applied = clamped_trim_delta(&original, edge, delta, frame_duration(project));
+    if applied.abs() < 1e-9 {
+        return Ok(project.clone());
+    }
+    record_history(&state, project);
+    let layers = layers_mut_for(project, comp_id).ok_or("Composition not found")?;
+    let index = layers
+        .iter()
+        .position(|layer| layer.id == id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    apply_trim_delta(&mut layers[index], edge, applied);
+    for (i, other) in layers.iter_mut().enumerate() {
+        if i == index || other.locked {
+            continue;
+        }
+        let shift = match edge {
+            // Clips that start after the edited clip move with the boundary.
+            TrimEdge::End => other.start_time >= original_end - 1e-6,
+            TrimEdge::Start => other.start_time > original_start + 1e-6,
+        };
+        if shift {
+            other.start_time = (other.start_time + applied).max(0.0);
+        }
+    }
+    project.touch();
+    Ok(project.clone())
+}
+
+/// Roll trim: move the shared boundary between a clip and its nearest
+/// same-class neighbour.
+///
+/// Neighbour selection is documented on [`roll_trim_in_container`]: the next
+/// clip by start time for an end-edge edit, the previous one for a start-edge
+/// edit, restricted to the same [`roll_class`] because the project has no
+/// tracks. Both clips keep at least one frame. One history step; a request that
+/// cannot move the boundary is a no-op that records no history.
+#[tauri::command]
+fn roll_trim(
+    layer_id: String,
+    edge: String,
+    delta: f64,
+    state: State<AppState>,
+) -> Result<Project, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let edge = TrimEdge::parse(&edge)?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let (comp_id, _) =
+        layer_location(project, id).ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    if project.layer_any(id).map(|layer| layer.locked).unwrap_or(false) {
+        return Err("Layer is locked".to_string());
+    }
+    let frame = frame_duration(project);
+    // Probe a copy first so a no-op roll does not push a history snapshot.
+    let mut probe = layers_mut_for(project, comp_id)
+        .ok_or("Composition not found")?
+        .clone();
+    if !roll_trim_in_container(&mut probe, id, edge, delta, frame)? {
+        return Ok(project.clone());
+    }
+    record_history(&state, project);
+    let layers = layers_mut_for(project, comp_id).ok_or("Composition not found")?;
+    roll_trim_in_container(layers, id, edge, delta, frame)?;
+    project.touch();
+    Ok(project.clone())
 }
 
 #[tauri::command]
@@ -2475,6 +2829,8 @@ fn main() {
             create_precomp,
             explode_precomp,
             set_layer_trim,
+            ripple_trim,
+            roll_trim,
             delete_layer,
             delete_layers,
             ripple_delete_layers,
