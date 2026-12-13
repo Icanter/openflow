@@ -760,12 +760,24 @@ Merged on `integration/base3` and validated by CI run 48907216525 (`feab914`).
   exposes `pub mod recent;` and `main.rs` now reaches it as `openflow_app::recent`
   (a `pub(crate) use recent::starter_project;` and
   `pub(crate) use recent::read_project_file;` re-export keeps command call sites
-  unchanged). Tests cover normalize case/slashes, upsert ordering/refresh/cap at
-  `MAX_RECENTS = 12`/thumbnail preservation, remove by normalized path, and a
-  write/read round-trip in a unique temp dir (plus missing/corrupt-index
-  behavior). CI's `test-libs` job now also runs `npm install` +
-  `npm run build` and `cargo test -p openflow-app --lib` (timeout raised to 15);
-  `build-windows` is unchanged.
+  unchanged; both functions are `pub` in the lib because a `pub(crate)` item is
+  not importable from the separate binary crate). Tests cover normalize
+  case/slashes, upsert ordering/refresh/cap at `MAX_RECENTS = 12`/thumbnail
+  preservation, remove by normalized path, and a write/read round-trip in a
+  unique per-test temp dir (plus missing/corrupt-index behavior). `upsert` now
+  sorts newest-first before truncating so the cap always drops the least
+  recently used entry. CI's `test` job now also runs `npm install` +
+  `npm run build`, writes placeholder bundle resources (tauri-build validates
+  `bundle.resources` but the real `libde265.dll` is only built in
+  `build-windows`), and runs `cargo test -p openflow-app --lib` (timeout raised
+  to 20); `build-windows` is unchanged.
+- **CI follow-up (local only, not re-run)**: run `48930453966` failed because
+  `recent.rs` still carried dead copies of the portable-path helpers without the
+  `Component` import (E0425/E0433) and `record_and_thumb` returned a reference to
+  a temporary (E0515). Those helpers were removed from `recent.rs` (main.rs
+  keeps its own), the thumbnail check now clones, and the `test` job gained the
+  placeholder-resource step. GitHub Actions minutes were nearly exhausted, so
+  these fixes are committed but the workflow has not been re-dispatched.
 
 ### Other known gaps
 - The workbench only lists projects saved/opened through the app; there is no

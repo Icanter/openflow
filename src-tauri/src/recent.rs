@@ -87,9 +87,10 @@ pub(crate) fn write_index_file(path: &Path, entries: &[RecentProject]) -> Result
     Ok(())
 }
 
-/// Insert `entry` at the front of `entries`, replacing any entry with the same
-/// normalized path (keeping the existing thumbnail when the new entry has
-/// none) and capping the list at `max`. Returns the updated list.
+/// Insert `entry` into `entries`, replacing any entry with the same normalized
+/// path (keeping the existing thumbnail when the new entry has none), sorting
+/// newest-first by `updated_at`, and capping the list at `max`. Returns the
+/// updated list.
 pub(crate) fn upsert(
     mut entries: Vec<RecentProject>,
     mut entry: RecentProject,
@@ -105,6 +106,9 @@ pub(crate) fn upsert(
         entry.thumbnail = existing_thumb;
     }
     entries.insert(0, entry);
+    // Sort newest-first so `truncate` drops the least recently used project,
+    // even if the on-disk index was left out of order (e.g. by a rename).
+    entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     entries.truncate(max);
     entries
 }
@@ -136,7 +140,7 @@ fn entry_from_project(project: &Project, path: &str, thumbnail: Option<String>) 
 ///
 /// Keeping this in one place means the demo project on the splash screen looks
 /// exactly like a freshly created project.
-pub(crate) fn starter_project(
+pub fn starter_project(
     name: &str,
     width: u32,
     height: u32,
@@ -199,7 +203,7 @@ pub(crate) fn starter_project(
 
 /// Read a `.ofproj` from disk and resolve relative media paths against its
 /// directory. Shared by the open command and the workbench thumbnailer.
-pub(crate) fn read_project_file(path: &str) -> Result<Project, String> {
+pub fn read_project_file(path: &str) -> Result<Project, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut project: Project = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     // Projects saved by this build store relative media paths; resolve them
@@ -233,66 +237,6 @@ fn project_directory(project_path: &str) -> PathBuf {
             .unwrap_or_else(|_| dir.to_path_buf()),
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     }
-}
-
-#[cfg(windows)]
-fn names_equal(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
-    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
-}
-
-#[cfg(not(windows))]
-fn names_equal(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
-    a == b
-}
-
-/// Compare two path components, ignoring case on Windows where the filesystem
-/// treats `C:`/`c:` and `Footage`/`footage` as the same.
-fn components_match(a: Component<'_>, b: Component<'_>) -> bool {
-    match (a, b) {
-        (Component::Prefix(a), Component::Prefix(b)) => names_equal(a.as_os_str(), b.as_os_str()),
-        (Component::RootDir, Component::RootDir) => true,
-        (Component::CurDir, Component::CurDir) => true,
-        (Component::ParentDir, Component::ParentDir) => true,
-        (Component::Normal(a), Component::Normal(b)) => names_equal(a, b),
-        _ => false,
-    }
-}
-
-/// Convert an absolute media path into one relative to `base`, using forward
-/// slashes so the project JSON stays portable. Returns `None` when the path is
-/// already relative or is not inside `base`.
-fn relative_media_path(media: &Path, base: &Path) -> Option<String> {
-    if !media.is_absolute() || !base.is_absolute() {
-        return None;
-    }
-    let media_components: Vec<Component<'_>> = media.components().collect();
-    let base_components: Vec<Component<'_>> = base.components().collect();
-    // The media file itself must add at least one component below the project
-    // directory, otherwise there is nothing relative to store.
-    if media_components.len() <= base_components.len() {
-        return None;
-    }
-    if !base_components
-        .iter()
-        .zip(media_components.iter())
-        .all(|(base, media)| components_match(*base, *media))
-    {
-        return None;
-    }
-    let mut parts: Vec<String> = Vec::new();
-    for component in &media_components[base_components.len()..] {
-        match component {
-            Component::Normal(part) => parts.push(part.to_string_lossy().to_string()),
-            Component::CurDir => {}
-            Component::ParentDir => parts.push("..".to_string()),
-            // Another root or drive prefix means the path is not under `base`.
-            _ => return None,
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(parts.join("/"))
 }
 
 /// Resolve a stored media path against the project directory. Absolute paths
@@ -358,7 +302,7 @@ pub fn record_and_thumb(app: &AppHandle, project: &Project, path: &str) {
         read_index_file(&index_path)
             .into_iter()
             .find(|entry| normalize(&entry.path) == key)
-            .and_then(|entry| entry.thumbnail.as_ref())
+            .and_then(|entry| entry.thumbnail.clone())
             .is_none()
     };
     record(app, project, path, None);
@@ -505,6 +449,10 @@ pub fn remove(app: &AppHandle, path: &str) -> Result<Vec<RecentProject>, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Distinguishes temp dirs within one test process; tests run in parallel.
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
     /// An entry whose `updated_at` is a fixed timestamp, so ordering tests do
     /// not depend on the clock.
@@ -527,8 +475,9 @@ mod tests {
     impl TempDir {
         fn new() -> Self {
             let unique = format!(
-                "openflow-recent-tests-{}",
-                std::process::id()
+                "openflow-recent-tests-{}-{}",
+                std::process::id(),
+                NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
             );
             let dir = std::env::temp_dir().join(unique);
             let _ = std::fs::remove_dir_all(&dir);

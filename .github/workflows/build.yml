@@ -19,11 +19,13 @@ jobs:
   # runtime is needed), and the frontend TypeScript/Vite build.
   # libde265 is loaded at runtime via LoadLibraryW / OPENFLOW_LIBDE265, so the
   # DLL is not a compile-time dependency and is not built in this job; the
-  # de265 test asserts the loader reports a helpful error when it is missing.
+  # de265 loader test tolerates a missing library. Placeholder resource files
+  # are written before the app tests so tauri-build's resource validation
+  # passes without the real DLL.
   test:
     name: Test crates and frontend build
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -43,6 +45,18 @@ jobs:
           shared-key: openflow-windows
       - name: Run library tests
         run: cargo test -p openflow-core -p openflow-gpu -p openflow-ml -p openflow-media --lib
+      - name: Provide bundle resources for the app build script
+        shell: pwsh
+        run: |
+          # tauri-build validates the bundle.resources listed in tauri.conf.json
+          # and fails when they are absent. The real libde265.dll is only built
+          # in the build-windows job, so satisfy the check with placeholders.
+          # The DLL is loaded at runtime (LoadLibraryW / OPENFLOW_LIBDE265), so
+          # a placeholder here never runs: the de265 loader test tolerates both
+          # a missing and an unloadable library.
+          New-Item -ItemType Directory -Force src-tauri/resources | Out-Null
+          Set-Content -Path src-tauri/resources/libde265.dll -Value "placeholder (built by the build-windows job)" -NoNewline
+          Set-Content -Path src-tauri/resources/libde265-LICENSE.txt -Value "placeholder (built by the build-windows job)" -NoNewline
       - name: Run app (src-tauri) tests
         run: cargo test -p openflow-app --lib
 
