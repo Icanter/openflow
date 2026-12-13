@@ -2097,7 +2097,15 @@ fn remove_keyframe(
         "scale" => remove_keyframe_at(&mut layer.animation.scale, time),
         "rotation" => remove_keyframe_at(&mut layer.animation.rotation, time),
         "opacity" => remove_keyframe_at(&mut layer.animation.opacity, time),
-        other => return Err(format!("Unknown animated property: {other}")),
+        _ => {
+            let target = param_target(&property)?;
+            if let Some(frames) = layer.animation.params.get_mut(&target) {
+                remove_keyframe_at(frames, time);
+                if frames.is_empty() {
+                    layer.animation.params.remove(&target);
+                }
+            }
+        }
     }
 
     let layer = layer.clone();
@@ -2188,7 +2196,29 @@ fn update_keyframe(
             easing,
             target_time,
         ),
-        other => return Err(format!("Unknown animated property: {other}")),
+        _ => {
+            let target = param_target(&property)?;
+            let frames = layer
+                .animation
+                .params
+                .get_mut(&target)
+                .ok_or_else(|| format!("No {property} keyframe at {time:.3}s"))?;
+            update_keyframe_at(
+                frames,
+                time,
+                |kf| {
+                    if let Some(v) = x {
+                        kf.value = if target == "volume" {
+                            v.clamp(0.0, 4.0)
+                        } else {
+                            v
+                        };
+                    }
+                },
+                easing,
+                target_time,
+            )
+        }
     };
 
     if !found {
@@ -2199,6 +2229,9 @@ fn update_keyframe(
     sort_keyframes(&mut layer.animation.scale);
     sort_keyframes(&mut layer.animation.rotation);
     sort_keyframes(&mut layer.animation.opacity);
+    for frames in layer.animation.params.values_mut() {
+        sort_keyframes(frames);
+    }
 
     let layer = layer.clone();
     project.touch();
@@ -2265,6 +2298,33 @@ fn evaluate_layer(
         rotation,
         opacity,
     })
+}
+
+/// Evaluate every animated generic parameter (effect params, layer volume) at
+/// `time`, so the inspector can show the value the renderer will use.
+///
+/// Only targets that actually have keyframes are returned; callers keep their
+/// static value for everything else.
+#[tauri::command]
+fn evaluate_layer_params(
+    layer_id: String,
+    time: f64,
+    state: State<AppState>,
+) -> Result<std::collections::HashMap<String, f64>, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_ref().ok_or("No project loaded")?;
+    let layer = project
+        .layer_any(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+
+    let mut values = std::collections::HashMap::new();
+    for (target, frames) in &layer.animation.params {
+        if let Some(value) = evaluate_keyframe(frames, time.max(0.0)) {
+            values.insert(target.clone(), value);
+        }
+    }
+    Ok(values)
 }
 
 // ─── Effect Commands ─────────────────────────────────────────────────────────
@@ -3115,6 +3175,7 @@ fn main() {
             remove_keyframe,
             update_keyframe,
             evaluate_layer,
+            evaluate_layer_params,
             apply_effect,
             set_effect_param,
             toggle_effect,
