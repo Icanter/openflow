@@ -251,6 +251,14 @@ const EXPORT_QUALITY: Record<ExportQuality, { crf: number; preset: string; label
 
 const EXPORT_MIN_SCALE = 0.1;
 const EXPORT_MAX_SCALE = 2.0;
+const EXPORT_MIN_FPS = 1;
+const EXPORT_MAX_FPS = 240;
+
+// "project" keeps the composition's rate; the numeric choices are common
+// delivery rates, and "custom" reads a free-form input. Only the value is
+// persisted — the project's own fps is never modified.
+const EXPORT_FPS_CHOICES = ["project", "24", "25", "30", "50", "60", "custom"] as const;
+type ExportFpsChoice = (typeof EXPORT_FPS_CHOICES)[number];
 
 function readStoredExportScale(): number {
   const raw = window.localStorage.getItem("openflow.exportScale");
@@ -269,6 +277,48 @@ function readStoredExportQuality(): ExportQuality {
 
 function readStoredExportAudio(): boolean {
   return window.localStorage.getItem("openflow.exportAudio") !== "false";
+}
+
+function readStoredExportFps(): ExportFpsChoice {
+  const raw = window.localStorage.getItem("openflow.exportFps");
+  return raw !== null && (EXPORT_FPS_CHOICES as readonly string[]).includes(raw)
+    ? (raw as ExportFpsChoice)
+    : "project";
+}
+
+function readStoredExportFpsCustom(): string {
+  return window.localStorage.getItem("openflow.exportFpsCustom") ?? "";
+}
+
+/** Resolve the fps select into a concrete rate, falling back to the project. */
+function resolveExportFps(
+  choice: ExportFpsChoice,
+  custom: string,
+  projectFps: number
+): number {
+  const fallback = Number.isFinite(projectFps)
+    ? Math.min(EXPORT_MAX_FPS, Math.max(EXPORT_MIN_FPS, projectFps))
+    : 30;
+  if (choice === "project") return fallback;
+  const parsed = Number(choice === "custom" ? custom : choice);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(EXPORT_MAX_FPS, Math.max(EXPORT_MIN_FPS, parsed));
+}
+
+/** Swap a path's extension (or append one), leaving directories untouched. */
+function replaceExtension(path: string, extension: string): string {
+  const trimmed = path.trim();
+  if (!trimmed) return path;
+  const slash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  const dot = trimmed.lastIndexOf(".");
+  if (dot > slash) return `${trimmed.slice(0, dot)}.${extension}`;
+  return `${trimmed}.${extension}`;
+}
+
+/** Clamp a typed range value to [0, duration]; invalid text clears the point. */
+function clampRangeSeconds(value: number, duration: number): number | null {
+  if (!Number.isFinite(value)) return null;
+  return Math.min(Math.max(value, 0), Math.max(duration, 0));
 }
 
 interface ExportProgress {
@@ -854,12 +904,19 @@ function App() {
   const [exportScale, setExportScale] = useState(readStoredExportScale);
   const [exportQuality, setExportQuality] = useState<ExportQuality>(readStoredExportQuality);
   const [exportAudio, setExportAudio] = useState(readStoredExportAudio);
+  const [exportAudioOnly, setExportAudioOnly] = useState(false);
+  const [exportFps, setExportFps] = useState<ExportFpsChoice>(readStoredExportFps);
+  const [exportFpsCustom, setExportFpsCustom] = useState(readStoredExportFpsCustom);
   const [exportCodec, setExportCodec] = useState<ExportCodec>(() =>
     window.localStorage.getItem("openflow.exportCodec") === "hevc" ? "hevc" : "h264"
   );
   const [exportBitrate, setExportBitrate] = useState(
     () => window.localStorage.getItem("openflow.exportBitrate") ?? ""
   );
+  // In/out points are session-only on purpose: they are a quick way to mark a
+  // slice for the next export, not part of the saved project.
+  const [rangeStart, setRangeStart] = useState<number | null>(null);
+  const [rangeEnd, setRangeEnd] = useState<number | null>(null);
   const [exportFallback, setExportFallback] = useState("");
   const [exportRunning, setExportRunning] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
@@ -2102,20 +2159,48 @@ function App() {
     window.localStorage.setItem("openflow.exportAudio", String(enabled));
   }, []);
 
+  const chooseExportFps = useCallback((choice: ExportFpsChoice) => {
+    setExportFps(choice);
+    window.localStorage.setItem("openflow.exportFps", choice);
+  }, []);
+
+  const changeExportFpsCustom = useCallback((value: string) => {
+    setExportFpsCustom(value);
+    window.localStorage.setItem("openflow.exportFpsCustom", value);
+  }, []);
+
+  // Audio-only exports are WAV files, so retarget a previously chosen `.mp4`
+  // path instead of writing a RIFF file under a video extension.
+  const toggleExportAudioOnly = useCallback((enabled: boolean) => {
+    setExportAudioOnly(enabled);
+    setExportPath(prev => (prev.trim() ? replaceExtension(prev, enabled ? "wav" : "mp4") : prev));
+  }, []);
+
+  const clearRange = useCallback(() => {
+    setRangeStart(null);
+    setRangeEnd(null);
+  }, []);
+
   // Restore defaults and drop the persisted keys so a reset is not undone by
   // the next session.
   const resetExportSettings = useCallback(() => {
     setExportScale(1);
     setExportQuality("balanced");
     setExportAudio(true);
+    setExportAudioOnly(false);
+    setExportFps("project");
+    setExportFpsCustom("");
     setExportCodec("h264");
     setExportBitrate("");
+    clearRange();
     window.localStorage.removeItem("openflow.exportScale");
     window.localStorage.removeItem("openflow.exportQuality");
     window.localStorage.removeItem("openflow.exportAudio");
+    window.localStorage.removeItem("openflow.exportFps");
+    window.localStorage.removeItem("openflow.exportFpsCustom");
     window.localStorage.removeItem("openflow.exportCodec");
     window.localStorage.removeItem("openflow.exportBitrate");
-  }, []);
+  }, [clearRange]);
 
   // Escape closes the export modal. The capture-phase listener runs before the
   // editor's global shortcuts so Escape does not also clear the layer selection,
@@ -2134,10 +2219,11 @@ function App() {
 
   const pickExportPath = useCallback(async () => {
     if (!project) return;
+    const extension = exportAudioOnly ? "wav" : "mp4";
     try {
       const chosen = await invoke<string | null>("choose_export_path", {
-        kind: "mp4",
-        defaultName: `${project.name || "openflow"}-export.mp4`,
+        kind: extension,
+        defaultName: `${project.name || "openflow"}-export.${extension}`,
       });
       if (chosen) {
         setExportPath(chosen);
@@ -2146,7 +2232,7 @@ function App() {
     } catch (e) {
       setExportError(String(e));
     }
-  }, [project]);
+  }, [project, exportAudioOnly]);
 
   const startExport = useCallback(async () => {
     if (!project || exportRunning) return;
@@ -2157,9 +2243,21 @@ function App() {
 
     const quality = EXPORT_QUALITY[exportQuality];
     const comp = project.composition;
+    const compDuration = Math.max(0, comp.duration);
+    // Resolve the session range against the composition. An empty or inverted
+    // range means "full composition", matching the backend normalization.
+    const requestedStart = rangeStart ?? 0;
+    const requestedEnd = rangeEnd ?? compDuration;
+    const rangeValid = requestedEnd > requestedStart;
+    const exportStart = rangeValid ? Math.max(0, requestedStart) : 0;
+    const exportEnd = rangeValid ? Math.min(compDuration, requestedEnd) : compDuration;
+    const exportFpsValue = resolveExportFps(exportFps, exportFpsCustom, comp.fps);
     const width = Math.round(comp.width * exportScale);
     const height = Math.round(comp.height * exportScale);
-    const frames = Math.max(1, Math.round(comp.duration * comp.fps));
+    const frames = Math.max(
+      1,
+      Math.round((exportEnd - exportStart) * exportFpsValue)
+    );
     const parsedBitrate = Number(exportBitrate);
     const bitrateMbps =
       exportBitrate.trim() !== "" && Number.isFinite(parsedBitrate)
@@ -2173,7 +2271,7 @@ function App() {
     setExportProgress({
       frame: 0,
       total: frames,
-      phase: "rendering",
+      phase: exportAudioOnly ? "audio" : "rendering",
       width,
       height,
       output: exportPath,
@@ -2188,6 +2286,10 @@ function App() {
         includeAudio: exportAudio,
         codec: exportCodec,
         bitrateMbps,
+        rangeStart: rangeValid ? exportStart : undefined,
+        rangeEnd: rangeValid ? exportEnd : undefined,
+        fpsOverride: exportFps === "project" ? undefined : exportFpsValue,
+        audioOnly: exportAudioOnly,
       });
       const output = result.output;
       const fallback = result.fallback ?? "";
@@ -2228,7 +2330,7 @@ function App() {
     } finally {
       setExportRunning(false);
     }
-  }, [project, exportRunning, exportPath, exportQuality, exportScale, exportAudio, exportCodec, exportBitrate, flashStatus, pauseBackend]);
+  }, [project, exportRunning, exportPath, exportQuality, exportScale, exportAudio, exportAudioOnly, exportFps, exportFpsCustom, exportCodec, exportBitrate, rangeStart, rangeEnd, flashStatus, pauseBackend]);
 
   const cancelExport = useCallback(() => {
     invoke("cancel_export").catch(console.error);
@@ -2352,10 +2454,30 @@ function App() {
       if (e.code === "Space") { e.preventDefault(); void togglePlay(); }
       if (e.code === "ArrowRight") { e.preventDefault(); stepFrame(1); }
       if (e.code === "ArrowLeft") { e.preventDefault(); stepFrame(-1); }
+      // Mark an export in/out point at the playhead. Pre-comp editing has its
+      // own local time base, so the range only applies to the main timeline.
+      if (!mod && !e.altKey && !e.shiftKey && !activePrecomp) {
+        const key = e.key.toLowerCase();
+        if (key === "i" || key === "o") {
+          e.preventDefault();
+          const time = Math.min(duration, Math.max(0, frameRef.current / fps));
+          const rounded = Math.round(time * 1000) / 1000;
+          if (key === "i") {
+            setRangeStart(rounded);
+            setRangeEnd(prev => (prev !== null && prev <= rounded ? null : prev));
+            flashStatus(`In point set to ${rounded.toFixed(2)}s`);
+          } else {
+            setRangeEnd(rounded);
+            setRangeStart(prev => (prev !== null && prev >= rounded ? null : prev));
+            flashStatus(`Out point set to ${rounded.toFixed(2)}s`);
+          }
+          return;
+        }
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [togglePlay, stepFrame, applyHistory, saveProject, saveProjectAs, openProject, showProjectSettings, showNewProjectModal, exportOpen, fileMenuOpen]);
+  }, [togglePlay, stepFrame, applyHistory, saveProject, saveProjectAs, openProject, showProjectSettings, showNewProjectModal, exportOpen, fileMenuOpen, activePrecomp, duration, fps, flashStatus]);
 
   // Evaluate the primary selected layer from the Rust animation engine
   useEffect(() => {
