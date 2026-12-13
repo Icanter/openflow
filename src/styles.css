@@ -621,6 +621,15 @@ body {
   transform: translateX(-50%);
   pointer-events: none;
 }
+/* Export in/out range shading on the ruler. */
+.range-shade {
+  position: absolute; top: 0; bottom: 0;
+  background: rgba(102, 178, 255, 0.28);
+  border-left: 1px solid rgba(102, 178, 255, 0.85);
+  border-right: 1px solid rgba(102, 178, 255, 0.85);
+  pointer-events: none;
+  z-index: 5;
+}
 .playhead {
   position: absolute; top: 0; bottom: 0;
   width: 2px; background: #ff4444;

@@ -18,6 +18,8 @@ interface LayerAnimation {
   scale: Keyframe<Point>[];
   rotation: Keyframe<number>[];
   opacity: Keyframe<number>[];
+  /** Generic animated params keyed by target: `volume`, `effect:<id>:<param>`. */
+  params?: Record<string, Keyframe<number>[]>;
 }
 // Mirrors `openflow_core::Mask`. Position/size are normalised layer-box
 // coordinates (0..1), feather is in composition pixels.
@@ -58,6 +60,9 @@ interface Layer {
   volume?: number | null;
   muted?: boolean | null;
   solo?: boolean | null;
+  fadeIn?: number | null;
+  fadeOut?: number | null;
+  pan?: number | null;
   speed?: number | null;
   textContent?: string | null;
   fontSize?: number | null;
@@ -148,6 +153,10 @@ interface AudioClipSpec {
   gain: number;
   speed: number;
   sourceDuration: number | null;
+  fadeIn: number;
+  fadeOut: number;
+  pan: number;
+  volumeKeys?: { time: number; value: number }[];
 }
 interface EvaluatedTransform {
   x: number; y: number;
@@ -227,6 +236,8 @@ interface TrimDragState {
   pixelsPerSecond: number;
   compDuration: number;
   moved: boolean;
+  /** Plain drag trims one clip; Alt ripples; Shift+Alt rolls the boundary. */
+  mode: "plain" | "ripple" | "roll";
 }
 
 // Screen-space snap radius. Converted to seconds with the current pixels per
@@ -769,11 +780,13 @@ function formatRulerLabel(seconds: number): string {
 }
 
 function keyframeTimes(layer: Layer): number[] {
+  const paramKeys = Object.values(layer.animation.params ?? {}).flat();
   const all = [
     ...layer.animation.position.map(k => k.time),
     ...layer.animation.scale.map(k => k.time),
     ...layer.animation.rotation.map(k => k.time),
     ...layer.animation.opacity.map(k => k.time),
+    ...paramKeys.map(k => k.time),
   ];
   return [...new Set(all)].sort((a, b) => a - b);
 }
@@ -1243,28 +1256,47 @@ function App() {
         gain: muted || !soloed ? 0 : Math.max(0, Math.min(4, volume)) * master,
         speed,
         sourceDuration: layer.mediaDuration ?? null,
+        fadeIn: Math.max(0, layer.fadeIn ?? 0),
+        fadeOut: Math.max(0, layer.fadeOut ?? 0),
+        pan: Math.max(-1, Math.min(1, layer.pan ?? 0)),
+        volumeKeys: (layer.animation?.params?.volume ?? []).map(k => ({
+          time: k.time,
+          value: k.value,
+        })),
       });
     }
     return clips;
   }, [layers, masterVolume]);
 
-  // Apply volume/mute changes to the running mixer without re-decoding.
+  // Apply volume/mute/fade/pan changes to the running mixer without
+  // re-decoding. `audio_params` keeps the decoded samples and updates the
+  // per-clip coefficients, so live edits stay click-free.
   const sendAudioGains = useCallback((override?: {
     id: string;
     volume?: number;
     muted?: boolean;
   }) => {
     if (!playingRef.current) return;
-    const gains = buildAudioClips(override).map(clip => clip.gain);
-    invoke("audio_gains", { gains }).catch(() => {});
+    const params = buildAudioClips(override).map(clip => ({
+      gain: clip.gain,
+      fadeIn: clip.fadeIn,
+      fadeOut: clip.fadeOut,
+      pan: clip.pan,
+    }));
+    invoke("audio_params", { params }).catch(() => {});
   }, [buildAudioClips]);
 
   // Solo, mute, volume and master changes all change the gain list. Re-send it
   // while playing so the running mixer follows without a re-decode.
   useEffect(() => {
     if (!playingRef.current) return;
-    const gains = buildAudioClips().map(clip => clip.gain);
-    invoke("audio_gains", { gains }).catch(() => {});
+    const params = buildAudioClips().map(clip => ({
+      gain: clip.gain,
+      fadeIn: clip.fadeIn,
+      fadeOut: clip.fadeOut,
+      pan: clip.pan,
+    }));
+    invoke("audio_params", { params }).catch(() => {});
   }, [buildAudioClips]);
 
   // Fetch waveform peaks for every media layer. The backend caches per trim
@@ -2061,7 +2093,14 @@ function App() {
           await invoke("audio_sync", { clips });
           audioSigRef.current = sig;
         } else {
-          await invoke("audio_gains", { gains: clips.map(c => c.gain) });
+          await invoke("audio_params", {
+            params: clips.map(c => ({
+              gain: c.gain,
+              fadeIn: c.fadeIn,
+              fadeOut: c.fadeOut,
+              pan: c.pan,
+            })),
+          });
         }
         // The user may have paused or scrubbed while clips decoded.
         if (!playingRef.current) return;
@@ -3275,6 +3314,13 @@ function App() {
     }
     const body = e.currentTarget.closest(".track-body");
     if (!(body instanceof HTMLElement)) return;
+    // Alt = ripple trim (close the gap), Shift+Alt = roll trim (move the shared
+    // boundary with the neighbouring clip). Plain drag is unchanged.
+    const mode: TrimDragState["mode"] = e.altKey
+      ? e.shiftKey
+        ? "roll"
+        : "ripple"
+      : "plain";
     setSnapGuide(null);
     trimDragRef.current = {
       original: layer,
@@ -3283,6 +3329,7 @@ function App() {
       pixelsPerSecond,
       compDuration: duration,
       moved: false,
+      mode,
     };
     e.currentTarget.setPointerCapture(e.pointerId);
   }, [duration, pixelsPerSecond, flashStatus]);
@@ -3365,6 +3412,21 @@ function App() {
     const { preview, delta } = computeTrimPreview(drag, e.clientX);
     if (!drag.moved || Math.abs(delta) < 1e-4) return;
     try {
+      if (drag.mode === "ripple" || drag.mode === "roll") {
+        // The command re-applies the same clamped delta on the backend and
+        // shifts the neighbours; the plain preview is discarded and the
+        // returned project is authoritative.
+        await invoke<Project>(drag.mode === "ripple" ? "ripple_trim" : "roll_trim", {
+          layerId: drag.original.id,
+          edge: drag.edge,
+          delta,
+        });
+        await refresh();
+        invalidatePreview();
+        audioSigRef.current = "";
+        flashStatus(drag.mode === "ripple" ? "Ripple trimmed" : "Roll trimmed");
+        return;
+      }
       const updated = await invoke<Layer>("update_layer", { layer: preview });
       replaceLayer(updated);
       invalidatePreview();
@@ -3453,6 +3515,7 @@ function App() {
     rippleDeleteSelectedLayers,
     groupSelectedLayers,
     ungroupSelectedLayers,
+    splitSelectedLayers,
     clearLayerSelection,
     showProjectSettings,
     showNewProjectModal,
@@ -3709,11 +3772,15 @@ function App() {
       return;
     }
     try {
-      await Promise.all(
-        (["position", "scale", "rotation", "opacity"] as AnimProperty[]).map(property =>
+      const paramTargets = Object.keys(layer.animation.params ?? {});
+      await Promise.all([
+        ...(["position", "scale", "rotation", "opacity"] as AnimProperty[]).map(property =>
           invoke("remove_keyframe", { layerId: layer.id, property, time })
-        )
-      );
+        ),
+        ...paramTargets.map(property =>
+          invoke("remove_keyframe", { layerId: layer.id, property, time })
+        ),
+      ]);
       await refresh();
     } catch (e) {
       console.error(e);
@@ -3756,6 +3823,50 @@ function App() {
       console.error(e);
     }
   }, [refresh, flashStatus]);
+
+  // ── Generic parameter keyframes (volume, effect params) ────────────────────
+  // The target strings match the Rust convention: `volume`,
+  // `effect:<effectId>:<param>` for project effects applied to this layer, and
+  // `layerEffect:<effectId>:<param>` for effects attached to the layer.
+  const paramTargetFor = useCallback((effectId: string, key: string): string => {
+    return effectScope === "layer"
+      ? `layerEffect:${effectId}:${key}`
+      : `effect:${effectId}:${key}`;
+  }, [effectScope]);
+
+  const paramKeyframesOf = useCallback((layer: Layer, target: string) => {
+    return layer.animation?.params?.[target] ?? [];
+  }, []);
+
+  const toggleParamKeyframe = useCallback(async (layer: Layer, target: string, value: number) => {
+    if (layer.locked) {
+      flashStatus("Layer is locked");
+      return;
+    }
+    const time = currentFrame / fps;
+    const existing = paramKeyframesOf(layer, target).find(
+      k => Math.abs(k.time - time) < 1e-4,
+    );
+    try {
+      if (existing) {
+        await invoke("remove_keyframe", { layerId: layer.id, property: target, time });
+        flashStatus("Keyframe removed");
+      } else {
+        await invoke("add_keyframe", {
+          layerId: layer.id,
+          property: target,
+          time,
+          x: value,
+          easing: "Linear",
+        });
+        flashStatus(`Keyframe @ ${frameToTimecode(currentFrame, fps)}`);
+      }
+      await refresh();
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not update keyframe");
+    }
+  }, [currentFrame, fps, paramKeyframesOf, refresh, flashStatus]);
 
   // ── Effect operations ──────────────────────────────────────────────────────
   const applyEffect = useCallback(async (effectName: string) => {
@@ -4779,6 +4890,25 @@ function App() {
             >
               Ungroup
             </button>
+            <button
+              className="tl-tool"
+              title="Split selected clips (or the clip under the playhead) at the playhead (S)"
+              onClick={() => { void splitSelectedLayers(); }}
+            >
+              Split
+            </button>
+            <button
+              className={`tl-tool ${selectionHasLink ? "on" : ""}`}
+              title={
+                selectionHasLink
+                  ? "Unlink selected layers"
+                  : "Link selected layers so they move, trim and split together"
+              }
+              disabled={selectedLayerIds.length === 0}
+              onClick={toggleSelectedLink}
+            >
+              {selectionHasLink ? "Unlink" : "Link"}
+            </button>
             {selectedLayer?.layerType === "Precomp" && (
               <>
                 <button
@@ -4811,6 +4941,19 @@ function App() {
                   {formatRulerLabel(s)}
                 </span>
               ))}
+              {(rangeStart !== null || rangeEnd !== null) && (
+                <div
+                  className="range-shade"
+                  title="Export in/out range"
+                  style={{
+                    left: timeToPx(rangeStart ?? 0),
+                    width: Math.max(
+                      0,
+                      timeToPx(rangeEnd ?? duration) - timeToPx(rangeStart ?? 0),
+                    ),
+                  }}
+                />
+              )}
               <div
                 className="playhead"
                 style={{ left: timeToPx(currentFrame / fps) }}
@@ -4954,11 +5097,14 @@ function App() {
                         {layer.groupId && (
                           <span className="clip-group-badge" title="Grouped layer">Group</span>
                         )}
+                        {layer.linkGroup && (
+                          <span className="clip-group-badge" title="Linked A/V layer — moves, trims and splits with its partner">Link</span>
+                        )}
                         {!layer.locked && (
                           <>
                             <span
                               className="clip-trim-handle start"
-                              title="Trim layer start"
+                              title="Trim layer start (Alt: ripple, Shift+Alt: roll)"
                               onPointerDown={e => beginTrimDrag(layer, "start", e)}
                               onPointerMove={moveTrimDrag}
                               onPointerUp={e => { void endTrimDrag(e); }}
@@ -4966,7 +5112,7 @@ function App() {
                             />
                             <span
                               className="clip-trim-handle end"
-                              title="Trim layer end"
+                              title="Trim layer end (Alt: ripple, Shift+Alt: roll)"
                               onPointerDown={e => beginTrimDrag(layer, "end", e)}
                               onPointerMove={moveTrimDrag}
                               onPointerUp={e => { void endTrimDrag(e); }}
@@ -5634,6 +5780,18 @@ function App() {
                       <span className="prop-value">
                         {Math.round((selectedLayer.volume ?? 1) * 100)}%
                       </span>
+                      <ParamKeyframeButton
+                        active={paramKeyframesOf(selectedLayer, "volume").some(
+                          k => Math.abs(k.time - currentFrame / fps) < 1e-4,
+                        )}
+                        disabled={selectedLayer.locked}
+                        title="Keyframe volume at playhead"
+                        onClick={() => void toggleParamKeyframe(
+                          selectedLayer,
+                          "volume",
+                          selectedLayer.volume ?? 1,
+                        )}
+                      />
                     </div>
                     <div className="prop-slider-row">
                       <input
@@ -5648,6 +5806,69 @@ function App() {
                           const volume = Number(e.target.value);
                           updateLayerField(selectedLayer, { volume }, true);
                           sendAudioGains({ id: selectedLayer.id, volume });
+                        }}
+                      />
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Fade In</span>
+                      <input
+                        type="number"
+                        className="prop-number-input"
+                        min={0}
+                        max={selectedLayer.duration}
+                        step={0.05}
+                        value={round(selectedLayer.fadeIn ?? 0, 2)}
+                        disabled={selectedLayer.locked}
+                        onChange={e => {
+                          const fadeIn = Math.max(0, Number(e.target.value) || 0);
+                          updateLayerField(selectedLayer, { fadeIn }, true);
+                          sendAudioGains({ id: selectedLayer.id });
+                        }}
+                      />
+                      <span className="prop-unit">s</span>
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Fade Out</span>
+                      <input
+                        type="number"
+                        className="prop-number-input"
+                        min={0}
+                        max={selectedLayer.duration}
+                        step={0.05}
+                        value={round(selectedLayer.fadeOut ?? 0, 2)}
+                        disabled={selectedLayer.locked}
+                        onChange={e => {
+                          const fadeOut = Math.max(0, Number(e.target.value) || 0);
+                          updateLayerField(selectedLayer, { fadeOut }, true);
+                          sendAudioGains({ id: selectedLayer.id });
+                        }}
+                      />
+                      <span className="prop-unit">s</span>
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Pan</span>
+                      <span className="prop-value">
+                        {(() => {
+                          const pan = Math.max(-1, Math.min(1, selectedLayer.pan ?? 0));
+                          if (Math.abs(pan) < 0.01) return "Center";
+                          const pct = Math.round(Math.abs(pan) * 100);
+                          return pan < 0 ? `L ${pct}%` : `R ${pct}%`;
+                        })()}
+                      </span>
+                    </div>
+                    <div className="prop-slider-row">
+                      <input
+                        type="range"
+                        className="export-slider"
+                        min={-1}
+                        max={1}
+                        step={0.01}
+                        value={selectedLayer.pan ?? 0}
+                        disabled={selectedLayer.locked}
+                        onChange={e => {
+                          const pan = Number(e.target.value);
+                          updateLayerField(selectedLayer, { pan }, true);
+                          sendAudioGains({ id: selectedLayer.id });
                         }}
                       />
                     </div>
@@ -5866,6 +6087,21 @@ function App() {
                                   onChange={e => setEffectParam(effect.effectId, param.key, Number(e.target.value))}
                                 />
                                 <span className="ae-param-value">{round(val, 2)}</span>
+                                {selectedLayer && (
+                                  <ParamKeyframeButton
+                                    active={paramKeyframesOf(
+                                      selectedLayer,
+                                      paramTargetFor(effect.effectId, param.key),
+                                    ).some(k => Math.abs(k.time - currentFrame / fps) < 1e-4)}
+                                    disabled={!!selectedLayer.locked}
+                                    title={`Keyframe ${param.label} at playhead`}
+                                    onClick={() => void toggleParamKeyframe(
+                                      selectedLayer,
+                                      paramTargetFor(effect.effectId, param.key),
+                                      val,
+                                    )}
+                                  />
+                                )}
                               </div>
                             );
                           })}
@@ -6000,7 +6236,7 @@ function App() {
         <div className="modal-overlay" onClick={() => { if (!exportRunning) setExportOpen(false); }}>
           <div className="modal export-modal" onClick={e => e.stopPropagation()}>
             <div className="modal-header">
-              <span>Export Video</span>
+              <span>{exportAudioOnly ? "Export Audio" : "Export Video"}</span>
               <button className="modal-close" onClick={() => { if (!exportRunning) setExportOpen(false); }}>×</button>
             </div>
             <div className="modal-body">
@@ -6091,9 +6327,99 @@ function App() {
                     type="checkbox"
                     checked={exportAudio}
                     onChange={e => toggleExportAudio(e.target.checked)}
+                    disabled={exportAudioOnly}
                   />
                   Include audio (AAC stereo)
                 </label>
+              </div>
+
+              <div className="export-field">
+                <label className="export-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={exportAudioOnly}
+                    disabled={exportRunning}
+                    onChange={e => toggleExportAudioOnly(e.target.checked)}
+                  />
+                  Audio only (16-bit PCM .wav)
+                </label>
+              </div>
+
+              {!exportAudioOnly && (
+                <div className="export-field">
+                  <label>Frame rate</label>
+                  <div className="export-path-row">
+                    <select
+                      className="prop-select"
+                      value={exportFps}
+                      disabled={exportRunning}
+                      onChange={e => chooseExportFps(e.target.value as ExportFpsChoice)}
+                      title="Exports at this rate without changing the project fps"
+                    >
+                      <option value="project">Project ({round(project.composition.fps, 2)} fps)</option>
+                      <option value="24">24 fps</option>
+                      <option value="25">25 fps</option>
+                      <option value="30">30 fps</option>
+                      <option value="50">50 fps</option>
+                      <option value="60">60 fps</option>
+                      <option value="custom">Custom…</option>
+                    </select>
+                    {exportFps === "custom" && (
+                      <input
+                        className="export-path-input"
+                        type="number"
+                        min={EXPORT_MIN_FPS}
+                        max={EXPORT_MAX_FPS}
+                        step={0.01}
+                        placeholder="fps"
+                        value={exportFpsCustom}
+                        disabled={exportRunning}
+                        onChange={e => changeExportFpsCustom(e.target.value)}
+                      />
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="export-field">
+                <label>
+                  Export range
+                  {rangeStart !== null || rangeEnd !== null
+                    ? `: ${round(rangeStart ?? 0, 2)}s – ${round(rangeEnd ?? project.composition.duration, 2)}s`
+                    : " (full composition)"}
+                </label>
+                <div className="export-path-row">
+                  <input
+                    className="export-path-input"
+                    type="number"
+                    min={0}
+                    max={project.composition.duration}
+                    step={0.01}
+                    placeholder="In"
+                    value={rangeStart ?? ""}
+                    disabled={exportRunning}
+                    onChange={e => setRangeStart(clampRangeSeconds(Number(e.target.value), project.composition.duration))}
+                  />
+                  <input
+                    className="export-path-input"
+                    type="number"
+                    min={0}
+                    max={project.composition.duration}
+                    step={0.01}
+                    placeholder="Out"
+                    value={rangeEnd ?? ""}
+                    disabled={exportRunning}
+                    onChange={e => setRangeEnd(clampRangeSeconds(Number(e.target.value), project.composition.duration))}
+                  />
+                  <button
+                    className="btn-secondary btn-sm"
+                    disabled={exportRunning || (rangeStart === null && rangeEnd === null)}
+                    onClick={clearRange}
+                  >
+                    Clear
+                  </button>
+                </div>
+                <div className="export-estimate">Press I / O on the timeline to set in / out at the playhead.</div>
               </div>
 
               <div className="export-remembered">Settings are remembered for the next export</div>
@@ -6156,7 +6482,7 @@ function App() {
                 <button className="btn-danger" onClick={cancelExport}>Cancel</button>
               ) : (
                 <button className="btn-primary" onClick={startExport} disabled={!exportPath.trim()}>
-                  Export MP4
+                  {exportAudioOnly ? "Export WAV" : "Export MP4"}
                 </button>
               )}
             </div>
@@ -6168,6 +6494,31 @@ function App() {
 }
 
 // ─── Sub-components ──────────────────────────────────────────────────────────
+// Small diamond toggle used next to numeric effect sliders and the layer volume
+// slider. Mirrors the transform keyframe button (`kf-btn`).
+function ParamKeyframeButton({
+  active,
+  disabled,
+  title,
+  onClick,
+}: {
+  active: boolean;
+  disabled?: boolean;
+  title: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      className={`kf-btn ${active ? "has-kf" : ""}`}
+      title={disabled ? "Layer is locked" : title}
+      disabled={disabled}
+      onClick={onClick}
+    >
+      ◆
+    </button>
+  );
+}
+
 function PropertyRow({
   label,
   value,
