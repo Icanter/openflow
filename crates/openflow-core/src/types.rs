@@ -298,6 +298,19 @@ impl TransitionSpec {
             .map(EasingType::from_name)
             .unwrap_or(EasingType::Linear)
     }
+
+    /// True when the compositor renders this spec as a plain alpha fade.
+    ///
+    /// Only alpha fades can dissolve between two overlapping clips: dip-to-black
+    /// and the wipe/iris kinds change colour or coverage and keep their
+    /// single-clip edge-effect behaviour. Unknown kinds render as `fade` in the
+    /// compositor, so they count as a fade here too.
+    pub fn is_fade(&self) -> bool {
+        !matches!(
+            self.kind.trim().to_ascii_lowercase().as_str(),
+            "diptoblack" | "wipeleft" | "wiperight" | "wipeup" | "wipedown" | "iris"
+        )
+    }
 }
 
 /// Which edge of a clip a transition belongs to.
@@ -374,6 +387,40 @@ pub fn pan_gains(pan: f64) -> (f64, f64) {
         (1.0, 1.0 + pan)
     } else {
         (1.0 - pan, 1.0)
+    }
+}
+
+/// Tolerance used when comparing timeline times, in seconds.
+pub const TIMELINE_EPSILON: f64 = 1e-6;
+
+/// Length of the overlap between two half-open timeline windows.
+///
+/// Non-finite inputs collapse to zero so a corrupt project can never produce a
+/// NaN overlap. Touching windows (one ends exactly where the other starts) have
+/// an overlap of `0.0`.
+pub fn timeline_overlap(a_start: f64, a_end: f64, b_start: f64, b_end: f64) -> f64 {
+    if ![a_start, a_end, b_start, b_end]
+        .iter()
+        .all(|value| value.is_finite())
+    {
+        return 0.0;
+    }
+    (a_end.min(b_end) - a_start.max(b_start)).max(0.0)
+}
+
+/// Alpha coverage for a cross-dissolve at `progress` of the fade edge.
+///
+/// The compositor multiplies the incoming (or outgoing) layer's alpha by this
+/// value. When another clip is already in the backdrop, the uncovered part of
+/// that clip shows through, which is exactly a linear cross-dissolve. Without a
+/// partner the same ramp fades to the composition background, which is the
+/// historical single-clip behaviour. Kept pure so the alpha decision can be
+/// tested without a GPU; non-finite progress fades from nothing.
+pub fn cross_dissolve_coverage(progress: f64) -> f64 {
+    if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -577,6 +624,31 @@ impl Layer {
         transition_progress(elapsed, self.duration, spec, edge)
     }
 
+    /// End of this layer's timeline window (exclusive).
+    pub fn timeline_end(&self) -> f64 {
+        self.start_time + self.duration.max(0.0)
+    }
+
+    /// True for layer types the compositor draws as picture content.
+    ///
+    /// Audio and null layers are skipped: they can never be the visible
+    /// backdrop of a dissolve.
+    pub fn is_visual(&self) -> bool {
+        matches!(
+            self.layer_type,
+            LayerType::Video
+                | LayerType::Image
+                | LayerType::Text
+                | LayerType::Shape
+                | LayerType::Precomp
+        )
+    }
+
+    /// True when the layer participates in rendering at all.
+    pub fn is_drawable(&self) -> bool {
+        self.enabled && self.visible
+    }
+
     /// Frames covered by this layer at the given fps.
     pub fn frame_span(&self, fps: f64) -> (f64, f64) {
         (self.start_time * fps, (self.start_time + self.duration) * fps)
@@ -770,6 +842,62 @@ impl Layer {
             None => (offset, duration),
         }
     }
+}
+
+/// Pick the clip that a fade edge dissolves into, if any.
+///
+/// `below` is the slice of layers the compositor draws *before* `layer`, i.e.
+/// the layers behind it in z-order. The dissolve is deliberately restricted to
+/// clips that are already in the composited backdrop:
+///
+/// 1. Only enabled, visible visual layers qualify.
+/// 2. The edited layer's spec on `edge` must be an alpha [`fade`](TransitionSpec::is_fade).
+///    All other kinds keep their single-clip edge effect.
+/// 3. The candidate must cover the transitioned edge instant and overlap the
+///    edited clip by a positive amount on that side:
+///    * in edge: `candidate.start <= layer.start < candidate.end`;
+///    * out edge: `candidate.start < layer.end <= candidate.end`.
+/// 4. The nearest candidate wins (the front-most matching layer in `below`).
+///
+/// Because only lower layers are considered, a dissolve can only brighten a
+/// clip that is *above* the partner. This is the two-clip case: the later clip
+/// fades in over the continuing lower clip. A fade on a lower clip that is
+/// completely covered by an opaque upper clip cannot be seen through that clip,
+/// and no z-order change is attempted here.
+pub fn dissolve_partner<'a>(
+    layer: &Layer,
+    edge: TransitionEdge,
+    below: &'a [Layer],
+) -> Option<&'a Layer> {
+    let spec = match edge {
+        TransitionEdge::In => layer.transition_in.as_ref(),
+        TransitionEdge::Out => layer.transition_out.as_ref(),
+    }?;
+    if !spec.is_fade() {
+        return None;
+    }
+    let instant = match edge {
+        TransitionEdge::In => layer.start_time,
+        TransitionEdge::Out => layer.timeline_end(),
+    };
+    below.iter().rev().find(|candidate| {
+        if candidate.id == layer.id || !candidate.is_drawable() || !candidate.is_visual() {
+            return false;
+        }
+        let start = candidate.start_time;
+        let end = candidate.timeline_end();
+        if end - start <= TIMELINE_EPSILON {
+            return false;
+        }
+        match edge {
+            TransitionEdge::In => {
+                start <= instant + TIMELINE_EPSILON && end > instant + TIMELINE_EPSILON
+            }
+            TransitionEdge::Out => {
+                start < instant - TIMELINE_EPSILON && end >= instant - TIMELINE_EPSILON
+            }
+        }
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1285,6 +1413,96 @@ mod tests {
         assert_eq!(layer.transition_progress(3.0, TransitionEdge::Out), 1.0);
         assert_eq!(layer.transition_progress(4.0, TransitionEdge::Out), 0.5);
         assert_eq!(layer.transition_progress(5.0, TransitionEdge::Out), 0.0);
+    }
+
+    fn fade_spec(kind: &str) -> TransitionSpec {
+        TransitionSpec {
+            kind: kind.to_string(),
+            duration: 1.0,
+            easing: None,
+        }
+    }
+
+    fn visual(start: f64, duration: f64) -> Layer {
+        let mut layer = Layer::new("Visual", LayerType::Video);
+        layer.start_time = start;
+        layer.duration = duration;
+        layer
+    }
+
+    #[test]
+    fn dissolve_partner_needs_a_fade_and_a_covering_lower_clip() {
+        // The incoming clip starts at 4.0; the lower clip covers 0.0..6.0.
+        let lower = visual(0.0, 6.0);
+        let mut incoming = visual(4.0, 4.0);
+        incoming.transition_in = Some(fade_spec("fade"));
+
+        let partner = dissolve_partner(&incoming, TransitionEdge::In, &[lower.clone()]);
+        assert_eq!(partner.map(|layer| layer.id), Some(lower.id));
+
+        // Wipes and dip-to-black stay single-clip effects.
+        incoming.transition_in = Some(fade_spec("dipToBlack"));
+        assert!(dissolve_partner(&incoming, TransitionEdge::In, &[lower.clone()]).is_none());
+        incoming.transition_in = Some(fade_spec("wipeLeft"));
+        assert!(dissolve_partner(&incoming, TransitionEdge::In, &[lower.clone()]).is_none());
+
+        // A lower clip that ends before the incoming start does not overlap.
+        let early = visual(0.0, 3.9);
+        incoming.transition_in = Some(fade_spec("fade"));
+        assert!(dissolve_partner(&incoming, TransitionEdge::In, &[early]).is_none());
+
+        // A clip that starts later is not in the backdrop.
+        let late = visual(4.5, 2.0);
+        assert!(dissolve_partner(&incoming, TransitionEdge::In, &[late]).is_none());
+
+        // Disabled and non-visual lower layers are ignored.
+        let mut disabled = lower.clone();
+        disabled.enabled = false;
+        assert!(dissolve_partner(&incoming, TransitionEdge::In, &[disabled]).is_none());
+        let mut audio = lower.clone();
+        audio.layer_type = LayerType::Audio;
+        assert!(dissolve_partner(&incoming, TransitionEdge::In, &[audio]).is_none());
+
+        // The nearest (front-most) candidate wins.
+        let far = visual(0.0, 10.0);
+        let near = visual(3.0, 3.0);
+        let partner = dissolve_partner(&incoming, TransitionEdge::In, &[far, near.clone()]);
+        assert_eq!(partner.map(|layer| layer.id), Some(near.id));
+    }
+
+    #[test]
+    fn dissolve_partner_for_the_out_edge_mirrors_the_in_edge() {
+        // The outgoing clip is 1.0..5.0 and fades out at its end. The lower clip
+        // must cover the out instant.
+        let mut outgoing = visual(1.0, 4.0);
+        outgoing.transition_out = Some(fade_spec("fade"));
+        let lower = visual(0.0, 6.0);
+        assert!(dissolve_partner(&outgoing, TransitionEdge::Out, &[lower]).is_some());
+
+        // A lower clip that only covers the start of the outgoing clip is not a
+        // dissolve partner for the out edge.
+        let short = visual(0.0, 2.5);
+        assert!(dissolve_partner(&outgoing, TransitionEdge::Out, &[short]).is_none());
+    }
+
+    #[test]
+    fn cross_dissolve_coverage_is_a_clamped_alpha_ramp() {
+        assert_eq!(cross_dissolve_coverage(0.0), 0.0);
+        assert_eq!(cross_dissolve_coverage(0.25), 0.25);
+        assert_eq!(cross_dissolve_coverage(1.0), 1.0);
+        assert_eq!(cross_dissolve_coverage(-3.0), 0.0);
+        assert_eq!(cross_dissolve_coverage(9.0), 1.0);
+        // Non-finite values fade from nothing instead of producing NaN alpha.
+        assert_eq!(cross_dissolve_coverage(f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn timeline_overlap_is_clamped_and_finite_safe() {
+        assert_eq!(timeline_overlap(0.0, 3.0, 2.0, 5.0), 1.0);
+        assert_eq!(timeline_overlap(0.0, 3.0, 3.0, 5.0), 0.0);
+        assert_eq!(timeline_overlap(0.0, 3.0, 4.0, 5.0), 0.0);
+        assert_eq!(timeline_overlap(0.0, 3.0, 1.0, 2.0), 1.0);
+        assert_eq!(timeline_overlap(f64::NAN, 3.0, 0.0, 2.0), 0.0);
     }
 
     #[test]
