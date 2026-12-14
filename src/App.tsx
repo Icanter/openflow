@@ -574,10 +574,25 @@ const IconLink = ({ broken = false }: { broken?: boolean }) => (
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 const EFFECT_PRESETS = [
-  "Gaussian Blur", "Chromatic Aberration", "Color Balance", "Levels",
-  "Curves", "Noise", "Sharpen", "Distort",
-  "Depth of Field", "Lens Flare", "Glow", "Bloom",
-  "Pixelate", "Tilt Shift", "Fish Eye", "Warp",
+  // ── Blur & sharpness ──
+  "Gaussian Blur", "Motion Blur", "Radial Blur",
+  // ── Colour ──
+  "Brightness-Contrast", "Color Balance", "Levels", "Curves",
+  "Saturation", "Vibrance", "Hue Rotate", "Temperature",
+  "Exposure", "Grayscale", "Sepia", "Invert",
+  "Posterize", "Solarize", "Color Phase",
+  // ── Stylise ──
+  "Noise", "Film Grain", "Sharpen", "Pixelate", "Mosaic",
+  "Edge Detect", "Emboss", "Threshold", "Dither",
+  "Halftone", "Scanlines", "CRT", "Glitch",
+  // ── Light & lens ──
+  "Glow", "Bloom", "Lens Flare", "Vignette",
+  // ── Distortion ──
+  "Distort", "Fish Eye", "Warp", "Twirl",
+  "Ripple", "Glass", "Kaleidoscope", "Mirror",
+  // ── Composite ──
+  "Chromatic Aberration", "Depth of Field", "Tilt Shift",
+  "Opacity",
 ];
 
 interface EffectParam {
@@ -653,6 +668,109 @@ const EFFECT_PARAMS: Record<string, EffectParam[]> = {
   warp: [
     { key: "amount", label: "Amount", min: -6, max: 6, step: 0.1, default: 2 },
     { key: "radius", label: "Radius", min: 0.1, max: 1.5, step: 0.01, default: 0.8 },
+  ],
+  // ── Colour adjustments ──
+  saturation: [
+    { key: "amount", label: "Amount", min: -1, max: 2, step: 0.01, default: 0.3 },
+  ],
+  vibrance: [
+    { key: "amount", label: "Amount", min: -1, max: 2, step: 0.01, default: 0.3 },
+  ],
+  hue_rotate: [
+    { key: "angle", label: "Angle", min: 0, max: 360, step: 1, default: 30 },
+  ],
+  temperature: [
+    { key: "temp", label: "Warmth", min: -1, max: 1, step: 0.01, default: 0 },
+  ],
+  posterize: [
+    { key: "levels", label: "Levels", min: 2, max: 32, step: 1, default: 8 },
+  ],
+  invert: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 1 },
+  ],
+  grayscale: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 1 },
+  ],
+  exposure: [
+    { key: "ev", label: "EV", min: -3, max: 3, step: 0.1, default: 0 },
+  ],
+  sepia: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 0.7 },
+  ],
+  solarize: [
+    { key: "threshold", label: "Threshold", min: 0, max: 1, step: 0.01, default: 0.5 },
+  ],
+  color_phase: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 0.5 },
+  ],
+  // ── Stylise ──
+  vignette: [
+    { key: "amount", label: "Darken", min: 0, max: 2, step: 0.01, default: 0.7 },
+    { key: "roundness", label: "Roundness", min: 0, max: 1, step: 0.01, default: 0.5 },
+  ],
+  edge_detect: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 1 },
+  ],
+  emboss: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 0.7 },
+  ],
+  threshold: [
+    { key: "level", label: "Level", min: 0, max: 1, step: 0.01, default: 0.5 },
+  ],
+  halftone: [
+    { key: "dot_size", label: "Dot Size", min: 2, max: 32, step: 0.5, default: 6 },
+    { key: "angle", label: "Angle", min: 0, max: 360, step: 5, default: 45 },
+  ],
+  scanlines: [
+    { key: "thickness", label: "Thickness", min: 1, max: 16, step: 1, default: 2 },
+    { key: "opacity", label: "Opacity", min: 0, max: 1, step: 0.01, default: 0.5 },
+  ],
+  film_grain: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 0.15 },
+    { key: "size", label: "Size", min: 1, max: 8, step: 0.5, default: 2 },
+  ],
+  crt: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 0.5 },
+  ],
+  dither: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 1 },
+  ],
+  // ── Composite / distortion ──
+  motion_blur: [
+    { key: "length", label: "Length", min: 0, max: 128, step: 1, default: 10 },
+    { key: "angle", label: "Angle", min: 0, max: 360, step: 1, default: 0 },
+  ],
+  radial_blur: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 0.3 },
+  ],
+  mirror: [
+    { key: "horizontal", label: "Horizontal", min: 0, max: 1, step: 1, default: 0 },
+    { key: "vertical", label: "Vertical", min: 0, max: 1, step: 1, default: 0 },
+  ],
+  kaleidoscope: [
+    { key: "segments", label: "Segments", min: 2, max: 32, step: 1, default: 8 },
+    { key: "angle", label: "Angle", min: 0, max: 360, step: 1, default: 0 },
+  ],
+  mosaic: [
+    { key: "block_size", label: "Block Size", min: 2, max: 128, step: 1, default: 16 },
+  ],
+  glass: [
+    { key: "strength", label: "Strength", min: 0, max: 32, step: 0.5, default: 6 },
+  ],
+  ripple: [
+    { key: "amplitude", label: "Amplitude", min: 0, max: 64, step: 0.5, default: 8 },
+    { key: "frequency", label: "Frequency", min: 0.5, max: 20, step: 0.5, default: 4 },
+    { key: "phase", label: "Phase", min: 0, max: 360, step: 1, default: 0 },
+  ],
+  twirl: [
+    { key: "amount", label: "Amount", min: -4, max: 4, step: 0.1, default: 1 },
+    { key: "radius", label: "Radius", min: 0.1, max: 1.5, step: 0.01, default: 0.6 },
+  ],
+  glitch: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 0.3 },
+  ],
+  opacity: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 1 },
   ],
 };
 

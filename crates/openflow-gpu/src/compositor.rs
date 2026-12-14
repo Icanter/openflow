@@ -2182,6 +2182,107 @@ fn apply_effect_pass_with(
                 get("radius", 0.8),
             );
         }
+        // ── Colour adjustments ──
+        "saturation" => apply_saturation(buf, get("amount", 0.3)),
+        "vibrance" => apply_vibrance(buf, get("amount", 0.3)),
+        "hue_rotate" => apply_hue_rotate(buf, get("angle", 30.0)),
+        "temperature" => apply_temperature(buf, get("temp", 0.0)),
+        "posterize" => apply_posterize(buf, get("levels", 8.0)),
+        "invert" => apply_invert(buf, get("amount", 1.0)),
+        "grayscale" => apply_grayscale(buf, get("amount", 1.0)),
+        "exposure" => apply_exposure(buf, get("ev", 0.0)),
+        "sepia" => apply_sepia(buf, get("amount", 0.7)),
+        "solarize" => apply_solarize(buf, get("threshold", 0.5)),
+        "color_phase" => apply_color_phase(buf, get("amount", 0.5)),
+        // ── Stylise ──
+        "vignette" => apply_vignette(
+            buf,
+            w,
+            h,
+            get("amount", 0.7),
+            get("roundness", 0.5),
+        ),
+        "edge_detect" => apply_edge_detect(buf, w, h, get("amount", 1.0)),
+        "emboss" => apply_emboss(buf, w, h, get("amount", 0.7)),
+        "threshold" => apply_threshold(buf, get("level", 0.5)),
+        "halftone" => apply_halftone(
+            buf,
+            w,
+            h,
+            get("dot_size", 6.0),
+            get("angle", 45.0),
+        ),
+        "scanlines" => apply_scanlines(
+            buf,
+            w,
+            h,
+            get("thickness", 2.0),
+            get("opacity", 0.5),
+        ),
+        "film_grain" => apply_film_grain(
+            buf,
+            w,
+            h,
+            get("amount", 0.15),
+            get("size", 2.0),
+            get("seed", 1337.0) as u32,
+        ),
+        "crt" => apply_crt(buf, w, h, get("amount", 0.5)),
+        "dither" => apply_dither(buf, w, h, get("amount", 1.0)),
+        // ── Composite / distortion ──
+        "motion_blur" => apply_motion_blur(
+            buf,
+            w,
+            h,
+            get("length", 10.0),
+            get("angle", 0.0),
+        ),
+        "radial_blur" => apply_radial_blur(buf, w, h, get("amount", 0.3)),
+        "mirror" => apply_mirror(
+            buf,
+            w,
+            h,
+            get("horizontal", 0.0),
+            get("vertical", 0.0),
+        ),
+        "kaleidoscope" => apply_kaleidoscope(
+            buf,
+            w,
+            h,
+            get("segments", 8.0),
+            get("angle", 0.0),
+        ),
+        "mosaic" => apply_mosaic(buf, w, h, get("block_size", 16.0)),
+        "glass" => apply_glass(
+            buf,
+            w,
+            h,
+            get("strength", 6.0),
+            get("seed", 1337.0) as u32,
+        ),
+        "ripple" => apply_ripple(
+            buf,
+            w,
+            h,
+            get("amplitude", 8.0),
+            get("frequency", 4.0),
+            get("phase", 0.0),
+        ),
+        "twirl" => apply_twirl(
+            buf,
+            w,
+            h,
+            get("amount", 1.0),
+            get("radius", 0.6),
+        ),
+        "glitch" => apply_glitch(
+            buf,
+            w,
+            h,
+            get("amount", 0.3),
+            get("seed", 1337.0) as u32,
+        ),
+        "opacity" => apply_opacity(buf, get("amount", 1.0)),
         // Recognised presets without a software pass yet: stay no-op instead of
         // erroring so the render loop keeps producing frames.
         _ => {}
@@ -2819,6 +2920,779 @@ fn apply_warp(buf: &mut [u8], w: usize, h: usize, amount: f64, radius: f64) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Colour adjustment passes
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// HSL helper: RGB [0..1] → hue, saturation, lightness.
+fn rgb_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    if (max - min).abs() < 1e-9 {
+        return (0.0, 0.0, l);
+    }
+    let d = max - min;
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let h = if max == r {
+        ((g - b) / d) % 6.0
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    } * 60.0;
+    let h = if h < 0.0 { h + 360.0 } else { h };
+    (h, s, l)
+}
+
+/// HSL → RGB helper.
+fn hsl_to_rgb(h: f64, s: f64, l: f64) -> (f64, f64, f64) {
+    if s == 0.0 {
+        return (l, l, l);
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let h = h / 360.0;
+    let tr = (h + 1.0 / 3.0) % 1.0;
+    let tg = h % 1.0;
+    let tb = (h - 1.0 / 3.0).rem_euclid(1.0);
+    fn hue_to_rgb(p: f64, q: f64, t: f64) -> f64 {
+        let t = if t < 0.0 { t + 1.0 } else if t > 1.0 { t - 1.0 } else { t };
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    }
+    (
+        hue_to_rgb(p, q, tr),
+        hue_to_rgb(p, q, tg),
+        hue_to_rgb(p, q, tb),
+    )
+}
+
+fn apply_saturation(buf: &mut [u8], amount: f64) {
+    let amount = amount.clamp(-1.0, 2.0);
+    if amount == 0.0 {
+        return;
+    }
+    for pixel in buf.chunks_exact_mut(4) {
+        let r = pixel[0] as f64 / 255.0;
+        let g = pixel[1] as f64 / 255.0;
+        let b = pixel[2] as f64 / 255.0;
+        let (h, s, l) = rgb_to_hsl(r, g, b);
+        let s2 = if amount > 0.0 {
+            s + amount * (1.0 - s)
+        } else {
+            s * (1.0 + amount)
+        }
+        .clamp(0.0, 1.0);
+        let (r2, g2, b2) = hsl_to_rgb(h, s2, l);
+        pixel[0] = (r2 * 255.0).round().clamp(0.0, 255.0) as u8;
+        pixel[1] = (g2 * 255.0).round().clamp(0.0, 255.0) as u8;
+        pixel[2] = (b2 * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Vibrance: like saturation but protects already-saturated colours (skin tones).
+fn apply_vibrance(buf: &mut [u8], amount: f64) {
+    let amount = amount.clamp(-1.0, 2.0);
+    if amount == 0.0 {
+        return;
+    }
+    for pixel in buf.chunks_exact_mut(4) {
+        let r = pixel[0] as f64 / 255.0;
+        let g = pixel[1] as f64 / 255.0;
+        let b = pixel[2] as f64 / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let avg = (max + min) * 0.5;
+        let s = if avg < 0.5 { (max - min) / (max + min).max(1e-9) } else { (max - min) / (2.0 - max - min).max(1e-9) };
+        let scale = 1.0 + amount * (1.0 - s);
+        let mid = (r + g + b) / 3.0;
+        let r2 = (mid + (r - mid) * scale).clamp(0.0, 1.0);
+        let g2 = (mid + (g - mid) * scale).clamp(0.0, 1.0);
+        let b2 = (mid + (b - mid) * scale).clamp(0.0, 1.0);
+        pixel[0] = (r2 * 255.0).round() as u8;
+        pixel[1] = (g2 * 255.0).round() as u8;
+        pixel[2] = (b2 * 255.0).round() as u8;
+    }
+}
+
+fn apply_hue_rotate(buf: &mut [u8], degrees: f64) {
+    let degrees = degrees.rem_euclid(360.0);
+    if degrees == 0.0 {
+        return;
+    }
+    for pixel in buf.chunks_exact_mut(4) {
+        let r = pixel[0] as f64 / 255.0;
+        let g = pixel[1] as f64 / 255.0;
+        let b = pixel[2] as f64 / 255.0;
+        let (h, s, l) = rgb_to_hsl(r, g, b);
+        let h2 = (h + degrees).rem_euclid(360.0);
+        let (r2, g2, b2) = hsl_to_rgb(h2, s, l);
+        pixel[0] = (r2 * 255.0).round().clamp(0.0, 255.0) as u8;
+        pixel[1] = (g2 * 255.0).round().clamp(0.0, 255.0) as u8;
+        pixel[2] = (b2 * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// White balance / colour temperature. Positive = warmer (more red, less blue).
+fn apply_temperature(buf: &mut [u8], temp: f64) {
+    let temp = temp.clamp(-1.0, 1.0);
+    if temp == 0.0 {
+        return;
+    }
+    let r_scale = 1.0 + temp * 0.5;
+    let b_scale = 1.0 - temp * 0.5;
+    for pixel in buf.chunks_exact_mut(4) {
+        pixel[0] = ((pixel[0] as f64 * r_scale).round().clamp(0.0, 255.0)) as u8;
+        pixel[2] = ((pixel[2] as f64 * b_scale).round().clamp(0.0, 255.0)) as u8;
+    }
+}
+
+fn apply_posterize(buf: &mut [u8], levels: f64) {
+    let levels = levels.round().clamp(2.0, 32.0) as u32;
+    let step = 255.0 / (levels - 1) as f64;
+    for pixel in buf.chunks_exact_mut(4) {
+        for c in 0..3 {
+            let v = pixel[c] as f64 / 255.0;
+            let quantized = (v * (levels - 1) as f64).round() / (levels - 1) as f64;
+            pixel[c] = (quantized * 255.0).round() as u8;
+        }
+    }
+}
+
+fn apply_invert(buf: &mut [u8], amount: f64) {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount == 0.0 {
+        return;
+    }
+    for pixel in buf.chunks_exact_mut(4) {
+        for c in 0..3 {
+            let v = pixel[c] as f64;
+            pixel[c] = (v + (255.0 - v - v) * amount).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+fn apply_grayscale(buf: &mut [u8], amount: f64) {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount == 0.0 {
+        return;
+    }
+    for pixel in buf.chunks_exact_mut(4) {
+        let luma = pixel[0] as f64 * 0.2126 + pixel[1] as f64 * 0.7152 + pixel[2] as f64 * 0.0722;
+        pixel[0] = (pixel[0] as f64 + (luma - pixel[0] as f64) * amount).round().clamp(0.0, 255.0) as u8;
+        pixel[1] = (pixel[1] as f64 + (luma - pixel[1] as f64) * amount).round().clamp(0.0, 255.0) as u8;
+        pixel[2] = (pixel[2] as f64 + (luma - pixel[2] as f64) * amount).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+fn apply_exposure(buf: &mut [u8], ev: f64) {
+    let ev = ev.clamp(-3.0, 3.0);
+    if ev == 0.0 {
+        return;
+    }
+    let scale = 2.0_f64.powf(ev);
+    for pixel in buf.chunks_exact_mut(4) {
+        for c in 0..3 {
+            pixel[c] = ((pixel[c] as f64 * scale).round().clamp(0.0, 255.0)) as u8;
+        }
+    }
+}
+
+fn apply_sepia(buf: &mut [u8], amount: f64) {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount == 0.0 {
+        return;
+    }
+    for pixel in buf.chunks_exact_mut(4) {
+        let r = pixel[0] as f64;
+        let g = pixel[1] as f64;
+        let b = pixel[2] as f64;
+        let r2 = (r * 0.393 + g * 0.769 + b * 0.189).clamp(0.0, 255.0);
+        let g2 = (r * 0.349 + g * 0.686 + b * 0.168).clamp(0.0, 255.0);
+        let b2 = (r * 0.272 + g * 0.534 + b * 0.131).clamp(0.0, 255.0);
+        pixel[0] = (r + (r2 - r) * amount).round().clamp(0.0, 255.0) as u8;
+        pixel[1] = (g + (g2 - g) * amount).round().clamp(0.0, 255.0) as u8;
+        pixel[2] = (b + (b2 - b) * amount).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+fn apply_solarize(buf: &mut [u8], threshold: f64) {
+    let threshold = threshold.clamp(0.0, 1.0);
+    if threshold == 0.0 {
+        return;
+    }
+    let t = threshold * 255.0;
+    for pixel in buf.chunks_exact_mut(4) {
+        for c in 0..3 {
+            let v = pixel[c] as f64;
+            pixel[c] = (if v > t { 255.0 - v } else { v }).round() as u8;
+        }
+    }
+}
+
+/// Shift colour channels relative to each other (RGB split / chromatic aberration).
+fn apply_color_phase(buf: &mut [u8], amount: f64) {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount == 0.0 {
+        return;
+    }
+    for pixel in buf.chunks_exact_mut(4) {
+        let r = pixel[0] as f64 / 255.0;
+        let g = pixel[1] as f64 / 255.0;
+        let b = pixel[2] as f64 / 255.0;
+        let (h, s, l) = rgb_to_hsl(r, g, b);
+        let h2 = (h + amount * 180.0).rem_euclid(360.0);
+        let (r2, g2, b2) = hsl_to_rgb(h2, s, l);
+        pixel[0] = (r2 * 255.0).round().clamp(0.0, 255.0) as u8;
+        pixel[1] = (g2 * 255.0).round().clamp(0.0, 255.0) as u8;
+        pixel[2] = (b2 * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Stylise passes
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn apply_vignette(buf: &mut [u8], w: usize, h: usize, amount: f64, roundness: f64) {
+    let amount = amount.clamp(0.0, 2.0);
+    if amount == 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let cx = (w - 1) as f64 * 0.5;
+    let cy = (h - 1) as f64 * 0.5;
+    let max_r = (cx * cx + cy * cy).sqrt().max(1.0);
+    let roundness = roundness.clamp(0.0, 1.0);
+
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (x as f64 - cx) / max_r;
+            let dy = (y as f64 - cy) / max_r;
+            let d = (dx * dx + dy * dy).sqrt();
+            let falloff = (d - roundness).max(0.0) / (1.0 - roundness).max(0.01);
+            let darken = 1.0 - amount * falloff.clamp(0.0, 1.0);
+            let o = (y * w + x) * 4;
+            for c in 0..3 {
+                buf[o + c] = ((buf[o + c] as f64 * darken).round().clamp(0.0, 255.0)) as u8;
+            }
+        }
+    }
+}
+
+/// Sobel edge detection.
+fn apply_edge_detect(buf: &mut [u8], w: usize, h: usize, amount: f64) {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount == 0.0 || w < 2 || h < 2 {
+        return;
+    }
+    let src = buf.to_vec();
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let gx = [-1, 0, 1, -2, 0, 2, -1, 0, 1];
+            let gy = [-1, -2, -1, 0, 0, 0, 1, 2, 1];
+            let mut mx = 0.0_f64;
+            let mut my = 0.0_f64;
+            for dy in 0..3_i32 {
+                for dx in 0..3_i32 {
+                    let sx = (x as i32 + dx - 1) as usize;
+                    let sy = (y as i32 + dy - 1) as usize;
+                    let o = (sy * w + sx) * 4;
+                    let luma = src[o] as f64 * 0.2126 + src[o + 1] as f64 * 0.7152 + src[o + 2] as f64 * 0.0722;
+                    let idx = (dy * 3 + dx) as usize;
+                    mx += luma * gx[idx] as f64;
+                    my += luma * gy[idx] as f64;
+                }
+            }
+            let mag = (mx * mx + my * my).sqrt().clamp(0.0, 255.0);
+            let o = (y * w + x) * 4;
+            let edge = (mag / 1442.0).clamp(0.0, 1.0);
+            for c in 0..3 {
+                let v = buf[o + c] as f64;
+                buf[o + c] = (v + (255.0 * edge - v) * amount).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Emboss / relief.
+fn apply_emboss(buf: &mut [u8], w: usize, h: usize, amount: f64) {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount == 0.0 || w < 2 || h < 2 {
+        return;
+    }
+    let src = buf.to_vec();
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let tl = {
+                let o = ((y - 1) * w + (x - 1)) * 4;
+                src[o] as f64 * 0.2126 + src[o + 1] as f64 * 0.7152 + src[o + 2] as f64 * 0.0722
+            };
+            let br = {
+                let o = ((y + 1) * w + (x + 1)) * 4;
+                src[o] as f64 * 0.2126 + src[o + 1] as f64 * 0.7152 + src[o + 2] as f64 * 0.0722
+            };
+            let relief = ((tl - br) * 0.5 + 128.0).clamp(0.0, 255.0);
+            let o = (y * w + x) * 4;
+            for c in 0..3 {
+                let v = buf[o + c] as f64;
+                buf[o + c] = (v + (relief - v) * amount).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+fn apply_threshold(buf: &mut [u8], level: f64) {
+    let level = level.clamp(0.0, 1.0);
+    let t = level * 255.0;
+    for pixel in buf.chunks_exact_mut(4) {
+        let luma = pixel[0] as f64 * 0.2126 + pixel[1] as f64 * 0.7152 + pixel[2] as f64 * 0.0722;
+        let v = if luma > t { 255u8 } else { 0u8 };
+        pixel[0] = v;
+        pixel[1] = v;
+        pixel[2] = v;
+    }
+}
+
+/// Halftone dot pattern.
+fn apply_halftone(buf: &mut [u8], w: usize, h: usize, dot_size: f64, angle: f64) {
+    let dot_size = dot_size.clamp(2.0, 32.0);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let angle = angle.to_radians();
+    let (sin, cos) = angle.sin_cos();
+    let src = buf.to_vec();
+    for y in 0..h {
+        for x in 0..w {
+            let rx = x as f64 * cos - y as f64 * sin;
+            let ry = x as f64 * sin + y as f64 * cos;
+            let cx = (rx / dot_size).round() * dot_size;
+            let cy = (ry / dot_size).round() * dot_size;
+            let dx = rx - cx;
+            let dy = ry - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let max_dist = dot_size * 0.5;
+            let o = (y * w + x) * 4;
+            let luma = src[o] as f64 * 0.2126 + src[o + 1] as f64 * 0.7152 + src[o + 2] as f64 * 0.0722;
+            let dot = if dist < max_dist * (1.0 - luma / 255.0) { 0.0_f64 } else { 1.0 };
+            for c in 0..3 {
+                buf[o + c] = ((buf[o + c] as f64 * dot).round().clamp(0.0, 255.0)) as u8;
+            }
+        }
+    }
+}
+
+fn apply_scanlines(buf: &mut [u8], w: usize, h: usize, thickness: f64, opacity: f64) {
+    let thickness = thickness.round().clamp(1.0, 16.0) as usize;
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity == 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    for y in 0..h {
+        if (y / thickness) % 2 == 0 {
+            let row = y * w * 4;
+            for x in 0..w {
+                let o = row + x * 4;
+                for c in 0..3 {
+                    buf[o + c] = ((buf[o + c] as f64 * (1.0 - opacity * 0.5)).round().clamp(0.0, 255.0)) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Higher-quality film grain with configurable block size.
+fn apply_film_grain(buf: &mut [u8], w: usize, h: usize, amount: f64, size: f64, seed: u32) {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount == 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let size = size.clamp(1.0, 8.0);
+    let mut rng = splitmix64(seed as u64);
+    for y in 0..h {
+        for x in 0..w {
+            let gx = (x as f64 / size).floor() as u32;
+            let gy = (y as f64 / size).floor() as u32;
+            let hash = splitmix64(((gy as u64) << 32) | (gx as u64) ^ rng);
+            let grain = ((hash as f64 / u64::MAX as f64) - 0.5) * 2.0 * amount * 128.0;
+            let o = (y * w + x) * 4;
+            for c in 0..3 {
+                buf[o + c] = ((buf[o + c] as f64 + grain).round().clamp(0.0, 255.0)) as u8;
+            }
+        }
+    }
+}
+
+/// Quick splitmix64 PRNG.
+fn splitmix64(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+/// CRT / monitor effect: scanlines + slight chromatic shift + vignette.
+fn apply_crt(buf: &mut [u8], w: usize, h: usize, amount: f64) {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount == 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let src = buf.to_vec();
+    let cx = (w - 1) as f64 * 0.5;
+    let cy = (h - 1) as f64 * 0.5;
+    let max_r = (cx * cx + cy * cy).sqrt().max(1.0);
+    for y in 0..h {
+        let scanline = if y % 2 == 0 { 0.85 } else { 1.0 };
+        for x in 0..w {
+            let dx = (x as f64 - cx) / max_r;
+            let dy = (y as f64 - cy) / max_r;
+            let vignette = 1.0 - amount * 0.4 * (dx * dx + dy * dy).min(1.0);
+            // Slight horizontal chromatic shift on red.
+            let rx = (x as i32 - (amount * 1.5).round() as i32).max(0).min(w as i32 - 1) as usize;
+            let o = (y * w + x) * 4;
+            let ro = (y * w + rx) * 4;
+            let r = src[ro] as f64 * vignette * scanline;
+            let g = src[o + 1] as f64 * vignette * scanline;
+            let b = src[o + 2] as f64 * vignette * scanline;
+            buf[o] = (r + (src[o] as f64 - r) * (1.0 - amount)).round().clamp(0.0, 255.0) as u8;
+            buf[o + 1] = (g + (src[o + 1] as f64 - g) * (1.0 - amount)).round().clamp(0.0, 255.0) as u8;
+            buf[o + 2] = (b + (src[o + 2] as f64 - b) * (1.0 - amount)).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Ordered Bayer dithering to 1 bit per channel.
+fn apply_dither(buf: &mut [u8], w: usize, h: usize, amount: f64) {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount == 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    // 8x8 Bayer matrix, scaled to 0..1.
+    const BAYER: [[f64; 8]; 8] = [
+        [0.0 / 64.0, 32.0 / 64.0, 8.0 / 64.0, 40.0 / 64.0, 2.0 / 64.0, 34.0 / 64.0, 10.0 / 64.0, 42.0 / 64.0],
+        [48.0 / 64.0, 16.0 / 64.0, 56.0 / 64.0, 24.0 / 64.0, 50.0 / 64.0, 18.0 / 64.0, 58.0 / 64.0, 26.0 / 64.0],
+        [12.0 / 64.0, 44.0 / 64.0, 4.0 / 64.0, 36.0 / 64.0, 14.0 / 64.0, 46.0 / 64.0, 6.0 / 64.0, 38.0 / 64.0],
+        [60.0 / 64.0, 28.0 / 64.0, 52.0 / 64.0, 20.0 / 64.0, 62.0 / 64.0, 30.0 / 64.0, 54.0 / 64.0, 22.0 / 64.0],
+        [3.0 / 64.0, 35.0 / 64.0, 11.0 / 64.0, 43.0 / 64.0, 1.0 / 64.0, 33.0 / 64.0, 9.0 / 64.0, 41.0 / 64.0],
+        [51.0 / 64.0, 19.0 / 64.0, 59.0 / 64.0, 27.0 / 64.0, 49.0 / 64.0, 17.0 / 64.0, 57.0 / 64.0, 25.0 / 64.0],
+        [15.0 / 64.0, 47.0 / 64.0, 7.0 / 64.0, 39.0 / 64.0, 13.0 / 64.0, 45.0 / 64.0, 5.0 / 64.0, 37.0 / 64.0],
+        [63.0 / 64.0, 31.0 / 64.0, 55.0 / 64.0, 23.0 / 64.0, 61.0 / 64.0, 29.0 / 64.0, 53.0 / 64.0, 21.0 / 64.0],
+    ];
+    for y in 0..h {
+        for x in 0..w {
+            let o = (y * w + x) * 4;
+            let threshold = BAYER[y % 8][x % 8];
+            for c in 0..3 {
+                let v = buf[o + c] as f64 / 255.0;
+                let dithered = if v > threshold { 1.0 } else { 0.0 };
+                buf[o + c] = ((v + (dithered - v) * amount) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Composite / distortion passes
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Directional motion blur (box blur along an angle).
+fn apply_motion_blur(buf: &mut [u8], w: usize, h: usize, length: f64, angle: f64) {
+    let length = length.round().clamp(0.0, 128.0) as usize;
+    if length == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let angle = angle.to_radians();
+    let (dx, dy) = (angle.cos(), angle.sin());
+    let src = buf.to_vec();
+    let len_f = length as f64;
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = [0.0_f64; 4];
+            let mut count = 0.0_f64;
+            for s in 0..=length {
+                let t = s as f64 / len_f - 0.5;
+                let sx = (x as f64 + dx * t * len_f).round().clamp(0.0, (w - 1) as f64) as usize;
+                let sy = (y as f64 + dy * t * len_f).round().clamp(0.0, (h - 1) as f64) as usize;
+                let o = (sy * w + sx) * 4;
+                for c in 0..4 {
+                    acc[c] += src[o + c] as f64;
+                }
+                count += 1.0;
+            }
+            let o = (y * w + x) * 4;
+            for c in 0..4 {
+                buf[o + c] = (acc[c] / count).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Zoom / radial blur from the centre.
+fn apply_radial_blur(buf: &mut [u8], w: usize, h: usize, amount: f64) {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount == 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let src = buf.to_vec();
+    let cx = (w - 1) as f64 * 0.5;
+    let cy = (h - 1) as f64 * 0.5;
+    let samples = (amount * 16.0).round().clamp(1.0, 16.0) as usize;
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = [0.0_f64; 4];
+            for s in 0..samples {
+                let t = 1.0 + (s as f64 / samples as f64) * amount * 0.5;
+                let sx = (cx + (x as f64 - cx) * t).round().clamp(0.0, (w - 1) as f64) as usize;
+                let sy = (cy + (y as f64 - cy) * t).round().clamp(0.0, (h - 1) as f64) as usize;
+                let o = (sy * w + sx) * 4;
+                for c in 0..4 {
+                    acc[c] += src[o + c] as f64;
+                }
+            }
+            let o = (y * w + x) * 4;
+            for c in 0..4 {
+                buf[o + c] = (acc[c] / samples as f64).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Mirror / flip.
+fn apply_mirror(buf: &mut [u8], w: usize, h: usize, horizontal: f64, vertical: f64) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let h_on = horizontal.round() as i32 != 0;
+    let v_on = vertical.round() as i32 != 0;
+    if !h_on && !v_on {
+        return;
+    }
+    let src = buf.to_vec();
+    for y in 0..h {
+        for x in 0..w {
+            let sx = if h_on { w - 1 - x } else { x };
+            let sy = if v_on { h - 1 - y } else { y };
+            let o = (y * w + x) * 4;
+            let so = (sy * w + sx) * 4;
+            buf[o] = src[so];
+            buf[o + 1] = src[so + 1];
+            buf[o + 2] = src[so + 2];
+            buf[o + 3] = src[so + 3];
+        }
+    }
+}
+
+/// Kaleidoscope: angular repetition around the centre.
+fn apply_kaleidoscope(buf: &mut [u8], w: usize, h: usize, segments: f64, angle: f64) {
+    let segments = segments.round().clamp(2.0, 32.0);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let src = buf.to_vec();
+    let cx = (w - 1) as f64 * 0.5;
+    let cy = (h - 1) as f64 * 0.5;
+    let offset = angle.to_radians();
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let mut a = dy.atan2(dx) - offset;
+            let slice = std::f64::consts::TAU / segments;
+            a = a.rem_euclid(slice * 2.0);
+            if a > slice {
+                a = slice * 2.0 - a;
+            }
+            let r = (dx * dx + dy * dy).sqrt();
+            let sx = (cx + r * (a + offset).cos()).round().clamp(0.0, (w - 1) as f64) as usize;
+            let sy = (cy + r * (a + offset).sin()).round().clamp(0.0, (h - 1) as f64) as usize;
+            let o = (y * w + x) * 4;
+            let so = (sy * w + sx) * 4;
+            for c in 0..4 {
+                buf[o + c] = src[so + c];
+            }
+        }
+    }
+}
+
+/// Mosaic: large coloured blocks with optional glass-like overlay.
+fn apply_mosaic(buf: &mut [u8], w: usize, h: usize, block_size: f64) {
+    let block_size = block_size.round().clamp(2.0, 128.0) as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let src = buf.to_vec();
+    for by in (0..h).step_by(block_size) {
+        for bx in (0..w).step_by(block_size) {
+            let ex = (bx + block_size).min(w);
+            let ey = (by + block_size).min(h);
+            let mut acc = [0u64; 4];
+            let mut count = 0u64;
+            for y in by..ey {
+                for x in bx..ex {
+                    let o = (y * w + x) * 4;
+                    for c in 0..4 {
+                        acc[c] += src[o + c] as u64;
+                    }
+                    count += 1;
+                }
+            }
+            let avg = [
+                (acc[0] / count) as u8,
+                (acc[1] / count) as u8,
+                (acc[2] / count) as u8,
+                (acc[3] / count) as u8,
+            ];
+            for y in by..ey {
+                for x in bx..ex {
+                    let o = (y * w + x) * 4;
+                    buf[o] = avg[0];
+                    buf[o + 1] = avg[1];
+                    buf[o + 2] = avg[2];
+                    buf[o + 3] = avg[3];
+                }
+            }
+        }
+    }
+}
+
+/// Glass / refractive displacement.
+fn apply_glass(buf: &mut [u8], w: usize, h: usize, strength: f64, seed: u32) {
+    let strength = strength.clamp(0.0, 32.0);
+    if strength == 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let src = buf.to_vec();
+    let mut rng = splitmix64(seed as u64);
+    for y in 0..h {
+        for x in 0..w {
+            let nx = splitmix64(rng) as f64 / u64::MAX as f64 - 0.5;
+            rng = splitmix64(rng);
+            let ny = splitmix64(rng) as f64 / u64::MAX as f64 - 0.5;
+            rng = splitmix64(rng);
+            let sx = (x as f64 + nx * strength).round().clamp(0.0, (w - 1) as f64) as usize;
+            let sy = (y as f64 + ny * strength).round().clamp(0.0, (h - 1) as f64) as usize;
+            let o = (y * w + x) * 4;
+            let so = (sy * w + sx) * 4;
+            for c in 0..4 {
+                buf[o + c] = src[so + c];
+            }
+        }
+    }
+}
+
+/// Ripple: concentric sine-wave displacement.
+fn apply_ripple(buf: &mut [u8], w: usize, h: usize, amplitude: f64, frequency: f64, phase: f64) {
+    let amplitude = amplitude.clamp(0.0, 64.0);
+    if amplitude == 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let src = buf.to_vec();
+    let cx = (w - 1) as f64 * 0.5;
+    let cy = (h - 1) as f64 * 0.5;
+    let max_r = (cx * cx + cy * cy).sqrt().max(1.0);
+    let freq = frequency.clamp(0.5, 20.0);
+    let phase = phase.to_radians();
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let r = (dx * dx + dy * dy).sqrt() / max_r;
+            let offset = amplitude * (r * freq * std::f64::consts::TAU + phase).sin();
+            let factor = 1.0 + offset / max_r;
+            let sx = (cx + dx * factor).round().clamp(0.0, (w - 1) as f64) as usize;
+            let sy = (cy + dy * factor).round().clamp(0.0, (h - 1) as f64) as usize;
+            let o = (y * w + x) * 4;
+            let so = (sy * w + sx) * 4;
+            for c in 0..4 {
+                buf[o + c] = src[so + c];
+            }
+        }
+    }
+}
+
+/// Twirl: rotational displacement from centre.
+fn apply_twirl(buf: &mut [u8], w: usize, h: usize, amount: f64, radius: f64) {
+    let amount = amount.clamp(-4.0, 4.0);
+    if amount == 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let src = buf.to_vec();
+    let cx = (w - 1) as f64 * 0.5;
+    let cy = (h - 1) as f64 * 0.5;
+    let max_r = (cx.hypot(cy) * radius.clamp(0.1, 1.5)).max(1.0);
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let r = (dx * dx + dy * dy).sqrt();
+            let inside = (1.0 - r / max_r).max(0.0);
+            let angle = amount * inside * inside;
+            let (sin, cos) = angle.sin_cos();
+            let sx = (cx + dx * cos - dy * sin).round().clamp(0.0, (w - 1) as f64) as usize;
+            let sy = (cy + dx * sin + dy * cos).round().clamp(0.0, (h - 1) as f64) as usize;
+            let o = (y * w + x) * 4;
+            let so = (sy * w + sx) * 4;
+            for c in 0..4 {
+                buf[o + c] = src[so + c];
+            }
+        }
+    }
+}
+
+/// Glitch: horizontal slice displacement with optional RGB split.
+fn apply_glitch(buf: &mut [u8], w: usize, h: usize, amount: f64, seed: u32) {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount == 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let src = buf.to_vec();
+    let mut rng = splitmix64(seed as u64);
+    let slice_height = (4.0 + (1.0 - amount) * 28.0).round().max(1.0) as usize;
+    let max_shift = (amount * w as f64 * 0.3).round() as usize;
+    for y_start in (0..h).step_by(slice_height) {
+        let y_end = (y_start + slice_height).min(h);
+        let shift_x = if amount > 0.0 {
+            rng = splitmix64(rng);
+            (splitmix64(rng) as f64 / u64::MAX as f64 * max_shift as f64 * 2.0 - max_shift as f64).round() as isize
+        } else {
+            0
+        };
+        // RGB split on some slices.
+        let r_shift = if amount > 0.3 && splitmix64(rng) % 3 == 0 { (amount * 3.0).round() as isize } else { 0 };
+        rng = splitmix64(rng);
+        let b_shift = if amount > 0.3 && splitmix64(rng) % 3 == 0 { -(amount * 3.0).round() as isize } else { 0 };
+        rng = splitmix64(rng);
+        for y in y_start..y_end {
+            for x in 0..w {
+                let sx = (x as isize + shift_x).clamp(0, w as isize - 1) as usize;
+                let o = (y * w + x) * 4;
+                let so = (y * w + sx) * 4;
+                buf[o] = src[(y * w + (x as isize + shift_x + r_shift).clamp(0, w as isize - 1) as usize) * 4];
+                buf[o + 1] = src[so + 1];
+                buf[o + 2] = src[(y * w + (x as isize + shift_x + b_shift).clamp(0, w as isize - 1) as usize) * 4 + 2];
+                buf[o + 3] = src[so + 3];
+            }
+        }
+    }
+}
+
+/// Fade the whole frame by multiplying alpha (useful for opacity fades at the
+/// composition level).
+fn apply_opacity(buf: &mut [u8], amount: f64) {
+    let amount = amount.clamp(0.0, 1.0);
+    for pixel in buf.chunks_exact_mut(4) {
+        pixel[3] = ((pixel[3] as f64 * amount).round().clamp(0.0, 255.0)) as u8;
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // PNG encoding (RGBA8, filter 0, zlib/deflate)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -3306,5 +4180,136 @@ mod tests {
         let frame = render_frame_rgba(&project, 0.25, None, 640).expect("render should succeed");
         assert_eq!(frame.width, 48);
         assert_eq!(frame.height, 27);
+    }
+
+    #[test]
+    fn saturation_boost_intensifies_colors() {
+        let mut buf = vec![128u8, 64, 64, 255, 64, 128, 64, 255];
+        apply_saturation(&mut buf, 0.5);
+        // Reddish pixel should get redder, greenish should get greener.
+        assert!(buf[0] > 128);
+        assert!(buf[1] < 64);
+        assert!(buf[4] < 64);
+        assert!(buf[5] > 128);
+    }
+
+    #[test]
+    fn grayscale_at_full_amount_makes_all_channels_equal() {
+        let mut buf = vec![200u8, 100, 50, 255, 30, 60, 90, 255];
+        apply_grayscale(&mut buf, 1.0);
+        assert_eq!(buf[0], buf[1]);
+        assert_eq!(buf[1], buf[2]);
+        assert_eq!(buf[4], buf[5]);
+        assert_eq!(buf[5], buf[6]);
+    }
+
+    #[test]
+    fn invert_full_inverts_colors() {
+        let mut buf = vec![200u8, 100, 50, 255];
+        apply_invert(&mut buf, 1.0);
+        assert_eq!(buf[0], 55);
+        assert_eq!(buf[1], 155);
+        assert_eq!(buf[2], 205);
+        assert_eq!(buf[3], 255);
+    }
+
+    #[test]
+    fn invert_half_does_nothing_to_mid_gray() {
+        let mut buf = vec![128u8, 128, 128, 255];
+        apply_invert(&mut buf, 0.5);
+        assert_eq!(buf[0], 128);
+        assert_eq!(buf[1], 128);
+        assert_eq!(buf[2], 128);
+    }
+
+    #[test]
+    fn exposure_doubles_at_plus_one_ev() {
+        let mut buf = vec![100u8, 50, 200, 255];
+        apply_exposure(&mut buf, 1.0);
+        assert_eq!(buf[0], 200);
+        assert_eq!(buf[1], 100);
+        assert_eq!(buf[3], 255);
+    }
+
+    #[test]
+    fn threshold_makes_black_and_white() {
+        let mut buf = vec![200u8, 200, 200, 255, 50, 50, 50, 255];
+        apply_threshold(&mut buf, 0.5);
+        assert_eq!(buf[0], 255);
+        assert_eq!(buf[4], 0);
+    }
+
+    #[test]
+    fn vignette_darkens_corners_only() {
+        let (w, h) = (32usize, 32usize);
+        let mut buf = vec![128u8; w * h * 4];
+        for pix in buf.chunks_exact_mut(4) {
+            pix[3] = 255;
+        }
+        apply_vignette(&mut buf, w, h, 1.0, 0.3);
+        let centre = ((h / 2) * w + w / 2) * 4;
+        let corner = 0;
+        assert!(buf[centre] >= 125, "centre should stay bright");
+        assert!(buf[corner] < 100, "corner should darken");
+    }
+
+    #[test]
+    fn mirror_horizontal_flips_the_frame() {
+        let (w, h) = (4usize, 2usize);
+        let mut buf = Vec::new();
+        for i in 0..(w * h) {
+            buf.push(i as u8);
+            buf.push(0);
+            buf.push(0);
+            buf.push(255);
+        }
+        apply_mirror(&mut buf, w, h, 1.0, 0.0);
+        // Leftmost pixel should now have the value that was on the right.
+        assert_eq!(buf[0], 3);
+        assert_eq!(buf[4], 2);
+    }
+
+    #[test]
+    fn sepia_tints_toward_warm_brown() {
+        let mut buf = vec![255u8, 255, 255, 255];
+        apply_sepia(&mut buf, 1.0);
+        // Sepia should push red higher than blue.
+        assert!(buf[0] > buf[2]);
+    }
+
+    #[test]
+    fn opacity_fades_alpha() {
+        let mut buf = vec![100u8, 150, 200, 200];
+        apply_opacity(&mut buf, 0.5);
+        assert_eq!(buf[3], 100);
+    }
+
+    #[test]
+    fn posterize_reduces_to_n_levels() {
+        let mut buf = vec![0u8, 64, 128, 255, 192, 255, 255, 255];
+        apply_posterize(&mut buf, 3.0);
+        // 3 levels → only 0, 128, 255 possible.
+        for c in 0..3 {
+            assert!(buf[c] == 0 || buf[c] == 128 || buf[c] == 255);
+        }
+    }
+
+    #[test]
+    fn mosaic_averages_block_colors() {
+        let (w, h) = (4usize, 4usize);
+        let mut buf = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 4;
+                buf[o] = (x + y) as u8;
+                buf[o + 3] = 255;
+            }
+        }
+        apply_mosaic(&mut buf, w, h, 2.0);
+        // Block (0,0)-(1,1) should all have the same value.
+        let v00 = buf[0];
+        assert_eq!(buf[0], buf[4]);
+        assert_eq!(buf[0], buf[1 * 4]);
+        assert_eq!(buf[0], buf[(1 * 4 + 1) * 4]);
     }
 }
