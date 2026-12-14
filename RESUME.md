@@ -780,8 +780,9 @@ Merged on `integration/base3` and validated by CI run 48907216525 (`feab914`).
   these fixes are committed but the workflow has not been re-dispatched.
 
 ### Other known gaps
-- The workbench only lists projects saved/opened through the app; there is no
-  "add folder"/watch mode, and removing an entry forgets it without an undo.
+- The workbench can import a folder and rescan on demand, and removal is
+  undoable, but there is still no filesystem watch: new projects appear only
+  after **Refresh** or the next save/open.
 - DTS support is DTS Core only: 14-bit packed sync words and the DTS-HD/XLL
   extensions are ignored (a Core stream inside DTS-HD still decodes).
 - Preview decode is still per requested frame (decode-ahead + LRU cache, no
@@ -794,14 +795,16 @@ Merged on `integration/base3` and validated by CI run 48907216525 (`feab914`).
 - Pre-comp nested audio is flattened for export and preview mixing; per-comp
   volume keyframes on the pre-comp layer itself apply, but audio inside a
   pre-comp cannot be soloed independently of the main timeline.
-- Audio scrubbing has no edge fade, so bursts can click slightly at buffer
-  boundaries; the cutoff can overshoot by one output buffer.
+- Scrub bursts ramp in/out over 4 ms and playhead jumps crossfade from the last
+  output sample, so scrubbing and looping no longer click. The burst stop can
+  still overshoot by one output buffer, but the tail is enveloped to silence.
 - HEVC export depends on the optional Windows HEVC Video Extensions package;
   without it exports fall back to H.264 (reported in the export dialog).
 - Clip transitions are per-clip edge effects, not linked cross-clip dissolves
   between overlapping clips.
-- Per-layer effects are a full-canvas isolate pass; depth-of-field remains a
-  radial approximation.
+- Per-layer effects run on a bounded crop of the layer's alpha; depth-of-field
+  remains a radial approximation, and the crop is anchored to the layer, so
+  pattern passes are no longer frame-aligned.
 - `openflow-ml` ONNX inference and the wgpu renderer are scaffolds.
 - No code signing; `cargo test` covers library crates plus the app crate's
   workbench index (`openflow-app --lib`), but not the Tauri binary's remaining
@@ -988,6 +991,36 @@ only a fresh `audio_sync` applied them).
 - **Z-order reorder.** `move_layer_order` swaps a layer with its neighbour in
   the same composition list (history-safe, clamps at the edges). UI: Order ▲/▼
   buttons in the Layer section plus `Ctrl+]`/`Ctrl+[`.
+
+### Editing polish batch (2026-12-14)
+- **Workbench folders.** `discover_ofproj` walks a picked folder three levels
+  deep (hidden dirs skipped, 48 files max) and `import_recent_folder` records
+  every readable `.ofproj` it finds. The splash gained **Add folder** and
+  **Refresh** buttons, and **Remove from workbench** now leaves an undo strip:
+  `restore_recent_project` re-reads the file and rebuilds the entry. Watch mode
+  is still not implemented; a rescan is manual.
+- **WAV export layout.** Audio-only exports accept `audio_rate` (44.1/48/96 kHz)
+  and `audio_bits` (16/24) through `export_video`; the dialog persists both. The
+  muxed MP4 track stays 48 kHz AAC because that is what the encoder accepts.
+  `pcm_sample` packs 24-bit little-endian and clamps the extremes so the peak
+  cannot wrap to negative.
+- **Layer effects are bounded.** `apply_layer_effects` measures the alpha
+  bounding box of the layer's isolated buffer; below two thirds of the frame it
+  runs the effect stack on a cropped copy with a 96 px margin and pastes the
+  result back. Big blur stacks on small clips stop scanning millions of
+  transparent pixels, and pattern/centre-anchored passes (pixelate, swirl) now
+  follow the layer instead of the frame origin.
+- **Click-free playhead jumps.** The mixer keeps the last sample pair and
+  crossfades out of it for `SCRUB_RAMP_SECONDS` whenever the playhead jumps
+  (`Scrub`, `Seek` — including loop wraps — and `Play`). Scrub bursts already
+  had a 4 ms rise/fall; this covers the case where a jump interrupts real
+  playback mid-waveform.
+- Tests: `discover_finds_projects_in_subfolders_and_ignores_other_files`,
+  `discover_skips_hidden_folders_and_honours_the_limit`,
+  `wav_rate_and_depth_are_clamped_to_supported_values`,
+  `pcm_sample_packs_little_endian_at_the_requested_depth`,
+  `alpha_bounds_reports_the_visible_rectangle`,
+  `layer_effects_leave_a_transparent_buffer_untouched`.
 
 ### Validation status
 - `tsc --noEmit` and `vite build` pass locally.
