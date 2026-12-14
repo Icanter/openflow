@@ -2055,7 +2055,7 @@ fn add_keyframe(
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
     if project
-        .layer(id)
+        .layer_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?
         .locked
     {
@@ -2063,7 +2063,7 @@ fn add_keyframe(
     }
     record_history(&state, project);
     let layer = project
-        .layer_mut(id)
+        .layer_mut_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
 
     let time = time.max(0.0);
@@ -2118,7 +2118,7 @@ fn remove_keyframe(
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
     if project
-        .layer(id)
+        .layer_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?
         .locked
     {
@@ -2126,7 +2126,7 @@ fn remove_keyframe(
     }
     record_history(&state, project);
     let layer = project
-        .layer_mut(id)
+        .layer_mut_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
 
     match property.to_lowercase().as_str() {
@@ -2167,7 +2167,7 @@ fn move_keyframes(
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
     if project
-        .layer(id)
+        .layer_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?
         .locked
     {
@@ -2176,13 +2176,13 @@ fn move_keyframes(
     let to = to.max(0.0);
     if (to - from).abs() < 1e-5 {
         return project
-            .layer(id)
+            .layer_any(id)
             .cloned()
             .ok_or_else(|| format!("Layer {layer_id} not found"));
     }
     record_history(&state, project);
     let layer = project
-        .layer_mut(id)
+        .layer_mut_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
     move_keyframes_in(&mut layer.animation, from, to);
     let layer = layer.clone();
@@ -2244,7 +2244,7 @@ fn update_keyframe(
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
     if project
-        .layer(id)
+        .layer_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?
         .locked
     {
@@ -2252,7 +2252,7 @@ fn update_keyframe(
     }
     record_history(&state, project);
     let layer = project
-        .layer_mut(id)
+        .layer_mut_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
 
     let found = match property.to_lowercase().as_str() {
@@ -2389,7 +2389,7 @@ fn evaluate_layer(
     let guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_ref().ok_or("No project loaded")?;
     let layer = project
-        .layer(id)
+        .layer_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
 
     // Keyframes are stored in layer-local seconds, the same clock the
