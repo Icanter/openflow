@@ -819,6 +819,21 @@ const MASK_KINDS: { value: string; label: string }[] = [
   { value: "ellipse", label: "Ellipse" },
 ];
 
+const TEXT_ANIM_PRESETS = [
+  { id: "fade_in", label: "Fade In" },
+  { id: "fade_out", label: "Fade Out" },
+  { id: "slide_in_left", label: "Slide Left" },
+  { id: "slide_in_right", label: "Slide Right" },
+  { id: "slide_in_top", label: "Slide Down" },
+  { id: "slide_in_bottom", label: "Slide Up" },
+  { id: "scale_up", label: "Scale Up" },
+  { id: "scale_down", label: "Scale Down" },
+  { id: "bounce_in", label: "Bounce In" },
+  { id: "pop_in", label: "Pop In" },
+  { id: "swing_in", label: "Swing In" },
+  { id: "spin_in", label: "Spin In" },
+];
+
 const DEFAULT_MASK: Mask = {
   enabled: true,
   kind: "rectangle",
@@ -6160,6 +6175,39 @@ function App() {
                           }
                         />
                       </div>
+                    </div>
+                  </div>
+                )}
+
+                {selectedLayer.layerType === "Text" && (
+                  <div className="prop-section">
+                    <div className="prop-section-title">Text Animation</div>
+                    <div className="text-presets-grid">
+                      {TEXT_ANIM_PRESETS.map(preset => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          className="text-preset-btn"
+                          disabled={selectedLayer.locked}
+                          title={selectedLayer.locked ? "Layer is locked" : preset.label}
+                          onClick={async () => {
+                            try {
+                              const updated = await invoke<Layer>("apply_text_preset", {
+                                layerId: selectedLayer.id,
+                                preset: preset.id,
+                              });
+                              replaceLayer(updated);
+                              flashStatus(`Applied ${preset.label}`);
+                              invalidatePreview();
+                            } catch (e) {
+                              console.error(e);
+                              flashStatus("Could not apply preset");
+                            }
+                          }}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
                     </div>
                   </div>
                 )}

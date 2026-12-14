@@ -927,6 +927,22 @@ body {
 .text-bold { font-weight: 700; }
 .text-italic { font-style: italic; }
 .text-narrow-input { width: 58px; }
+.text-presets-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 4px;
+}
+.text-preset-btn {
+  background: #202423;
+  border: 1px solid #2f3532;
+  color: #9aa39f;
+  font-size: 10px;
+  padding: 4px 6px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.text-preset-btn:hover:not(:disabled) { background: #272d2b; color: #eaeaea; }
+.text-preset-btn:disabled { opacity: 0.4; cursor: default; }
 .kf-dot {
   width: 7px; height: 7px;
   background: #00d4aa;

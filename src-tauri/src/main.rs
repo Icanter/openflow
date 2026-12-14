@@ -2246,6 +2246,123 @@ fn move_keyframes_in(
     }
 }
 
+// ── Text animation presets ──────────────────────────────────────────────────
+
+/// Clear all keyframes in a channel and insert new ones from a preset.
+///
+/// Each preset targets position, scale, rotation and/or opacity channels on
+/// the text layer. Existing keyframes on those channels are removed before the
+/// preset keyframes are inserted, so applying a preset is destructive to
+/// whatever was animated before — the undo system provides a safety net.
+#[tauri::command]
+fn apply_text_preset(
+    layer_id: String,
+    preset: String,
+    state: State<AppState>,
+) -> Result<Layer, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    if project
+        .layer_any(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?
+        .locked
+    {
+        return Err("Layer is locked".to_string());
+    }
+    record_history(&state, project);
+    let layer = project
+        .layer_mut_any(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+
+    let anim = &mut layer.animation;
+    let duration = layer.duration.max(0.5);
+    let x = layer.x;
+    let y = layer.y;
+
+    let mk = |time: f64, value: f64, easing: EasingType| Keyframe {
+        time,
+        value,
+        easing,
+    };
+    let mk_pt = |time: f64, vx: f64, vy: f64, easing: EasingType| Keyframe {
+        time,
+        value: Point { x: vx, y: vy },
+        easing,
+    };
+
+    match preset.as_str() {
+        "fade_in" => {
+            anim.opacity.clear();
+            anim.opacity.push(mk(0.0, 0.0, EasingType::Linear));
+            anim.opacity.push(mk(duration.min(1.0), 100.0, EasingType::Linear));
+        }
+        "fade_out" => {
+            anim.opacity.clear();
+            let start = (duration - 1.0).max(0.0);
+            anim.opacity.push(mk(start, 100.0, EasingType::Linear));
+            anim.opacity.push(mk(duration, 0.0, EasingType::Linear));
+        }
+        "slide_in_left" => {
+            anim.position.clear();
+            anim.position.push(mk_pt(0.0, x - 300.0, y, EasingType::EaseOutQuad));
+            anim.position.push(mk_pt(0.5, x, y, EasingType::EaseOutQuad));
+        }
+        "slide_in_right" => {
+            anim.position.clear();
+            anim.position.push(mk_pt(0.0, x + 300.0, y, EasingType::EaseOutQuad));
+            anim.position.push(mk_pt(0.5, x, y, EasingType::EaseOutQuad));
+        }
+        "slide_in_top" => {
+            anim.position.clear();
+            anim.position.push(mk_pt(0.0, x, y - 200.0, EasingType::EaseOutQuad));
+            anim.position.push(mk_pt(0.5, x, y, EasingType::EaseOutQuad));
+        }
+        "slide_in_bottom" => {
+            anim.position.clear();
+            anim.position.push(mk_pt(0.0, x, y + 200.0, EasingType::EaseOutQuad));
+            anim.position.push(mk_pt(0.5, x, y, EasingType::EaseOutQuad));
+        }
+        "scale_up" => {
+            anim.scale.clear();
+            anim.scale.push(mk_pt(0.0, 0.0, 0.0, EasingType::EaseOutBack));
+            anim.scale.push(mk_pt(0.5, 100.0, 100.0, EasingType::EaseOutBack));
+        }
+        "scale_down" => {
+            anim.scale.clear();
+            let start = (duration - 0.5).max(0.0);
+            anim.scale.push(mk_pt(start, 100.0, 100.0, EasingType::EaseInBack));
+            anim.scale.push(mk_pt(duration, 0.0, 0.0, EasingType::EaseInBack));
+        }
+        "bounce_in" => {
+            anim.scale.clear();
+            anim.scale.push(mk_pt(0.0, 0.0, 0.0, EasingType::EaseOutBounce));
+            anim.scale.push(mk_pt(0.6, 100.0, 100.0, EasingType::EaseOutBounce));
+        }
+        "pop_in" => {
+            anim.scale.clear();
+            anim.scale.push(mk_pt(0.0, 0.0, 0.0, EasingType::EaseOutBack));
+            anim.scale.push(mk_pt(0.3, 115.0, 115.0, EasingType::EaseOutBack));
+            anim.scale.push(mk_pt(0.5, 100.0, 100.0, EasingType::EaseOutBack));
+        }
+        "swing_in" => {
+            anim.rotation.clear();
+            anim.rotation.push(mk(0.0, -15.0, EasingType::EaseOutElastic));
+            anim.rotation.push(mk(0.6, 0.0, EasingType::EaseOutElastic));
+        }
+        "spin_in" => {
+            anim.rotation.clear();
+            anim.rotation.push(mk(0.0, 360.0, EasingType::EaseOutCubic));
+            anim.rotation.push(mk(0.7, 0.0, EasingType::EaseOutCubic));
+        }
+        _ => return Err(format!("Unknown text preset: {preset}")),
+    }
+
+    let layer = layer.clone();
+    project.touch();
+    Ok(layer)
+}
+
 /// Edit an existing keyframe in place. `time` identifies the keyframe; `x`/`y`
 /// replace its value, `easing` changes the outgoing interpolation, and
 /// `new_time` moves it (columns are re-sorted afterwards).
@@ -3403,6 +3520,7 @@ fn main() {
             remove_keyframe,
             move_keyframes,
             update_keyframe,
+            apply_text_preset,
             evaluate_layer,
             evaluate_layer_params,
             apply_effect,
