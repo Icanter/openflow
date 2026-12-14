@@ -2137,12 +2137,17 @@ fn apply_effect_pass_with(
             apply_lens_flare(buf, w, h, get("intensity", 0.6), get("radius", 0.35));
         }
         "curves" => {
-            apply_curves(
-                buf,
-                get("shadows", 0.0),
-                get("midtones", 0.0),
-                get("highlights", 0.0),
-            );
+            // Drawn curves live in text parameters; projects saved before the
+            // curve editor only have the three slider values, so fall back to
+            // them when no curve has been stored yet.
+            if !apply_curve_effect(buf, effect) {
+                apply_curves(
+                    buf,
+                    get("shadows", 0.0),
+                    get("midtones", 0.0),
+                    get("highlights", 0.0),
+                );
+            }
         }
         "depth_of_field" => {
             apply_depth_of_field(
@@ -2513,6 +2518,164 @@ fn apply_curves(buf: &mut [u8], shadows: f64, midtones: f64, highlights: f64) {
     }
 }
 
+/// Upper bound on control points accepted from the curve editor. The UI adds
+/// one point per double-click, so this only guards against a hand-edited
+/// project file.
+const MAX_CURVE_POINTS: usize = 32;
+
+/// Parse the `"x,y;x,y;..."` curve format written by the editor.
+///
+/// Points are clamped to the unit square, sorted by x and de-duplicated;
+/// unparseable pairs are skipped. Endpoints are forced to x = 0 and x = 1 so
+/// the LUT always covers the whole input range. `None` means "no usable curve"
+/// rather than "identity", which lets callers tell the two apart.
+fn parse_curve(text: &str) -> Option<Vec<(f64, f64)>> {
+    let mut points: Vec<(f64, f64)> = text
+        .split(';')
+        .filter_map(|pair| {
+            let mut parts = pair.split(',');
+            let x = parts.next()?.trim().parse::<f64>().ok()?;
+            let y = parts.next()?.trim().parse::<f64>().ok()?;
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
+        })
+        .take(MAX_CURVE_POINTS)
+        .collect();
+    if points.len() < 2 {
+        return None;
+    }
+    points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    points.dedup_by(|next, previous| (next.0 - previous.0).abs() < 1e-4);
+    if points.len() < 2 {
+        return None;
+    }
+    let (first_x, first_y) = points[0];
+    if first_x > 0.0 {
+        points.insert(0, (0.0, first_y));
+    }
+    let (last_x, last_y) = *points.last().unwrap();
+    if last_x < 1.0 {
+        points.push((1.0, last_y));
+    }
+    Some(points)
+}
+
+/// Sample a monotone cubic (Fritsch-Carlson) interpolation of `points` into an
+/// 8-bit lookup table.
+///
+/// Monotone interpolation matters here: a plain Catmull-Rom spline overshoots
+/// on steep segments, which shows up as banding or inverted contrast near the
+/// point the user just dragged. Tangents are limited to three times the
+/// smaller neighbouring slope, the standard way to keep the curve monotone
+/// without flattening it into straight segments.
+fn curve_lut(points: &[(f64, f64)]) -> [u8; 256] {
+    let count = points.len();
+    if count < 2 {
+        return std::array::from_fn(|index| index as u8);
+    }
+
+    let mut slopes = vec![0.0f64; count - 1];
+    for index in 0..count - 1 {
+        let width = points[index + 1].0 - points[index].0;
+        slopes[index] = if width > 1e-9 {
+            (points[index + 1].1 - points[index].1) / width
+        } else {
+            0.0
+        };
+    }
+
+    let mut tangents = vec![0.0f64; count];
+    tangents[0] = slopes[0];
+    tangents[count - 1] = slopes[count - 2];
+    for index in 1..count - 1 {
+        let before = slopes[index - 1];
+        let after = slopes[index];
+        let tangent = if before * after <= 0.0 {
+            0.0
+        } else {
+            (before + after) * 0.5
+        };
+        let limit = 3.0 * before.abs().min(after.abs());
+        tangents[index] = tangent.clamp(-limit, limit);
+    }
+
+    let mut lut = [0u8; 256];
+    let mut segment = 0usize;
+    for (index, slot) in lut.iter_mut().enumerate() {
+        let x = index as f64 / 255.0;
+        while segment + 2 < count && x > points[segment + 1].0 {
+            segment += 1;
+        }
+        let (x0, y0) = points[segment];
+        let (x1, y1) = points[segment + 1];
+        let width = (x1 - x0).max(1e-9);
+        let t = ((x - x0) / width).clamp(0.0, 1.0);
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+        let h10 = t3 - 2.0 * t2 + t;
+        let h01 = -2.0 * t3 + 3.0 * t2;
+        let h11 = t3 - t2;
+        let y = h00 * y0
+            + h10 * width * tangents[segment]
+            + h01 * y1
+            + h11 * width * tangents[segment + 1];
+        *slot = (y.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    lut
+}
+
+/// Read and parse one curve parameter from an effect.
+fn curve_text(effect: &ActiveEffect, key: &str) -> Option<Vec<(f64, f64)>> {
+    effect
+        .params
+        .get(key)
+        .and_then(|value| value.as_str())
+        .and_then(parse_curve)
+}
+
+/// Apply the drawn luma/RGB curves if the effect carries any.
+///
+/// The master curve is applied first and each channel curve is composed with
+/// it, so a pixel only goes through one table lookup per channel. Returns
+/// `false` when the effect has no stored curve, which tells the dispatcher to
+/// use the legacy three-slider pass instead.
+fn apply_curve_effect(buf: &mut [u8], effect: &ActiveEffect) -> bool {
+    let master = curve_text(effect, "curve");
+    let channels = [
+        curve_text(effect, "curve_r"),
+        curve_text(effect, "curve_g"),
+        curve_text(effect, "curve_b"),
+    ];
+    if master.is_none() && channels.iter().all(Option::is_none) {
+        return false;
+    }
+
+    let master_lut = master.as_deref().map(curve_lut);
+    let mut luts: [[u8; 256]; 3] = [std::array::from_fn(|index| index as u8); 3];
+    if let Some(master) = &master_lut {
+        luts = [*master, *master, *master];
+    }
+    for (channel, points) in channels.iter().enumerate() {
+        if let Some(points) = points {
+            let lut = curve_lut(points);
+            luts[channel] = match &master_lut {
+                Some(master) => std::array::from_fn(|index| lut[master[index] as usize]),
+                None => lut,
+            };
+        }
+    }
+
+    for pixel in buf.chunks_exact_mut(4) {
+        pixel[0] = luts[0][pixel[0] as usize];
+        pixel[1] = luts[1][pixel[1] as usize];
+        pixel[2] = luts[2][pixel[2] as usize];
+    }
+    true
+}
+
 /// Blend a blurred copy back in based on a per-pixel mix factor.
 fn mix_blurred(buf: &mut [u8], w: usize, h: usize, blurred: &[u8], mix: impl Fn(usize, usize) -> f64) {
     for y in 0..h {
@@ -2832,6 +2995,68 @@ mod tests {
         let mut buf = vec![0u8; 8 * 8 * 4];
         apply_layer_effects(&mut buf, 8, 8, &layer, 0.0);
         assert!(buf.iter().all(|value| *value == 0));
+    }
+
+    #[test]
+    fn parse_curve_sorts_clamps_and_skips_junk() {
+        let points = parse_curve(" 1,1 ; 0.5,0.75; junk; -0.2,2 ").expect("curve should parse");
+        assert_eq!(points.first(), Some(&(0.0, 1.0)));
+        assert_eq!(points.last(), Some(&(1.0, 1.0)));
+        assert!(points.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(parse_curve("0,0").is_none());
+        assert!(parse_curve("not a curve").is_none());
+    }
+
+    #[test]
+    fn identity_curve_maps_every_level_to_itself() {
+        let lut = curve_lut(&[(0.0, 0.0), (1.0, 1.0)]);
+        for index in 0..256 {
+            assert_eq!(lut[index] as usize, index);
+        }
+    }
+
+    #[test]
+    fn curve_lut_is_monotone_and_lifts_the_midpoint() {
+        let lut = curve_lut(&[(0.0, 0.0), (0.5, 0.8), (1.0, 1.0)]);
+        assert!(lut.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(lut[0], 0);
+        assert_eq!(lut[255], 255);
+        assert!(
+            lut[128] > 190,
+            "midpoint should be lifted to ~204, got {}",
+            lut[128]
+        );
+    }
+
+    #[test]
+    fn channel_curves_leave_other_channels_and_alpha_alone() {
+        let mut effect = ActiveEffect {
+            effect_id: "curves".to_string(),
+            params: std::collections::HashMap::new(),
+            enabled: true,
+        };
+        effect.params.insert(
+            "curve_r".to_string(),
+            serde_json::Value::String("0,0;0.5,1;1,1".to_string()),
+        );
+        let mut buf = vec![64u8, 64, 64, 255];
+        assert!(apply_curve_effect(&mut buf, &effect));
+        assert!(buf[0] > 64, "red channel should be lifted");
+        assert_eq!(buf[1], 64);
+        assert_eq!(buf[2], 64);
+        assert_eq!(buf[3], 255);
+    }
+
+    #[test]
+    fn curves_without_stored_text_return_false_for_legacy_fallback() {
+        let effect = ActiveEffect {
+            effect_id: "curves".to_string(),
+            params: std::collections::HashMap::new(),
+            enabled: true,
+        };
+        let mut buf = vec![10u8, 20, 30, 255];
+        assert!(!apply_curve_effect(&mut buf, &effect));
+        assert_eq!(buf, vec![10, 20, 30, 255]);
     }
 
     #[test]

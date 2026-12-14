@@ -2,6 +2,7 @@ import { useState, useCallback, useRef, useEffect } from "react";
 import type {
   ReactNode,
   PointerEvent as ReactPointerEvent,
+  MouseEvent as ReactMouseEvent,
   FocusEvent as ReactFocusEvent,
   KeyboardEvent as ReactKeyboardEvent,
 } from "react";
@@ -634,11 +635,6 @@ const EFFECT_PARAMS: Record<string, EffectParam[]> = {
   lens_flare: [
     { key: "intensity", label: "Intensity", min: 0, max: 2, step: 0.01, default: 0.6 },
     { key: "radius", label: "Radius", min: 0, max: 1, step: 0.01, default: 0.35 },
-  ],
-  curves: [
-    { key: "shadows", label: "Shadows", min: -1, max: 1, step: 0.01, default: 0 },
-    { key: "midtones", label: "Midtones", min: -1, max: 1, step: 0.01, default: 0 },
-    { key: "highlights", label: "Highlights", min: -1, max: 1, step: 0.01, default: 0 },
   ],
   depth_of_field: [
     { key: "amount", label: "Blur", min: 0, max: 64, step: 0.5, default: 8 },
@@ -4508,6 +4504,70 @@ function App() {
     }
   }, [effectScope, selectedLayer, replaceLayer, invalidatePreview, patchActiveLayers]);
 
+  // Text parameters currently carry curve data (`"x,y;x,y;..."`). The write
+  // path mirrors setEffectParam: optimistic local update, then persist.
+  const setEffectTextParam = useCallback(async (effectId: string, key: string, value: string) => {
+    if (effectScope === "layer") {
+      if (!selectedLayer) return;
+      if (selectedLayer.locked) {
+        flashStatus("Layer is locked");
+        return;
+      }
+      const layerId = selectedLayer.id;
+      const patch = (layer: Layer): Layer =>
+        layer.id === layerId
+          ? {
+              ...layer,
+              effects: (layer.effects ?? []).map(e =>
+                e.effectId === effectId
+                  ? { ...e, params: { ...e.params, [key]: value } }
+                  : e
+              ),
+            }
+          : layer;
+      setLayers(prev => prev.map(patch));
+      setProject(p => (p ? patchActiveLayers(p, ls => ls.map(patch)) : p));
+      try {
+        const updated = await invoke<Layer>("set_layer_effect_text_param", {
+          layerId,
+          effectId,
+          key,
+          value,
+        });
+        replaceLayer(updated);
+        invalidatePreview();
+      } catch (e) {
+        console.error(e);
+        flashStatus("Could not update curve");
+      }
+      return;
+    }
+
+    setProject(p => {
+      if (!p) return p;
+      return {
+        ...p,
+        effects: p.effects.map(e =>
+          e.effectId === effectId
+            ? { ...e, params: { ...e.params, [key]: value } }
+            : e
+        ),
+      };
+    });
+    try {
+      const effects = await invoke<ActiveEffect[]>("set_effect_text_param", {
+        effectId,
+        key,
+        value,
+      });
+      invalidatePreview();
+      setProject(p => (p ? { ...p, effects } : p));
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not update curve");
+    }
+  }, [effectScope, selectedLayer, replaceLayer, invalidatePreview, patchActiveLayers, flashStatus]);
+
   // ── Timeline ruler ─────────────────────────────────────────────────────────
   // The ruler and the tracks share the same left origin, so a pointer position
   // converts through the same px → time helper used for clip geometry.
@@ -6645,7 +6705,15 @@ function App() {
                         disabled={effectScope === "layer" && !!selectedLayer?.locked}
                         onClick={() => removeEffect(effect.effectId)}
                       >×</button>
-                      {schema && schema.length > 0 ? (
+                      {effect.effectId === "curves" ? (
+                        <CurveEffectEditor
+                          params={effect.params ?? {}}
+                          disabled={effectScope === "layer" && !!selectedLayer?.locked}
+                          onChange={(key, value) =>
+                            void setEffectTextParam(effect.effectId, key, value)
+                          }
+                        />
+                      ) : schema && schema.length > 0 ? (
                         <div className="ae-params">
                           {schema.map(param => {
                             const val = (effect.params?.[param.key] as number) ?? param.default;
@@ -7133,6 +7201,339 @@ function App() {
 }
 
 // ─── Sub-components ──────────────────────────────────────────────────────────
+// ── Tone curve editor ────────────────────────────────────────────────────────
+// The renderer stores curves as `"x,y;x,y;..."` text parameters (`curve` for
+// luma and `curve_r/g/b` for channels). Points are normalised to 0..1 so the
+// same string works at any composition size.
+type CurvePoint = { x: number; y: number };
+
+const CURVE_CHANNELS = [
+  { key: "curve", label: "RGB", color: "#e6ebe8" },
+  { key: "curve_r", label: "R", color: "#ff7f7f" },
+  { key: "curve_g", label: "G", color: "#6fdd8b" },
+  { key: "curve_b", label: "B", color: "#74a8ff" },
+] as const;
+type CurveChannel = (typeof CURVE_CHANNELS)[number]["key"];
+
+const CURVE_PRESETS: { label: string; points: CurvePoint[] }[] = [
+  { label: "Linear", points: [{ x: 0, y: 0 }, { x: 1, y: 1 }] },
+  {
+    label: "S-Curve",
+    points: [
+      { x: 0, y: 0 },
+      { x: 0.25, y: 0.18 },
+      { x: 0.75, y: 0.82 },
+      { x: 1, y: 1 },
+    ],
+  },
+  { label: "Bright", points: [{ x: 0, y: 0.04 }, { x: 0.5, y: 0.62 }, { x: 1, y: 1 }] },
+  { label: "Faded", points: [{ x: 0, y: 0.12 }, { x: 0.5, y: 0.54 }, { x: 1, y: 0.94 }] },
+];
+
+function curveClamp01(value: number): number {
+  return Math.min(1, Math.max(0, value));
+}
+
+/** Parse `"x,y;..."` into sorted points with forced 0/1 endpoints. */
+function parseCurveText(text: unknown): CurvePoint[] {
+  const parsed: CurvePoint[] = [];
+  if (typeof text === "string") {
+    for (const part of text.split(";")) {
+      const [rawX, rawY] = part.split(",");
+      const x = Number(rawX);
+      const y = Number(rawY);
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        parsed.push({ x: curveClamp01(x), y: curveClamp01(y) });
+      }
+    }
+  }
+  parsed.sort((a, b) => a.x - b.x);
+  const unique: CurvePoint[] = [];
+  for (const point of parsed) {
+    const last = unique[unique.length - 1];
+    if (last && Math.abs(last.x - point.x) < 1e-4) {
+      unique[unique.length - 1] = point;
+    } else {
+      unique.push(point);
+    }
+  }
+  if (unique.length < 2) return [{ x: 0, y: 0 }, { x: 1, y: 1 }];
+  if (unique[0].x > 0) unique.unshift({ x: 0, y: unique[0].y });
+  if (unique[unique.length - 1].x < 1) {
+    unique.push({ x: 1, y: unique[unique.length - 1].y });
+  }
+  return unique;
+}
+
+function formatCurveText(points: CurvePoint[]): string {
+  return points.map(point => `${round(point.x, 4)},${round(point.y, 4)}`).join(";");
+}
+
+/** Master curve for an effect saved before the editor existed: sample the old
+ * shadows/midtones/highlights weights so the drawn line matches the render. */
+function masterCurvePoints(params: Record<string, unknown>): CurvePoint[] {
+  if (typeof params.curve === "string") return parseCurveText(params.curve);
+  const shadows = Number(params.shadows ?? 0);
+  const midtones = Number(params.midtones ?? 0);
+  const highlights = Number(params.highlights ?? 0);
+  const legacy = [shadows, midtones, highlights];
+  if (!legacy.some(value => Number.isFinite(value) && value !== 0)) {
+    return [{ x: 0, y: 0 }, { x: 1, y: 1 }];
+  }
+  return Array.from({ length: 9 }, (_, index) => {
+    const x = index / 8;
+    const y =
+      x +
+      0.5 *
+        (shadows * (1 - x) * (1 - x) +
+          midtones * 4 * x * (1 - x) +
+          highlights * x * x);
+    return { x, y: curveClamp01(y) };
+  });
+}
+
+function curvePointsFor(params: Record<string, unknown>, channel: CurveChannel): CurvePoint[] {
+  return channel === "curve" ? masterCurvePoints(params) : parseCurveText(params[channel]);
+}
+
+/** The renderer's monotone Hermite, sampled for the SVG preview path. */
+function sampleCurve(points: CurvePoint[], steps = 64): CurvePoint[] {
+  if (points.length < 2) return points;
+  const slopes = points.slice(1).map((point, index) => {
+    const width = point.x - points[index].x;
+    return width > 1e-9 ? (point.y - points[index].y) / width : 0;
+  });
+  const tangents = new Array<number>(points.length).fill(0);
+  tangents[0] = slopes[0];
+  tangents[points.length - 1] = slopes[slopes.length - 1];
+  for (let index = 1; index < points.length - 1; index += 1) {
+    const before = slopes[index - 1];
+    const after = slopes[index];
+    const tangent = before * after <= 0 ? 0 : (before + after) / 2;
+    const limit = 3 * Math.min(Math.abs(before), Math.abs(after));
+    tangents[index] = Math.max(-limit, Math.min(limit, tangent));
+  }
+  const samples: CurvePoint[] = [];
+  let segment = 0;
+  for (let step = 0; step <= steps; step += 1) {
+    const x = step / steps;
+    while (segment + 2 < points.length && x > points[segment + 1].x) segment += 1;
+    const a = points[segment];
+    const b = points[segment + 1];
+    const width = Math.max(1e-9, b.x - a.x);
+    const t = curveClamp01((x - a.x) / width);
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const y =
+      (2 * t3 - 3 * t2 + 1) * a.y +
+      (t3 - 2 * t2 + t) * width * tangents[segment] +
+      (-2 * t3 + 3 * t2) * b.y +
+      (t3 - t2) * width * tangents[segment + 1];
+    samples.push({ x, y: curveClamp01(y) });
+  }
+  return samples;
+}
+
+function CurveEffectEditor({
+  params,
+  disabled,
+  onChange,
+}: {
+  params: Record<string, unknown>;
+  disabled: boolean;
+  onChange: (key: string, value: string) => void;
+}) {
+  const [channel, setChannel] = useState<CurveChannel>("curve");
+  const [draft, setDraft] = useState<CurvePoint[] | null>(null);
+  const [dragging, setDragging] = useState<number | null>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
+  const lastSentRef = useRef("");
+  const lastPushRef = useRef(0);
+  const points = draft ?? curvePointsFor(params, channel);
+  const activeChannel = CURVE_CHANNELS.find(entry => entry.key === channel) ?? CURVE_CHANNELS[0];
+
+  // Undo/redo swaps `params` back to an earlier curve. Resync the sent-text
+  // guard so re-drawing the same shape after an undo is not skipped as a
+  // duplicate write.
+  useEffect(() => {
+    lastSentRef.current = `${channel}|${formatCurveText(curvePointsFor(params, channel))}`;
+  }, [params, channel]);
+
+  const push = (next: CurvePoint[]) => {
+    const text = formatCurveText(next);
+    const key = `${channel}|${text}`;
+    if (key === lastSentRef.current) return;
+    lastSentRef.current = key;
+    onChange(channel, text);
+  };
+
+  const localPoint = (event: { clientX: number; clientY: number }) => {
+    const rect = svgRef.current?.getBoundingClientRect();
+    if (!rect || rect.width === 0 || rect.height === 0) return { x: 0, y: 0 };
+    return {
+      x: curveClamp01((event.clientX - rect.left) / rect.width),
+      y: curveClamp01(1 - (event.clientY - rect.top) / rect.height),
+    };
+  };
+
+  const startDrag = (index: number) => (event: ReactPointerEvent<SVGCircleElement>) => {
+    if (disabled || event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    lastSentRef.current = `${channel}|${formatCurveText(points)}`;
+    setDragging(index);
+    setDraft(points.map(point => ({ ...point })));
+  };
+
+  const moveDrag = (event: ReactPointerEvent<SVGCircleElement>) => {
+    if (dragging === null || !draft) return;
+    const next = draft.map(point => ({ ...point }));
+    const target = localPoint(event);
+    const isFirst = dragging === 0;
+    const isLast = dragging === next.length - 1;
+    const x = isFirst
+      ? 0
+      : isLast
+        ? 1
+        : Math.min(
+            next[dragging + 1].x - 0.005,
+            Math.max(next[dragging - 1].x + 0.005, target.x),
+          );
+    next[dragging] = { x, y: target.y };
+    setDraft(next);
+    // Persist during the drag so the preview follows, throttled so a fast
+    // drag does not queue a backend write per pixel. The backend coalesces
+    // the burst into one undo step.
+    const now = performance.now();
+    if (now - lastPushRef.current >= 60) {
+      lastPushRef.current = now;
+      push(next);
+    }
+  };
+
+  const endDrag = () => {
+    // Flush the final position in case the throttle skipped it.
+    if (draft) push(draft);
+    setDragging(null);
+    setDraft(null);
+  };
+
+  const addOrRemovePoint = (event: ReactMouseEvent<SVGSVGElement>) => {
+    if (disabled) return;
+    const target = localPoint(event);
+    const nearest = points.findIndex(
+      point => Math.hypot(point.x - target.x, point.y - target.y) < 0.045,
+    );
+    if (nearest >= 0) {
+      if (nearest === 0 || nearest === points.length - 1) return;
+      push(points.filter((_, index) => index !== nearest));
+      return;
+    }
+    push([...points, target].sort((a, b) => a.x - b.x));
+  };
+
+  const applyPreset = (preset: CurvePoint[]) => {
+    if (disabled) return;
+    setDragging(null);
+    setDraft(null);
+    push(preset);
+  };
+
+  const path = sampleCurve(points, 64)
+    .map((point, index) => `${index === 0 ? "M" : "L"}${point.x.toFixed(4)} ${(1 - point.y).toFixed(4)}`)
+    .join(" ");
+
+  return (
+    <div className="curve-editor">
+      <div className="curve-head">
+        <div className="curve-tabs" role="tablist" aria-label="Curve channel">
+          {CURVE_CHANNELS.map(entry => (
+            <button
+              key={entry.key}
+              role="tab"
+              aria-selected={entry.key === channel}
+              className={`curve-tab ${entry.key === channel ? "active" : ""}`}
+              style={entry.key === channel ? { color: entry.color } : undefined}
+              onClick={() => {
+                setChannel(entry.key);
+                setDragging(null);
+                setDraft(null);
+              }}
+            >
+              {entry.label}
+            </button>
+          ))}
+        </div>
+        <button
+          className="curve-reset"
+          disabled={disabled}
+          onClick={() => applyPreset([{ x: 0, y: 0 }, { x: 1, y: 1 }])}
+        >
+          Reset
+        </button>
+      </div>
+      <svg
+        ref={svgRef}
+        className={`curve-canvas ${disabled ? "disabled" : ""}`}
+        viewBox="0 0 1 1"
+        preserveAspectRatio="none"
+        onDoubleClick={addOrRemovePoint}
+        role="img"
+        aria-label={`Tone curve for ${activeChannel.label}`}
+      >
+        <path
+          className="curve-grid"
+          d="M0.25 0V1M0.5 0V1M0.75 0V1M0 0.25H1M0 0.5H1M0 0.75H1"
+          vectorEffect="non-scaling-stroke"
+        />
+        <path className="curve-diagonal" d="M0 1L1 0" vectorEffect="non-scaling-stroke" />
+        <path
+          className="curve-line"
+          d={path}
+          style={{ stroke: activeChannel.color }}
+          vectorEffect="non-scaling-stroke"
+        />
+        {points.map((point, index) => (
+          <circle
+            key={index}
+            className={`curve-point ${dragging === index ? "dragging" : ""}`}
+            cx={point.x}
+            cy={1 - point.y}
+            r={0.028}
+            vectorEffect="non-scaling-stroke"
+            style={{ fill: activeChannel.color }}
+            onPointerDown={startDrag(index)}
+            onPointerMove={moveDrag}
+            onPointerUp={endDrag}
+            onPointerCancel={endDrag}
+            onDoubleClick={event => {
+              event.stopPropagation();
+              if (disabled || index === 0 || index === points.length - 1) return;
+              push(points.filter((_, pointIndex) => pointIndex !== index));
+            }}
+          />
+        ))}
+      </svg>
+      <div className="curve-presets">
+        {CURVE_PRESETS.map(preset => (
+          <button
+            key={preset.label}
+            className="curve-preset"
+            disabled={disabled}
+            onClick={() => applyPreset(preset.points)}
+          >
+            {preset.label}
+          </button>
+        ))}
+      </div>
+      <div className="curve-hint">
+        Drag points · double-click to add · double-click a point to remove
+      </div>
+    </div>
+  );
+}
+
 // Small diamond toggle used next to numeric effect sliders and the layer volume
 // slider. Mirrors the transform keyframe button (`kf-btn`).
 function ParamKeyframeButton({

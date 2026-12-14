@@ -2509,6 +2509,42 @@ fn set_effect_param(
     Ok(project.effects.clone())
 }
 
+/// Text parameters carry curve data (`"x,y;x,y;..."`). The compositor ignores
+/// anything it cannot parse, so the only check here is a size cap: a
+/// hand-edited project should not be able to stuff megabytes into one param.
+fn sanitize_text_param(value: String) -> Result<String, String> {
+    const MAX_TEXT_PARAM: usize = 4096;
+    if value.len() > MAX_TEXT_PARAM {
+        return Err("Parameter is too long".to_string());
+    }
+    Ok(value)
+}
+
+/// Set a text-valued effect parameter. An empty value removes the key.
+#[tauri::command]
+fn set_effect_text_param(
+    effect_id: String,
+    key: String,
+    value: String,
+    state: State<AppState>,
+) -> Result<Vec<ActiveEffect>, String> {
+    let value = sanitize_text_param(value)?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let index = project.effects.iter().position(|e| e.effect_id == effect_id);
+    if let Some(index) = index {
+        record_history(&state, project);
+        let effect = &mut project.effects[index];
+        if value.is_empty() {
+            effect.params.remove(&key);
+        } else {
+            effect.params.insert(key, serde_json::Value::String(value));
+        }
+        project.touch();
+    }
+    Ok(project.effects.clone())
+}
+
 #[tauri::command]
 fn toggle_effect(
     effect_id: String,
@@ -2610,6 +2646,51 @@ fn set_layer_effect_param(
             .find(|effect| effect.effect_id == effect_id)
         {
             effect.params.insert(key, serde_json::json!(value));
+        }
+        project.touch();
+    }
+    project
+        .layer_any(id)
+        .cloned()
+        .ok_or_else(|| format!("Layer {layer_id} not found"))
+}
+
+/// Set a text-valued parameter on one of a layer's effects. Mirrors
+/// `set_effect_text_param`, including the locked-layer check.
+#[tauri::command]
+fn set_layer_effect_text_param(
+    layer_id: String,
+    effect_id: String,
+    key: String,
+    value: String,
+    state: State<AppState>,
+) -> Result<Layer, String> {
+    let value = sanitize_text_param(value)?;
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let layer = project
+        .layer_any(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    if layer.locked {
+        return Err("Layer is locked".to_string());
+    }
+    let has_effect = layer.effects.iter().any(|effect| effect.effect_id == effect_id);
+    if has_effect {
+        record_history(&state, project);
+        let layer = project
+            .layer_mut_any(id)
+            .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+        if let Some(effect) = layer
+            .effects
+            .iter_mut()
+            .find(|effect| effect.effect_id == effect_id)
+        {
+            if value.is_empty() {
+                effect.params.remove(&key);
+            } else {
+                effect.params.insert(key, serde_json::Value::String(value));
+            }
         }
         project.touch();
     }
@@ -3328,8 +3409,10 @@ fn main() {
             set_effect_param,
             toggle_effect,
             remove_effect,
+            set_effect_text_param,
             apply_layer_effect,
             set_layer_effect_param,
+            set_layer_effect_text_param,
             toggle_layer_effect,
             remove_layer_effect,
             seek,
