@@ -909,6 +909,34 @@ remains at `2c0738a`.
   frame minimum, one history step). UI: Alt+drag trim handles ripple,
   Shift+Alt+drag rolls the shared boundary.
 
+### Post-merge compile audit
+Because Rust cannot be compiled here, the merged diff was re-read as a manual
+type/borrow check. Verified:
+
+- Every `LayerAnimation { .. }` literal is the two in `Layer::split_at` and both
+  include `params`; `LayerAnimation` derives `Default`. `Layer::new` sets all new
+  fields (`link_group`, `fade_in`, `fade_out`, `pan`).
+- All four `MixClip` literals and the audio `Clip` literal include `volume_keys`;
+  label shorthand `..tone_clip(..)` covers the rest.
+- `remove_keyframe`/`update_keyframe` generic arms borrow `params` correctly
+  (the empty check ends the `get_mut` borrow before `remove`).
+- New `apply_effect_pass_for_layer`/`_for_comp` wrappers match the shared
+  `apply_effect_pass_with` dispatch; every call site passes the 6/6/6-argument
+  shape, and `apply_transitions` passes the two dissolve flags.
+- `render_frame_rgba`/`render_comp_frame_rgba` gained `media_width`; all eight
+  call sites (export, PNG, RGBA, tests) use the new arity.
+- Every frontend `invoke` target added by this pass is registered in
+  `generate_handler!` (`split_layer`, `link_layers`, `unlink_layers`,
+  `ripple_trim`, `roll_trim`, `evaluate_layer_params`, `audio::audio_params`,
+  `export::export_video`).
+- Preview cache API used by the compositor/prefetch (`decode_preview_video_frame`,
+  `frame_index_for`, `trim_windows`, `clear`) exists and is re-exported from
+  `openflow-gpu`; `decode_video_frame_uncached` is exported from `openflow-media`.
+
+Fixed during the audit: `audio_params` now also accepts `volumeKeys`, so
+animated volume curves reach the running mixer without a re-decode (previously
+only a fresh `audio_sync` applied them).
+
 ### Validation status
 - `tsc --noEmit` and `vite build` pass locally.
 - Every touched Rust file passes `rustfmt --emit stdout` (syntax/parse only).
