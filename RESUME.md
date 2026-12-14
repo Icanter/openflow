@@ -59,8 +59,9 @@ The repo is the source of truth. Every push to `main` triggers a Windows build
   HQ path for export
 - Effect passes: Gaussian blur, chromatic aberration, brightness/contrast,
   color balance, levels, noise, sharpen, pixelate, glow, bloom, distort,
-  lens flare, curves (shadows/midtones/highlights), depth of field (radial
-  focus falloff), tilt shift (sharp band), fish eye, and swirl warp
+  lens flare, curves (editable luma + RGB tone curves, legacy sliders still
+  honoured), depth of field (radial focus falloff), tilt shift (sharp band),
+  fish eye, and swirl warp
 - Warp/fish-eye passes sample bilinearly and clamp to the frame edge, so
   distortion does not leave transparent seams
 - **Per-layer effects**: `Layer.effects` holds the same effect presets as the
@@ -492,7 +493,8 @@ hardware yet (CI only builds).
 
 ### Task 5: missing effect passes — DONE (2026-12-02)
 All five presets that were no-ops now render in the software compositor:
-- **Curves**: shadows/midtones/highlights lift via a 256-entry LUT.
+- **Curves**: originally shadows/midtones/highlights lift; now a draggable
+  luma/RGB tone curve (monotone cubic, 256-entry LUT per channel).
 - **Depth of Field**: radial focus falloff — a blurred copy mixed back by
   distance from `focus_x/focus_y`; sharp inside `range`.
 - **Tilt Shift**: same mix, keyed to |y − focus| so a sharp band stays in focus.
@@ -1021,6 +1023,33 @@ only a fresh `audio_sync` applied them).
   `pcm_sample_packs_little_endian_at_the_requested_depth`,
   `alpha_bounds_reports_the_visible_rectangle`,
   `layer_effects_leave_a_transparent_buffer_untouched`.
+
+### Tone curve editor (2026-12-14)
+- **Editor.** `CurveEffectEditor` replaces the three "Curves" sliders with a
+  draggable SVG curve: RGB master plus R/G/B tabs, double-click to add a point,
+  double-click a point to remove it, drag to reshape, and Linear/S-Curve/
+  Bright/Faded presets. Endpoints stay on x = 0/1 but move vertically.
+- **Storage.** Curves are text parameters on the effect: `curve` (master) and
+  `curve_r` / `curve_g` / `curve_b`, formatted `"x,y;x,y;..."`. Two new
+  commands write them (`set_effect_text_param`, `set_layer_effect_text_param`,
+  capped at 4 KB); they record history like the numeric setters, and drags are
+  throttled to 60 ms so the backend coalesces one undo step.
+- **Rendering.** `parse_curve` sorts/clamps the points and forces the 0/1
+  endpoints; `curve_lut` uses monotone cubic (Fritsch-Carlson) interpolation so
+  steep segments do not overshoot or invert. The master LUT is composed with
+  each channel LUT, so a pixel costs one lookup per channel.
+- **Compatibility.** Projects that only have the old `shadows`/`midtones`/
+  `highlights` values still render through `apply_curves`; the editor samples
+  those weights into a 9-point curve for display, and the first edit stores a
+  real curve which then takes precedence. `EFFECT_PARAMS` no longer lists the
+  three sliders.
+- **Not animated yet.** Whole-curve keyframes are not implemented; numeric
+  effect params remain the animatable ones.
+- Tests: `parse_curve_sorts_clamps_and_skips_junk`,
+  `identity_curve_maps_every_level_to_itself`,
+  `curve_lut_is_monotone_and_lifts_the_midpoint`,
+  `channel_curves_leave_other_channels_and_alpha_alone`,
+  `curves_without_stored_text_return_false_for_legacy_fallback`.
 
 ### Validation status
 - `tsc --noEmit` and `vite build` pass locally.
