@@ -166,9 +166,42 @@ fn normalize_fps(fps_override: Option<f64>, project_fps: f64) -> f64 {
     }
 }
 
-/// Audio-only exports always write 16-bit PCM at the same 48 kHz stereo layout
-/// the muxed AAC track uses, so both paths consume the exact same mix.
+/// Default audio-only layout: 16-bit PCM at the same 48 kHz stereo rate the
+/// muxed AAC track uses, so both paths consume the exact same mix. The export
+/// dialog can raise this to 24-bit or change the rate; the muxed MP4 track
+/// always stays at 48 kHz AAC because that is what the encoder accepts.
 const WAV_BITS_PER_SAMPLE: u16 = 16;
+const WAV_RATES: [u32; 3] = [44_100, 48_000, 96_000];
+const WAV_DEPTHS: [u16; 2] = [16, 24];
+
+/// Clamp a requested WAV rate to the supported list (default 48 kHz).
+fn normalize_wav_rate(rate: Option<u32>) -> u32 {
+    rate.filter(|value| WAV_RATES.contains(value))
+        .unwrap_or(48_000)
+}
+
+/// Clamp a requested WAV bit depth to 16 or 24 (default 16).
+fn normalize_wav_bits(bits: Option<u16>) -> u16 {
+    bits.filter(|value| WAV_DEPTHS.contains(value))
+        .unwrap_or(WAV_BITS_PER_SAMPLE)
+}
+
+/// Encode one mixed sample as little-endian PCM at `bits` per sample.
+fn pcm_sample(sample: f32, bits: u16) -> [u8; 3] {
+    let sample = sample.clamp(-1.0, 1.0);
+    if bits == 24 {
+        // 24-bit PCM uses the full third byte; rounding then clamping keeps the
+        // peak at 0x7FFFFF instead of wrapping to negative.
+        let scaled = (sample * 8_388_607.0).round() as i32;
+        let scaled = scaled.clamp(-8_388_608, 8_388_607);
+        let bytes = scaled.to_le_bytes();
+        [bytes[0], bytes[1], bytes[2]]
+    } else {
+        let scaled = (sample * 32_767.0).round() as i16;
+        let bytes = scaled.to_le_bytes();
+        [bytes[0], bytes[1], 0]
+    }
+}
 
 /// One second of stereo audio per mixing block keeps peak memory small.
 const AUDIO_ONLY_CHUNK_FRAMES: usize = 48_000;
@@ -419,10 +452,11 @@ fn write_audio_only(
     app: &tauri::AppHandle,
     cancel: &AtomicBool,
     output_label: &str,
+    sample_rate: u32,
+    bits: u16,
 ) -> Result<ExportResult, String> {
     use std::io::Write;
 
-    let sample_rate = EXPORT_AUDIO_RATE;
     let channels = EXPORT_AUDIO_CHANNELS as u16;
     let frames =
         ((end_time - start_time).max(0.0) * sample_rate as f64).round() as u64;
@@ -430,7 +464,7 @@ fn write_audio_only(
         return Err("Nothing to export in this range".into());
     }
 
-    let data_len = wav_data_len(frames, channels, WAV_BITS_PER_SAMPLE);
+    let data_len = wav_data_len(frames, channels, bits);
     let data_len = u32::try_from(data_len).map_err(|_| {
         "Audio export is too long for a WAV file (about six hours maximum)".to_string()
     })?;
@@ -439,12 +473,7 @@ fn write_audio_only(
         .map_err(|e| format!("Could not create {}: {e}", output.display()))?;
     let mut writer = std::io::BufWriter::new(file);
     writer
-        .write_all(&wav_header(
-            data_len,
-            sample_rate,
-            channels,
-            WAV_BITS_PER_SAMPLE,
-        ))
+        .write_all(&wav_header(data_len, sample_rate, channels, bits))
         .map_err(|e| format!("Could not write WAV header: {e}"))?;
 
     let emit_every = (total / 500).max(1);
@@ -462,9 +491,10 @@ fn write_audio_only(
             sample_rate,
         );
         let mut pcm = Vec::with_capacity(block.len() * 2);
+        let bytes_per_sample = usize::from(bits / 8);
+        pcm.reserve(block.len() * bytes_per_sample);
         for sample in &block {
-            let scaled = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-            pcm.extend_from_slice(&scaled.to_le_bytes());
+            pcm.extend_from_slice(&pcm_sample(*sample, bits)[..bytes_per_sample]);
         }
         writer
             .write_all(&pcm)
@@ -509,7 +539,7 @@ fn write_audio_only(
 
     Ok(ExportResult {
         output: output_label.to_string(),
-        codec: "WAV 16-bit PCM".to_string(),
+        codec: format!("WAV {bits}-bit PCM"),
         fallback: None,
     })
 }
@@ -578,7 +608,8 @@ pub async fn choose_export_path(
 /// The optional `range_start`/`range_end` pair exports only that slice of the
 /// composition and defaults to the full duration. `fps_override` changes the
 /// exported frame rate without touching the project; `audio_only` bypasses
-/// video rendering and writes a 48 kHz stereo 16-bit PCM `.wav` instead.
+/// video rendering and writes a stereo PCM `.wav` instead (16-bit at 48 kHz by
+/// default, or 24-bit and 44.1/48/96 kHz via `audio_rate`/`audio_bits`).
 ///
 /// Rendering and encoding both happen off the UI thread. Progress is emitted
 /// as `export-progress` events and the job can be stopped with
@@ -597,6 +628,8 @@ pub async fn export_video(
     fps_override: Option<f64>,
     audio_only: Option<bool>,
     comp_id: Option<String>,
+    audio_rate: Option<u32>,
+    audio_bits: Option<u16>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     export_state: State<'_, ExportState>,
@@ -668,6 +701,10 @@ pub async fn export_video(
     let app_handle = app.clone();
     let cancel = export_state.cancel.clone();
     let output_label = output.to_string_lossy().to_string();
+    // Only the WAV path honours these; the muxed MP4 track stays at the 48 kHz
+    // AAC layout the encoder expects.
+    let wav_rate = normalize_wav_rate(audio_rate);
+    let wav_bits = normalize_wav_bits(audio_bits);
 
     let result = tokio::task::spawn_blocking(move || -> Result<ExportResult, String> {
         let emit_every = (total / 500).max(1);
@@ -706,6 +743,8 @@ pub async fn export_video(
                 &app_handle,
                 &cancel,
                 &output_label,
+                wav_rate,
+                wav_bits,
             );
             if outcome.is_err() {
                 let _ = std::fs::remove_file(&output);
@@ -989,6 +1028,26 @@ mod tests {
         assert_eq!(wav_data_len(0, 2, 16), 0);
         // 24-bit would use three bytes per sample per channel.
         assert_eq!(wav_data_len(10, 2, 24), 60);
+    }
+
+    #[test]
+    fn wav_rate_and_depth_are_clamped_to_supported_values() {
+        assert_eq!(normalize_wav_rate(Some(44_100)), 44_100);
+        assert_eq!(normalize_wav_rate(Some(96_000)), 96_000);
+        assert_eq!(normalize_wav_rate(Some(12_345)), 48_000);
+        assert_eq!(normalize_wav_rate(None), 48_000);
+        assert_eq!(normalize_wav_bits(Some(24)), 24);
+        assert_eq!(normalize_wav_bits(Some(32)), 16);
+        assert_eq!(normalize_wav_bits(None), 16);
+    }
+
+    #[test]
+    fn pcm_sample_packs_little_endian_at_the_requested_depth() {
+        assert_eq!(&pcm_sample(0.5, 16)[..2], &16_384i16.to_le_bytes());
+        // 24-bit uses the full third byte, and the extremes must not wrap.
+        assert_eq!(pcm_sample(1.0, 24), [0xFF, 0xFF, 0x7F]);
+        assert_eq!(pcm_sample(-1.0, 24), [0x00, 0x00, 0x80]);
+        assert_eq!(pcm_sample(2.0, 16), pcm_sample(1.0, 16));
     }
 
     #[test]

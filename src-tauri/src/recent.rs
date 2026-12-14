@@ -446,6 +446,90 @@ pub fn remove(app: &AppHandle, path: &str) -> Result<Vec<RecentProject>, String>
     Ok(entries)
 }
 
+/// Recursively collect `.ofproj` files under `root`, newest-agnostic and
+/// sorted for a stable result.
+///
+/// Hidden folders are skipped and the walk stops at three levels, which covers
+/// the usual `Projects/<client>/<show>/edit.ofproj` layout without scanning an
+/// entire drive when the wrong folder is picked. `limit` caps the work done for
+/// a folder that turns out to hold hundreds of projects.
+pub(crate) fn discover_ofproj(root: &Path, limit: usize) -> Vec<PathBuf> {
+    const MAX_DEPTH: usize = 3;
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if found.len() >= limit {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let hidden = entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with('.');
+            if path.is_dir() {
+                if !hidden && depth < MAX_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            let is_project = path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("ofproj"));
+            if is_project {
+                found.push(path);
+                if found.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Add every project found under `folder` to the workbench. The `.ofproj`
+/// files stay where they are; only the index changes. Returns the refreshed
+/// list, like the other workbench mutations.
+pub fn import_folder(app: &AppHandle, folder: &str) -> Result<Vec<RecentProject>, String> {
+    let root = Path::new(folder);
+    if !root.is_dir() {
+        return Err("That is not a folder".to_string());
+    }
+    let found = discover_ofproj(root, MAX_RECENTS * 4);
+    if found.is_empty() {
+        return Err("No .ofproj files found in that folder".to_string());
+    }
+    let mut added = 0usize;
+    for path in found {
+        let text = path.to_string_lossy().to_string();
+        // Unreadable or corrupt files are skipped rather than failing the whole
+        // import: one bad project in a folder should not block the rest.
+        if let Ok(project) = read_project_file(&text) {
+            record(app, &project, &text, None);
+            added += 1;
+        }
+    }
+    if added == 0 {
+        return Err("Could not read any project in that folder".to_string());
+    }
+    Ok(list(app))
+}
+
+/// Put a project back on the workbench by reading its file again. Used by the
+/// undo affordance after "Remove from workbench".
+pub fn restore(app: &AppHandle, path: &str) -> Result<Vec<RecentProject>, String> {
+    if !Path::new(path).exists() {
+        return Err("The project file no longer exists".to_string());
+    }
+    let project = read_project_file(path)?;
+    record(app, &project, path, None);
+    Ok(list(app))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,5 +716,40 @@ mod tests {
         let corrupt = temp.path().join("corrupt.json");
         std::fs::write(&corrupt, "{not json").expect("write corrupt file");
         assert!(read_index_file(&corrupt).is_empty());
+    }
+
+    #[test]
+    fn discover_finds_projects_in_subfolders_and_ignores_other_files() {
+        let temp = TempDir::new();
+        let flat = temp.path().join("flat.ofproj");
+        std::fs::write(&flat, "{}").expect("write project");
+        std::fs::write(temp.path().join("notes.txt"), "x").expect("write notes");
+        let nested_dir = temp.path().join("client").join("show");
+        std::fs::create_dir_all(&nested_dir).expect("create nested dir");
+        let nested = nested_dir.join("edit.OFPROJ");
+        std::fs::write(&nested, "{}").expect("write nested project");
+
+        let found = discover_ofproj(temp.path(), 10);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().any(|path| path == &flat));
+        assert!(found.iter().any(|path| path == &nested));
+    }
+
+    #[test]
+    fn discover_skips_hidden_folders_and_honours_the_limit() {
+        let temp = TempDir::new();
+        let hidden = temp.path().join(".git");
+        std::fs::create_dir_all(&hidden).expect("create hidden dir");
+        std::fs::write(hidden.join("buried.ofproj"), "{}").expect("write buried project");
+        for index in 0..5 {
+            std::fs::write(temp.path().join(format!("p{index}.ofproj")), "{}")
+                .expect("write project");
+        }
+
+        let all = discover_ofproj(temp.path(), 10);
+        assert_eq!(all.len(), 5, "hidden folder should be skipped");
+        assert!(all.iter().all(|path| !path.to_string_lossy().contains(".git")));
+
+        assert_eq!(discover_ofproj(temp.path(), 3).len(), 3);
     }
 }

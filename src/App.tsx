@@ -374,6 +374,18 @@ function readStoredExportAudio(): boolean {
   return window.localStorage.getItem("openflow.exportAudio") !== "false";
 }
 
+/** Sample rates the WAV writer accepts; anything else falls back to 48 kHz. */
+const EXPORT_WAV_RATES = [44100, 48000, 96000] as const;
+
+function readStoredWavRate(): number {
+  const raw = Number(window.localStorage.getItem("openflow.exportWavRate"));
+  return (EXPORT_WAV_RATES as readonly number[]).includes(raw) ? raw : 48000;
+}
+
+function readStoredWavBits(): 16 | 24 {
+  return window.localStorage.getItem("openflow.exportWavBits") === "24" ? 24 : 16;
+}
+
 function readStoredExportFps(): ExportFpsChoice {
   const raw = window.localStorage.getItem("openflow.exportFps");
   return raw !== null && (EXPORT_FPS_CHOICES as readonly string[]).includes(raw)
@@ -968,6 +980,10 @@ function App() {
   const [recentNameDraft, setRecentNameDraft] = useState("");
   const thumbnailRequestsRef = useRef<Set<string>>(new Set());
   const renameCancelRef = useRef(false);
+  // Entry removed from the workbench, kept until the user dismisses the undo
+  // strip or removes something else.
+  const [workbenchUndo, setWorkbenchUndo] = useState<RecentProject | null>(null);
+  const [workbenchScanning, setWorkbenchScanning] = useState(false);
   const [missingMedia, setMissingMedia] = useState<MissingMedia[]>([]);
   const [busy, setBusy] = useState(false);
   // New-project creation modal state
@@ -1017,6 +1033,9 @@ function App() {
   const [exportQuality, setExportQuality] = useState<ExportQuality>(readStoredExportQuality);
   const [exportAudio, setExportAudio] = useState(readStoredExportAudio);
   const [exportAudioOnly, setExportAudioOnly] = useState(false);
+  // WAV layout for audio-only exports; the MP4 track stays 48 kHz AAC.
+  const [exportWavRate, setExportWavRate] = useState<number>(readStoredWavRate);
+  const [exportWavBits, setExportWavBits] = useState<16 | 24>(readStoredWavBits);
   // Export the pre-comp currently open instead of the main composition.
   const [exportPrecomp, setExportPrecomp] = useState(false);
   const [exportFps, setExportFps] = useState<ExportFpsChoice>(readStoredExportFps);
@@ -1800,6 +1819,7 @@ function App() {
     try {
       const list = await invoke<RecentProject[]>("remove_recent_project", { path: entry.path });
       setRecentProjects(list);
+      setWorkbenchUndo(entry);
       if (editingRecentPath === entry.path) setEditingRecentPath(null);
       flashStatus(`Removed ${entry.name} from the workbench`);
     } catch (e) {
@@ -1807,6 +1827,50 @@ function App() {
       flashStatus("Could not remove the project");
     }
   }, [editingRecentPath, flashStatus]);
+
+  const undoRemoveRecent = useCallback(async () => {
+    const entry = workbenchUndo;
+    if (!entry) return;
+    try {
+      const list = await invoke<RecentProject[]>("restore_recent_project", { path: entry.path });
+      setRecentProjects(list);
+      setWorkbenchUndo(null);
+      flashStatus(`${entry.name} is back on the workbench`);
+      // Pull the thumbnail again: the restored entry has none cached.
+      void refreshRecent();
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not restore the project");
+    }
+  }, [workbenchUndo, refreshRecent, flashStatus]);
+
+  // Add every .ofproj in a folder the user picks. The files stay in place, so
+  // this is a bulk version of "open once" rather than an import/copy.
+  const addRecentFolder = useCallback(async () => {
+    try {
+      const folder = await invoke<string | null>("choose_folder", {
+        title: "Add a folder of OPENFLOW projects",
+      });
+      if (!folder) return;
+      setWorkbenchScanning(true);
+      const list = await invoke<RecentProject[]>("import_recent_folder", { folder });
+      setRecentProjects(list);
+      setWorkbenchUndo(null);
+      const added = Math.max(0, list.length - recentProjects.length);
+      const name = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
+      flashStatus(
+        added > 0
+          ? `Added ${added} project${added === 1 ? "" : "s"} from ${name}`
+          : `Rescanned ${name}`,
+      );
+      void refreshRecent();
+    } catch (e) {
+      console.error(e);
+      flashStatus(String(e));
+    } finally {
+      setWorkbenchScanning(false);
+    }
+  }, [recentProjects.length, refreshRecent, flashStatus]);
 
   const beginRenameRecent = useCallback((entry: RecentProject) => {
     renameCancelRef.current = false;
@@ -2180,7 +2244,9 @@ function App() {
 
   const searchMissingFolder = useCallback(async () => {
     try {
-      const folder = await invoke<string | null>("choose_folder");
+      const folder = await invoke<string | null>("choose_folder", {
+        title: "Search Folder for Missing Media",
+      });
       if (!folder) return;
       const report = await invoke<RelinkReport>("relink_folder", { folder });
       await refresh();
@@ -2381,6 +2447,16 @@ function App() {
     setExportPath(prev => (prev.trim() ? replaceExtension(prev, enabled ? "wav" : "mp4") : prev));
   }, []);
 
+  const changeWavRate = useCallback((rate: number) => {
+    setExportWavRate(rate);
+    window.localStorage.setItem("openflow.exportWavRate", String(rate));
+  }, []);
+
+  const changeWavBits = useCallback((bits: 16 | 24) => {
+    setExportWavBits(bits);
+    window.localStorage.setItem("openflow.exportWavBits", String(bits));
+  }, []);
+
   const clearRange = useCallback(() => {
     setRangeStart(null);
     setRangeEnd(null);
@@ -2506,6 +2582,8 @@ function App() {
         fpsOverride: exportFps === "project" ? undefined : exportFpsValue,
         audioOnly: exportAudioOnly,
         compId: targetPrecomp ? targetPrecomp.id : undefined,
+        audioRate: exportAudioOnly ? exportWavRate : undefined,
+        audioBits: exportAudioOnly ? exportWavBits : undefined,
       });
       const output = result.output;
       const fallback = result.fallback ?? "";
@@ -2546,7 +2624,7 @@ function App() {
     } finally {
       setExportRunning(false);
     }
-  }, [project, activeCompId, activePrecomp, exportPrecomp, exportRunning, exportPath, exportQuality, exportScale, exportAudio, exportAudioOnly, exportFps, exportFpsCustom, exportCodec, exportBitrate, rangeStart, rangeEnd, flashStatus, pauseBackend]);
+  }, [project, activeCompId, activePrecomp, exportPrecomp, exportRunning, exportPath, exportQuality, exportScale, exportAudio, exportAudioOnly, exportWavRate, exportWavBits, exportFps, exportFpsCustom, exportCodec, exportBitrate, rangeStart, rangeEnd, flashStatus, pauseBackend]);
 
   const cancelExport = useCallback(() => {
     invoke("cancel_export").catch(console.error);
@@ -4562,9 +4640,30 @@ function App() {
           <aside className="workbench">
             <div className="workbench-head">
               <span className="workbench-title">Your workbench</span>
-              <span className="workbench-count">
-                {recentProjects.length} {recentProjects.length === 1 ? "project" : "projects"}
-              </span>
+              <div className="workbench-tools">
+                <button
+                  className="workbench-tool"
+                  title="Add every .ofproj in a folder"
+                  disabled={workbenchScanning}
+                  onClick={() => void addRecentFolder()}
+                >
+                  {workbenchScanning ? "Scanning..." : "Add folder"}
+                </button>
+                <button
+                  className="workbench-tool"
+                  title="Rescan saved projects and drop missing files"
+                  onClick={() => {
+                    void refreshRecent();
+                    flashStatus("Workbench refreshed");
+                  }}
+                >
+                  Refresh
+                </button>
+                <span className="workbench-count">
+                  {recentProjects.length}{" "}
+                  {recentProjects.length === 1 ? "project" : "projects"}
+                </span>
+              </div>
             </div>
             <div className="workbench-list">
               {recentProjects.map((entry, index) => {
@@ -4693,6 +4792,20 @@ function App() {
                 </div>
               )}
             </div>
+            {workbenchUndo && (
+              <div className="workbench-undo">
+                <span className="workbench-undo-text">Removed "{workbenchUndo.name}"</span>
+                <button className="workbench-tool" onClick={() => void undoRemoveRecent()}>
+                  Undo
+                </button>
+                <button
+                  className="workbench-tool ghost"
+                  onClick={() => setWorkbenchUndo(null)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
             <p className="workbench-hint">
               Click a project to open it · double-click the name to rename
             </p>
@@ -6824,9 +6937,38 @@ function App() {
                     disabled={exportRunning}
                     onChange={e => toggleExportAudioOnly(e.target.checked)}
                   />
-                  Audio only (16-bit PCM .wav)
+                  Audio only (PCM .wav)
                 </label>
               </div>
+
+              {exportAudioOnly && (
+                <div className="export-field">
+                  <label>WAV format</label>
+                  <div className="export-path-row">
+                    <select
+                      className="prop-select"
+                      value={exportWavRate}
+                      disabled={exportRunning}
+                      onChange={e => changeWavRate(Number(e.target.value))}
+                      title="PCM sample rate written to the .wav file"
+                    >
+                      <option value={44100}>44.1 kHz</option>
+                      <option value={48000}>48 kHz</option>
+                      <option value={96000}>96 kHz</option>
+                    </select>
+                    <select
+                      className="prop-select"
+                      value={exportWavBits}
+                      disabled={exportRunning}
+                      onChange={e => changeWavBits(Number(e.target.value) === 24 ? 24 : 16)}
+                      title="PCM bit depth written to the .wav file"
+                    >
+                      <option value={16}>16-bit PCM</option>
+                      <option value={24}>24-bit PCM</option>
+                    </select>
+                  </div>
+                </div>
+              )}
 
               {activePrecomp && (
                 <div className="export-field">

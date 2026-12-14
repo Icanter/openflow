@@ -365,11 +365,7 @@ fn render_layers_into(
                 comp_h,
                 &mut ctx,
             );
-            for effect in &layer.effects {
-                if effect.enabled {
-                    apply_effect_pass_for_layer(&mut layer_buf, w, h, effect, layer, elapsed);
-                }
-            }
+            apply_layer_effects(&mut layer_buf, w, h, layer, elapsed);
             // Mask before the transition: effect blur must not smear outside
             // the mask, and the transition then reveals what remains.
             apply_layer_mask(&mut layer_buf, w, h, layer, elapsed, comp_w, comp_h);
@@ -1964,6 +1960,91 @@ fn apply_effect_pass_for_layer(
     });
 }
 
+/// Apply a layer's enabled effect stack to its isolated buffer.
+///
+/// The isolated buffer is transparent everywhere the clip does not draw, so a
+/// small text or shape layer with a blur would otherwise scan the whole frame
+/// several times per pass. When the visible pixels cover less than two thirds
+/// of the frame the stack runs on a cropped copy with a margin (so blur and
+/// warp passes still sample past the visible edge), and the result is pasted
+/// back. Passes are anchored to that crop, so pattern-based effects (pixelate)
+/// and centre-based warps (swirl, fisheye) now follow the layer instead of the
+/// frame, which is the more useful behaviour for a layer effect.
+fn apply_layer_effects(buf: &mut [u8], w: usize, h: usize, layer: &Layer, local_time: f64) {
+    let mut any = false;
+    for effect in &layer.effects {
+        any |= effect.enabled;
+    }
+    if !any {
+        return;
+    }
+
+    const MARGIN: usize = 96;
+    let cropped = alpha_bounds(buf, w, h)
+        .filter(|(_, _, bw, bh)| bw.saturating_mul(*bh).saturating_mul(3) < w * h * 2);
+    let Some((bx, by, bw, bh)) = cropped else {
+        for effect in &layer.effects {
+            if effect.enabled {
+                apply_effect_pass_for_layer(buf, w, h, effect, layer, local_time);
+            }
+        }
+        return;
+    };
+
+    let x0 = bx.saturating_sub(MARGIN);
+    let y0 = by.saturating_sub(MARGIN);
+    let x1 = (bx + bw + MARGIN).min(w);
+    let y1 = (by + bh + MARGIN).min(h);
+    let cw = x1.saturating_sub(x0);
+    let ch = y1.saturating_sub(y0);
+    if cw == 0 || ch == 0 {
+        return;
+    }
+
+    let mut crop = vec![0u8; cw * ch * 4];
+    for y in 0..ch {
+        let src = ((y0 + y) * w + x0) * 4;
+        let dst = y * cw * 4;
+        crop[dst..dst + cw * 4].copy_from_slice(&buf[src..src + cw * 4]);
+    }
+    for effect in &layer.effects {
+        if effect.enabled {
+            apply_effect_pass_for_layer(&mut crop, cw, ch, effect, layer, local_time);
+        }
+    }
+    for y in 0..ch {
+        let src = y * cw * 4;
+        let dst = ((y0 + y) * w + x0) * 4;
+        buf[dst..dst + cw * 4].copy_from_slice(&crop[src..src + cw * 4]);
+    }
+}
+
+/// Smallest rectangle `(x, y, width, height)` holding every pixel with a
+/// non-zero alpha. `None` when the buffer is fully transparent.
+fn alpha_bounds(buf: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut found = false;
+    for y in 0..h {
+        let row = y * w * 4;
+        for x in 0..w {
+            if buf[row + x * 4 + 3] != 0 {
+                found = true;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+}
+
 /// Apply a composition-level effect, sampling animated parameters from the
 /// first active layer in this composition that has keyframes for them.
 ///
@@ -2729,6 +2810,28 @@ mod tests {
         assert_eq!(base64_encode(b"f"), "Zg==");
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
+    }
+
+    #[test]
+    fn alpha_bounds_reports_the_visible_rectangle() {
+        // 4x3 frame, opaque 2x2 block at (1, 1).
+        let mut buf = vec![0u8; 4 * 3 * 4];
+        for y in 1..3 {
+            for x in 1..3 {
+                let index = (y * 4 + x) * 4;
+                buf[index + 3] = 255;
+            }
+        }
+        assert_eq!(alpha_bounds(&buf, 4, 3), Some((1, 1, 2, 2)));
+        assert_eq!(alpha_bounds(&vec![0u8; 4 * 3 * 4], 4, 3), None);
+    }
+
+    #[test]
+    fn layer_effects_leave_a_transparent_buffer_untouched() {
+        let layer = Layer::new("Empty", LayerType::Shape);
+        let mut buf = vec![0u8; 8 * 8 * 4];
+        apply_layer_effects(&mut buf, 8, 8, &layer, 0.0);
+        assert!(buf.iter().all(|value| *value == 0));
     }
 
     #[test]

@@ -886,6 +886,24 @@ fn remove_recent_project(
     recent::remove(&app, &path)
 }
 
+/// Add every `.ofproj` under `folder` to the workbench (depth-limited scan).
+#[tauri::command]
+fn import_recent_folder(
+    app: tauri::AppHandle,
+    folder: String,
+) -> Result<Vec<recent::RecentProject>, String> {
+    recent::import_folder(&app, &folder)
+}
+
+/// Re-add one project to the workbench after it was removed.
+#[tauri::command]
+fn restore_recent_project(
+    app: tauri::AppHandle,
+    path: String,
+) -> Result<Vec<recent::RecentProject>, String> {
+    recent::restore(&app, &path)
+}
+
 /// Show a project file in the platform's file manager.
 #[tauri::command]
 fn reveal_project(path: String) -> Result<(), String> {
@@ -991,13 +1009,18 @@ async fn choose_media_path(app: tauri::AppHandle) -> Result<Option<String>, Stri
         .map(|path| path.to_string_lossy().to_string()))
 }
 
-/// Pick a folder to search for missing media files.
+/// Pick a folder. `title` lets each caller describe what the folder is for;
+/// the media relink flow keeps the historical prompt when it passes `None`.
 #[tauri::command]
-async fn choose_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
+async fn choose_folder(
+    app: tauri::AppHandle,
+    title: Option<String>,
+) -> Result<Option<String>, String> {
+    let title = title.unwrap_or_else(|| "Search Folder for Missing Media".to_string());
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
-        .set_title("Search Folder for Missing Media")
+        .set_title(title)
         .pick_folder(move |picked| {
             let _ = tx.send(picked);
         });
@@ -3262,6 +3285,8 @@ fn main() {
             project_thumbnail,
             rename_recent_project,
             remove_recent_project,
+            import_recent_folder,
+            restore_recent_project,
             reveal_project,
             choose_project_path,
             missing_media,

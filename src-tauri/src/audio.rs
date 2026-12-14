@@ -52,6 +52,13 @@ struct MixState {
     /// meters poll this instead of re-reading the mix, so they stay cheap.
     level_left: f32,
     level_right: f32,
+    /// Last sample pair written to the device, used to ramp across a jump
+    /// instead of cutting the waveform (clicks audible on scrub and loop).
+    last_left: f32,
+    last_right: f32,
+    /// Crossfade in progress: the sample pair the new playhead took over from
+    /// and the timeline time it started at.
+    fade_from: Option<(f32, f32, f64)>,
 }
 
 impl Default for MixState {
@@ -65,6 +72,9 @@ impl Default for MixState {
             scrub_end: None,
             level_left: 0.0,
             level_right: 0.0,
+            last_left: 0.0,
+            last_right: 0.0,
+            fade_from: None,
         }
     }
 }
@@ -204,6 +214,9 @@ fn audio_thread(rx: Receiver<Command>) {
                 state.position = from.max(0.0);
                 state.duration = duration.max(0.0);
                 state.playing = true;
+                // Ramp across the jump so starting playback mid-waveform does
+                // not click, then let the real signal take over.
+                state.fade_from = Some((state.last_left, state.last_right, from.max(0.0)));
                 // Real playback must not be cut short by a leftover burst end.
                 state.scrub_start = None;
                 state.scrub_end = None;
@@ -212,12 +225,20 @@ fn audio_thread(rx: Receiver<Command>) {
                 state.playing = false;
                 state.scrub_start = None;
                 state.scrub_end = None;
+                state.fade_from = None;
             }
-            Command::Seek(time) => state.position = time.max(0.0),
+            Command::Seek(time) => {
+                let time = time.max(0.0);
+                state.position = time;
+                // A loop wrap or a seek while playing is a jump in the source
+                // signal; crossfade instead of cutting it off.
+                state.fade_from = Some((state.last_left, state.last_right, time));
+            }
             Command::Scrub(time) => {
                 let time = time.max(0.0);
                 state.position = time;
                 state.playing = true;
+                state.fade_from = Some((state.last_left, state.last_right, time));
                 // ~120 ms of local audio is enough to hear what is under the
                 // playhead while dragging, then it stops on its own. The ramp
                 // envelope is anchored to the requested start, not the buffer
@@ -300,6 +321,12 @@ fn fill<T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>>(
         (Some(start), Some(end)) => Some((start, end)),
         _ => None,
     };
+    // A jump in the playhead (scrub, loop wrap, seek) crossfades out of the
+    // last sample the device played instead of cutting the waveform.
+    let fade = if playing { state.fade_from } else { None };
+    if !playing {
+        state.fade_from = None;
+    }
 
     // Wrap at the composition end so a looping transport keeps audio aligned.
     // Scrubs bypass the wrap so a burst near the very end still plays locally
@@ -318,6 +345,8 @@ fn fill<T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>>(
     let frames = data.len() / out_channels;
     let mut level_left = 0.0f32;
     let mut level_right = 0.0f32;
+    let mut last_left = 0.0f32;
+    let mut last_right = 0.0f32;
     {
         let clips = &state.clips;
         for (frame_index, frame) in data.chunks_mut(out_channels).enumerate() {
@@ -332,8 +361,17 @@ fn fill<T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>>(
                 left *= envelope;
                 right *= envelope;
             }
+            if let Some((from_left, from_right, start_time)) = fade {
+                let blend = ((time - start_time) / SCRUB_RAMP_SECONDS).clamp(0.0, 1.0) as f32;
+                if blend < 1.0 {
+                    left = from_left * (1.0 - blend) + left * blend;
+                    right = from_right * (1.0 - blend) + right * blend;
+                }
+            }
             level_left = level_left.max(left.abs());
             level_right = level_right.max(right.abs());
+            last_left = left;
+            last_right = right;
             for (channel, sample) in frame.iter_mut().enumerate() {
                 let value = match channel {
                     0 => left,
@@ -348,6 +386,15 @@ fn fill<T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>>(
     // clip is boosted, so the frontend clamps instead of the mixer lying here.
     state.level_left = level_left;
     state.level_right = level_right;
+    state.last_left = last_left;
+    state.last_right = last_right;
+    // The ramp is done once the block reaches its end; stop blending so normal
+    // playback is byte-identical to the pre-declick path.
+    if let Some((_, _, start_time)) = fade {
+        if position + frames as f64 / out_rate >= start_time + SCRUB_RAMP_SECONDS {
+            state.fade_from = None;
+        }
+    }
 
     if playing {
         let next = position + frames as f64 / out_rate;

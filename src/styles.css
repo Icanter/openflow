@@ -108,6 +108,25 @@ body {
 .workbench-count {
   font-size: 10px; color: #5f6864; text-transform: uppercase; letter-spacing: 1.4px;
 }
+.workbench-tools { display: flex; align-items: center; gap: 6px; }
+.workbench-tool {
+  background: #202423; border: 1px solid #2f3532; color: #9aa39f;
+  font-size: 10px; letter-spacing: 0.4px; padding: 4px 8px;
+  border-radius: 4px; cursor: pointer; white-space: nowrap;
+}
+.workbench-tool:hover:not(:disabled) { background: #272d2b; color: #eaeaea; border-color: #3d4542; }
+.workbench-tool:disabled { opacity: 0.45; cursor: default; }
+.workbench-tool.ghost { background: transparent; border-color: transparent; color: #6f7874; }
+.workbench-tool.ghost:hover { background: #232827; color: #cfd6d3; }
+.workbench-undo {
+  display: flex; align-items: center; gap: 6px; margin-top: 10px;
+  padding: 6px 8px; border-radius: 5px;
+  background: #14201d; border: 1px solid #1f3a33;
+}
+.workbench-undo-text {
+  flex: 1; min-width: 0; font-size: 11px; color: #96a6a0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .workbench-list {
   flex: 1; min-height: 110px;
   overflow-y: auto;
