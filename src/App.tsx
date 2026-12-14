@@ -2505,7 +2505,7 @@ function App() {
         rangeEnd: rangeValid ? exportEnd : undefined,
         fpsOverride: exportFps === "project" ? undefined : exportFpsValue,
         audioOnly: exportAudioOnly,
-        compId: targetPrecomp ? activeCompId ?? undefined : undefined,
+        compId: targetPrecomp ? targetPrecomp.id : undefined,
       });
       const output = result.output;
       const fallback = result.fallback ?? "";
