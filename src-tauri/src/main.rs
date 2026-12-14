@@ -2289,13 +2289,17 @@ fn evaluate_layer(
         .layer(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
 
-    let position = evaluate_keyframe(&layer.animation.position, time)
+    // Keyframes are stored in layer-local seconds, the same clock the
+    // compositor samples them on. The inspector passes timeline time, so shift
+    // by the layer's in point before evaluating.
+    let local = (time - layer.start_time).max(0.0);
+    let position = evaluate_keyframe(&layer.animation.position, local)
         .unwrap_or(Point { x: layer.x, y: layer.y });
-    let scale = evaluate_keyframe(&layer.animation.scale, time)
+    let scale = evaluate_keyframe(&layer.animation.scale, local)
         .unwrap_or(Point { x: 100.0, y: 100.0 });
-    let rotation = evaluate_keyframe(&layer.animation.rotation, time)
+    let rotation = evaluate_keyframe(&layer.animation.rotation, local)
         .unwrap_or(layer.rotation_z);
-    let opacity = evaluate_keyframe(&layer.animation.opacity, time).unwrap_or(100.0);
+    let opacity = evaluate_keyframe(&layer.animation.opacity, local).unwrap_or(100.0);
 
     Ok(EvaluatedTransform {
         x: position.x,
@@ -2325,9 +2329,12 @@ fn evaluate_layer_params(
         .layer_any(id)
         .ok_or_else(|| format!("Layer {layer_id} not found"))?;
 
+    // Same local-clock convention as `evaluate_layer`: keyframes are stored
+    // relative to the layer's in point, callers pass timeline time.
+    let local = (time - layer.start_time).max(0.0);
     let mut values = std::collections::HashMap::new();
     for (target, frames) in &layer.animation.params {
-        if let Some(value) = evaluate_keyframe(frames, time.max(0.0)) {
+        if let Some(value) = evaluate_keyframe(frames, local) {
             values.insert(target.clone(), value);
         }
     }

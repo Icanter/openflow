@@ -875,6 +875,13 @@ function keyframeTimes(layer: Layer): number[] {
   return [...new Set(all)].sort((a, b) => a - b);
 }
 
+// Keyframes are stored in layer-local seconds (the clock the compositor and
+// exporter sample on). The playhead is timeline time, so editing commands go
+// through this conversion and markers are drawn back at `startTime + time`.
+function localTimeFor(layer: Layer, timelineSeconds: number): number {
+  return Math.max(0, timelineSeconds - layer.startTime);
+}
+
 /// True when a key event belongs to a text field, so editor shortcuts do not
 /// steal typing. Contenteditable covers any future inline text editing too.
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -2635,6 +2642,29 @@ function App() {
     return () => { cancelled = true; };
   }, [primaryLayerId, currentFrame, fps, layers, playing]);
 
+  // Evaluated generic params (volume, effect params) for the selected layer at
+  // the playhead, so the inspector shows what the renderer actually samples
+  // instead of the static fallback a keyframed parameter ignores.
+  const [paramValues, setParamValues] = useState<Record<string, number>>({});
+  useEffect(() => {
+    if (!primaryLayerId || playing || !selectedLayer) {
+      return;
+    }
+    const animated = Object.keys(selectedLayer.animation?.params ?? {});
+    if (animated.length === 0) {
+      setParamValues({});
+      return;
+    }
+    let cancelled = false;
+    invoke<Record<string, number>>("evaluate_layer_params", {
+      layerId: primaryLayerId,
+      time: currentFrame / fps,
+    })
+      .then(values => { if (!cancelled) setParamValues(values); })
+      .catch(console.error);
+    return () => { cancelled = true; };
+  }, [primaryLayerId, selectedLayer, currentFrame, fps, layers, playing]);
+
   // Rendered frame data URL from Rust compositor
   const [imageSrc, setImageSrc] = useState<string | null>(null);
 
@@ -3842,12 +3872,13 @@ function App() {
   };
 
   const addKeyframe = useCallback(async (property: AnimProperty) => {
-    if (!primaryLayerId || !transform) return;
-    if (selectedLayer?.locked) {
+    if (!primaryLayerId || !transform || !selectedLayer) return;
+    if (selectedLayer.locked) {
       flashStatus("Layer is locked");
       return;
     }
-    const time = currentFrame / fps;
+    // Keyframes are layer-local; the playhead is timeline time.
+    const time = localTimeFor(selectedLayer, currentFrame / fps);
     const args: Record<string, unknown> = {
       layerId: primaryLayerId,
       property,
@@ -3942,12 +3973,73 @@ function App() {
     return layer.animation?.params?.[target] ?? [];
   }, []);
 
+  const paramAnimated = useCallback((layer: Layer, target: string): boolean => {
+    return paramKeyframesOf(layer, target).length > 0;
+  }, [paramKeyframesOf]);
+
+  // Keyframe under the playhead for `target`. Times are layer-local.
+  const paramKeyframeActive = useCallback((layer: Layer, target: string): boolean => {
+    const time = localTimeFor(layer, currentFrame / fps);
+    return paramKeyframesOf(layer, target).some(k => Math.abs(k.time - time) < 1e-4);
+  }, [currentFrame, fps, paramKeyframesOf]);
+
+  // Slider drags on an animated parameter are staged here and written as one
+  // keyframe on release, so a drag adds a single undo step instead of one per
+  // pixel. Static parameters bypass this and update live.
+  const [paramDraft, setParamDraft] = useState<Record<string, number>>({});
+  const paramDraftKey = (layer: Layer, target: string) => `${layer.id}|${target}`;
+
+  useEffect(() => {
+    // A draft belongs to one playhead position; moving the playhead or
+    // changing selection abandons it rather than writing the wrong keyframe.
+    setParamDraft({});
+  }, [primaryLayerId, currentFrame, fps]);
+
+  // Value shown in the inspector: staged drag, then the evaluated curve, then
+  // the static field.
+  const paramValueFor = useCallback((layer: Layer, target: string, fallback: number): number => {
+    const draft = paramDraft[paramDraftKey(layer, target)];
+    if (draft !== undefined) return draft;
+    const evaluated = paramValues[target];
+    if (evaluated !== undefined && paramAnimated(layer, target)) return evaluated;
+    return fallback;
+  }, [paramDraft, paramValues, paramAnimated]);
+
+  const stageParam = useCallback((layer: Layer, target: string, value: number) => {
+    setParamDraft(draft => ({ ...draft, [paramDraftKey(layer, target)]: value }));
+  }, []);
+
+  const commitStagedParam = useCallback(async (layer: Layer, target: string) => {
+    const key = paramDraftKey(layer, target);
+    const value = paramDraft[key];
+    if (value === undefined) return;
+    setParamDraft(draft => {
+      const next = { ...draft };
+      delete next[key];
+      return next;
+    });
+    if (!paramAnimated(layer, target) || layer.locked) return;
+    try {
+      await invoke("add_keyframe", {
+        layerId: layer.id,
+        property: target,
+        time: localTimeFor(layer, currentFrame / fps),
+        x: value,
+        easing: "Linear",
+      });
+      await refresh();
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not update keyframe");
+    }
+  }, [paramDraft, paramAnimated, currentFrame, fps, refresh, flashStatus]);
+
   const toggleParamKeyframe = useCallback(async (layer: Layer, target: string, value: number) => {
     if (layer.locked) {
       flashStatus("Layer is locked");
       return;
     }
-    const time = currentFrame / fps;
+    const time = localTimeFor(layer, currentFrame / fps);
     const existing = paramKeyframesOf(layer, target).find(
       k => Math.abs(k.time - time) < 1e-4,
     );
@@ -5229,8 +5321,12 @@ function App() {
                         <span
                           key={t}
                           className="kf-marker"
-                          style={{ left: timeToPx(t) }}
-                          title={layer.locked ? "Layer is locked" : `Keyframe @ ${round(t, 2)}s — double-click to remove`}
+                          // Stored times are layer-local; draw them on the
+                          // timeline at the clip's in point.
+                          style={{ left: timeToPx(layer.startTime + t) }}
+                          title={layer.locked
+                            ? "Layer is locked"
+                            : `Keyframe @ ${round(layer.startTime + t, 2)}s — double-click to remove`}
                           onDoubleClick={e => { e.stopPropagation(); void removeKeyframesAt(layer, t); }}
                         >
                           ◆
@@ -5882,18 +5978,17 @@ function App() {
                     <div className="prop-row">
                       <span className="prop-label">Volume</span>
                       <span className="prop-value">
-                        {Math.round((selectedLayer.volume ?? 1) * 100)}%
+                        {Math.round(paramValueFor(selectedLayer, "volume", selectedLayer.volume ?? 1) * 100)}%
+                        {paramAnimated(selectedLayer, "volume") ? " ◆" : ""}
                       </span>
                       <ParamKeyframeButton
-                        active={paramKeyframesOf(selectedLayer, "volume").some(
-                          k => Math.abs(k.time - currentFrame / fps) < 1e-4,
-                        )}
+                        active={paramKeyframeActive(selectedLayer, "volume")}
                         disabled={selectedLayer.locked}
                         title="Keyframe volume at playhead"
                         onClick={() => void toggleParamKeyframe(
                           selectedLayer,
                           "volume",
-                          selectedLayer.volume ?? 1,
+                          paramValueFor(selectedLayer, "volume", selectedLayer.volume ?? 1),
                         )}
                       />
                     </div>
@@ -5904,13 +5999,22 @@ function App() {
                         min={0}
                         max={2}
                         step={0.01}
-                        value={selectedLayer.volume ?? 1}
+                        value={paramValueFor(selectedLayer, "volume", selectedLayer.volume ?? 1)}
                         disabled={selectedLayer.locked}
                         onChange={e => {
                           const volume = Number(e.target.value);
+                          // An animated parameter is driven by its curve; the
+                          // static field would be ignored, so stage the drag and
+                          // write a keyframe at the playhead on release.
+                          if (paramAnimated(selectedLayer, "volume")) {
+                            stageParam(selectedLayer, "volume", volume);
+                            return;
+                          }
                           updateLayerField(selectedLayer, { volume }, true);
                           sendAudioGains({ id: selectedLayer.id, volume });
                         }}
+                        onPointerUp={() => void commitStagedParam(selectedLayer, "volume")}
+                        onBlur={() => void commitStagedParam(selectedLayer, "volume")}
                       />
                     </div>
                     <div className="prop-row">
@@ -6177,6 +6281,11 @@ function App() {
                         <div className="ae-params">
                           {schema.map(param => {
                             const val = (effect.params?.[param.key] as number) ?? param.default;
+                            const target = paramTargetFor(effect.effectId, param.key);
+                            const shown = selectedLayer
+                              ? paramValueFor(selectedLayer, target, val)
+                              : val;
+                            const animated = !!selectedLayer && paramAnimated(selectedLayer, target);
                             return (
                               <div className="ae-param-row" key={param.key}>
                                 <label className="ae-param-label">{param.label}</label>
@@ -6186,23 +6295,38 @@ function App() {
                                   min={param.min}
                                   max={param.max}
                                   step={param.step}
-                                  value={val}
+                                  value={shown}
                                   disabled={effectScope === "layer" && !!selectedLayer?.locked}
-                                  onChange={e => setEffectParam(effect.effectId, param.key, Number(e.target.value))}
+                                  onChange={e => {
+                                    const value = Number(e.target.value);
+                                    // An animated parameter is driven by its
+                                    // curve; writing the static value on each
+                                    // drag tick would only spam undo history.
+                                    if (animated && selectedLayer) {
+                                      stageParam(selectedLayer, target, value);
+                                      return;
+                                    }
+                                    setEffectParam(effect.effectId, param.key, value);
+                                  }}
+                                  onPointerUp={() => {
+                                    if (selectedLayer) void commitStagedParam(selectedLayer, target);
+                                  }}
+                                  onBlur={() => {
+                                    if (selectedLayer) void commitStagedParam(selectedLayer, target);
+                                  }}
                                 />
-                                <span className="ae-param-value">{round(val, 2)}</span>
+                                <span className="ae-param-value">
+                                  {round(shown, 2)}{animated ? " ◆" : ""}
+                                </span>
                                 {selectedLayer && (
                                   <ParamKeyframeButton
-                                    active={paramKeyframesOf(
-                                      selectedLayer,
-                                      paramTargetFor(effect.effectId, param.key),
-                                    ).some(k => Math.abs(k.time - currentFrame / fps) < 1e-4)}
+                                    active={paramKeyframeActive(selectedLayer, target)}
                                     disabled={!!selectedLayer.locked}
                                     title={`Keyframe ${param.label} at playhead`}
                                     onClick={() => void toggleParamKeyframe(
                                       selectedLayer,
-                                      paramTargetFor(effect.effectId, param.key),
-                                      val,
+                                      target,
+                                      shown,
                                     )}
                                   />
                                 )}
