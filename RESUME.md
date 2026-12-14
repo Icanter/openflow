@@ -994,7 +994,12 @@ only a fresh `audio_sync` applied them).
 - Every touched Rust file passes `rustfmt --emit stdout` (syntax/parse only).
 - **Rust was not compiled or tested locally**: the MSVC linker (`link.exe`)
   is not installed, so `cargo check` fails before type checking. CI is the
-  only real Rust validator and was not run because of the Actions quota.
+  only real Rust validator and could not run: on 2026-12-14 every dispatched
+  run (including `main` at the exact `e8388a0` commit that passed on
+  2026-12-11) finished in ~6 s with both jobs reporting zero steps, i.e. no
+  runner ever started. That is an account/quota problem, not a code problem;
+  re-dispatch `build.yml` with `bundle=false` on `integration/p0` once Actions
+  is running again.
 - Known risks: effect-param target strings must match between UI and compositor;
   roll-trim neighbour selection approximates tracks by layer-type family; GPU
   compositing remains a follow-up.
