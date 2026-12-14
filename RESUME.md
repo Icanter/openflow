@@ -951,6 +951,39 @@ only a fresh `audio_sync` applied them).
   wrong picture. It now takes an optional `comp_id` and uses the new
   `render_comp_frame_png`; the UI passes `activeCompId`.
 
+### Editing pass: animated values, marker drag, loop, meters, pre-comp export
+- **Layer-local keyframe clock.** `evaluate_layer`/`evaluate_layer_params` now
+  subtract `Layer.start_time` before sampling, matching what the compositor does
+  with `elapsed` and what `Layer::split_at` rebases. Keyframe editing commands
+  (`add_keyframe`, `toggleParamKeyframe`, `remove/update_keyframe`) and marker
+  placement all convert the playhead with `localTimeFor`, so a clip that starts
+  at 5 s shows its keys at 5 s + t while still sampling the right value.
+- **Inspector shows evaluated values.** Volume and effect-param sliders read the
+  sampled value at the playhead (diamond on the label marks an animated param).
+  Dragging an animated slider stages the value in `paramDraft` and writes one
+  keyframe on pointer-up/blur (`commitStagedParam`), so a drag is a single undo
+  step; static params still update live. Animated effect sliders skip the live
+  `setEffectParam` call for the same reason.
+- **Draggable keyframes.** `move_keyframes`/`move_keyframes_in` move a whole
+  time column (all params sharing one local time) in one history step. Markers
+  drag with a frame-snapped preview (`kfDrag`, `.kf-marker.dragging` via window
+  pointer listeners, ESC/cancel restores). `,`/`.` jump to the previous/next
+  keyframe of the selected layer.
+- **Loop playback.** Transport Loop button (`IconLoop`, `L` shortcut) wraps the
+  RAF clock inside the In/Out range, re-issuing `audio_seek` and `seek` so audio
+  and picture restart together. Falls back to clear playback when In >= Out.
+- **Output level meters.** The mixer stores the peak abs sample per channel in
+  every `fill` block; `audio::audio_levels` returns the latest pair and the
+  transport shows a two-bar meter polled a few times a second.
+- **Export the open pre-comp.** `export_video` takes an optional `comp_id`
+  (validated against `project.precomp`), resolves duration and frame size from
+  that pre-comp, renders through `render_comp_frame_rgba`, and builds the mix
+  from its flattened layers with `build_mix_clips_for`. The export dialog shows
+  an "Export open pre-comp" checkbox whenever a pre-comp is active.
+- **Z-order reorder.** `move_layer_order` swaps a layer with its neighbour in
+  the same composition list (history-safe, clamps at the edges). UI: Order ▲/▼
+  buttons in the Layer section plus `Ctrl+]`/`Ctrl+[`.
+
 ### Validation status
 - `tsc --noEmit` and `vite build` pass locally.
 - Every touched Rust file passes `rustfmt --emit stdout` (syntax/parse only).
@@ -958,6 +991,7 @@ only a fresh `audio_sync` applied them).
   is not installed, so `cargo check` fails before type checking. CI is the
   only real Rust validator and was not run because of the Actions quota.
 - Known risks: effect-param target strings must match between UI and compositor;
-  keyframe times are edited in timeline seconds but evaluated against layer-local
-  time (pre-existing convention); roll-trim neighbour selection approximates
-  tracks by layer-type family; GPU compositing remains a follow-up.
+  roll-trim neighbour selection approximates tracks by layer-type family; GPU
+  compositing remains a follow-up.
+- The keyframe clock mismatch noted in earlier revisions is fixed in this pass:
+  keyframes are layer-local everywhere (evaluation, editing, marker placement).

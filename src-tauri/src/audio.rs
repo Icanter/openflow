@@ -48,6 +48,10 @@ struct MixState {
     /// and the burst is ramped in/out to avoid edge clicks.
     scrub_start: Option<f64>,
     scrub_end: Option<f64>,
+    /// Peak absolute sample per channel in the most recent output block. The
+    /// meters poll this instead of re-reading the mix, so they stay cheap.
+    level_left: f32,
+    level_right: f32,
 }
 
 impl Default for MixState {
@@ -59,6 +63,8 @@ impl Default for MixState {
             clips: Vec::new(),
             scrub_start: None,
             scrub_end: None,
+            level_left: 0.0,
+            level_right: 0.0,
         }
     }
 }
@@ -75,6 +81,8 @@ enum Command {
     /// Play a short local burst starting at the given timeline time.
     Scrub(f64),
     Position(Sender<f64>),
+    /// Latest per-channel peak for the output meters.
+    Levels(Sender<(f32, f32)>),
 }
 
 /// Handle to the audio thread. Safe to store in Tauri managed state.
@@ -125,6 +133,15 @@ impl AudioEngine {
             rx.recv_timeout(Duration::from_millis(100)).unwrap_or(0.0)
         } else {
             0.0
+        }
+    }
+
+    fn levels(&self) -> (f32, f32) {
+        let (tx, rx) = channel();
+        if self.tx.send(Command::Levels(tx)).is_ok() {
+            rx.recv_timeout(Duration::from_millis(100)).unwrap_or((0.0, 0.0))
+        } else {
+            (0.0, 0.0)
         }
     }
 }
@@ -211,6 +228,9 @@ fn audio_thread(rx: Receiver<Command>) {
             Command::Position(reply) => {
                 let _ = reply.send(state.position);
             }
+            Command::Levels(reply) => {
+                let _ = reply.send((state.level_left, state.level_right));
+            }
         }
     }
 }
@@ -296,6 +316,8 @@ fn fill<T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>>(
     };
 
     let frames = data.len() / out_channels;
+    let mut level_left = 0.0f32;
+    let mut level_right = 0.0f32;
     {
         let clips = &state.clips;
         for (frame_index, frame) in data.chunks_mut(out_channels).enumerate() {
@@ -310,6 +332,8 @@ fn fill<T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>>(
                 left *= envelope;
                 right *= envelope;
             }
+            level_left = level_left.max(left.abs());
+            level_right = level_right.max(right.abs());
             for (channel, sample) in frame.iter_mut().enumerate() {
                 let value = match channel {
                     0 => left,
@@ -320,6 +344,10 @@ fn fill<T: cpal::SizedSample + cpal::Sample + cpal::FromSample<f32>>(
             }
         }
     }
+    // Publish the block peak for the UI meters. Values can pass 1.0 when a
+    // clip is boosted, so the frontend clamps instead of the mixer lying here.
+    state.level_left = level_left;
+    state.level_right = level_right;
 
     if playing {
         let next = position + frames as f64 / out_rate;
@@ -646,6 +674,13 @@ pub fn audio_scrub(time: f64, state: tauri::State<'_, AudioState>) -> Result<(),
 #[tauri::command]
 pub fn audio_position(state: tauri::State<'_, AudioState>) -> Result<f64, String> {
     Ok(state.0.lock().map_err(|err| err.to_string())?.position())
+}
+
+/// Peak output level per channel from the last mixed block, for the meters.
+/// Zero when nothing is playing or no output device is available.
+#[tauri::command]
+pub fn audio_levels(state: tauri::State<'_, AudioState>) -> Result<(f32, f32), String> {
+    Ok(state.0.lock().map_err(|err| err.to_string())?.levels())
 }
 
 #[cfg(test)]

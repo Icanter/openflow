@@ -1285,6 +1285,38 @@ fn redo(state: State<AppState>) -> Result<bool, String> {
 
 // ─── Layer Commands ──────────────────────────────────────────────────────────
 
+/// Move a layer one step in z-order inside its own composition.
+///
+/// `direction` is `1` toward the front (drawn later, on top) and `-1` toward the
+/// back. Layers at an edge stay put; the call is still a no-op success so the UI
+/// does not need to pre-check bounds.
+#[tauri::command]
+fn move_layer_order(
+    layer_id: String,
+    direction: i32,
+    state: State<AppState>,
+) -> Result<Project, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let step = direction.signum();
+    if step == 0 {
+        return Err("Direction must be non-zero".to_string());
+    }
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let (comp_id, index) = layer_location(project, id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    record_history(&state, project);
+    if let Some(layers) = layers_mut_for(project, comp_id) {
+        let last = layers.len().saturating_sub(1) as i32;
+        let target = (index as i32 + step).clamp(0, last);
+        if target != index as i32 {
+            layers.swap(index, target as usize);
+        }
+    }
+    project.touch();
+    Ok(project.clone())
+}
+
 #[tauri::command]
 fn add_layer(
     spec: NewLayerSpec,
@@ -2118,6 +2150,77 @@ fn remove_keyframe(
     let layer = layer.clone();
     project.touch();
     Ok(layer)
+}
+
+/// Re-time every keyframe at `from` to `to` (both layer-local seconds).
+///
+/// A timeline marker can carry several properties that share one time, so the
+/// drag moves them as a group in a single history step.
+#[tauri::command]
+fn move_keyframes(
+    layer_id: String,
+    from: f64,
+    to: f64,
+    state: State<AppState>,
+) -> Result<Layer, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    if project
+        .layer(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?
+        .locked
+    {
+        return Err("Layer is locked".to_string());
+    }
+    let to = to.max(0.0);
+    if (to - from).abs() < 1e-5 {
+        return project
+            .layer(id)
+            .cloned()
+            .ok_or_else(|| format!("Layer {layer_id} not found"));
+    }
+    record_history(&state, project);
+    let layer = project
+        .layer_mut(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    move_keyframes_in(&mut layer.animation, from, to);
+    let layer = layer.clone();
+    project.touch();
+    Ok(layer)
+}
+
+/// Shift keyframes at `from` to `to` in every animation channel, then re-sort so
+/// interpolation keeps working after a marker passes a neighbour.
+fn move_keyframes_in(
+    animation: &mut openflow_core::LayerAnimation,
+    from: f64,
+    to: f64,
+) {
+    fn retime<T>(frames: &mut Vec<Keyframe<T>>, from: f64, to: f64) {
+        let mut moved = false;
+        for keyframe in frames.iter_mut() {
+            if (keyframe.time - from).abs() < 1e-4 {
+                keyframe.time = to;
+                moved = true;
+            }
+        }
+        if moved {
+            frames.sort_by(|a, b| {
+                a.time
+                    .partial_cmp(&b.time)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+        }
+    }
+
+    retime(&mut animation.position, from, to);
+    retime(&mut animation.scale, from, to);
+    retime(&mut animation.rotation, from, to);
+    retime(&mut animation.opacity, from, to);
+    for frames in animation.params.values_mut() {
+        retime(frames, from, to);
+    }
 }
 
 /// Edit an existing keyframe in place. `time` identifies the keyframe; `x`/`y`
@@ -3173,6 +3276,7 @@ fn main() {
             undo,
             redo,
             add_layer,
+            move_layer_order,
             update_layer,
             create_precomp,
             explode_precomp,
@@ -3191,6 +3295,7 @@ fn main() {
             move_layers,
             add_keyframe,
             remove_keyframe,
+            move_keyframes,
             update_keyframe,
             evaluate_layer,
             evaluate_layer_params,
@@ -3224,6 +3329,7 @@ fn main() {
             audio::audio_seek,
             audio::audio_scrub,
             audio::audio_position,
+            audio::audio_levels,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

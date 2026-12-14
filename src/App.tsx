@@ -482,6 +482,14 @@ const IconFrame = () => (
     <rect x="2" y="2" width="12" height="12" rx="1" />
   </svg>
 );
+const IconLoop = () => (
+  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M11.5 2.5l2 2-2 2" />
+    <path d="M2.5 8V7a2.5 2.5 0 0 1 2.5-2.5h8.5" />
+    <path d="M4.5 13.5l-2-2 2-2" />
+    <path d="M13.5 8v1a2.5 2.5 0 0 1-2.5 2.5H2.5" />
+  </svg>
+);
 const IconSearch = () => (
   <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
     <path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85zm-5.242.656a5 5 0 1 1 0-10 5 5 0 0 1 0 10z" />
@@ -1009,6 +1017,8 @@ function App() {
   const [exportQuality, setExportQuality] = useState<ExportQuality>(readStoredExportQuality);
   const [exportAudio, setExportAudio] = useState(readStoredExportAudio);
   const [exportAudioOnly, setExportAudioOnly] = useState(false);
+  // Export the pre-comp currently open instead of the main composition.
+  const [exportPrecomp, setExportPrecomp] = useState(false);
   const [exportFps, setExportFps] = useState<ExportFpsChoice>(readStoredExportFps);
   const [exportFpsCustom, setExportFpsCustom] = useState(readStoredExportFpsCustom);
   const [exportCodec, setExportCodec] = useState<ExportCodec>(() =>
@@ -1021,6 +1031,9 @@ function App() {
   // slice for the next export, not part of the saved project.
   const [rangeStart, setRangeStart] = useState<number | null>(null);
   const [rangeEnd, setRangeEnd] = useState<number | null>(null);
+  // Loop playback over the current In/Out range. Off by default so it cannot
+  // surprise anyone expecting playback to run to the end.
+  const [loopEnabled, setLoopEnabled] = useState(false);
   const [exportFallback, setExportFallback] = useState("");
   const [exportRunning, setExportRunning] = useState(false);
   const [exportProgress, setExportProgress] = useState<ExportProgress | null>(null);
@@ -1032,6 +1045,9 @@ function App() {
   const _canvasRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef(0);
   const playingRef = useRef(false);
+  // Stereo output peaks for the transport meters. Decay is applied in the
+  // frontend because the mixer only reports one peak per audio block.
+  const [audioLevel, setAudioLevel] = useState<[number, number]>([0, 0]);
   // Shift-click range origin, the frontend clipboard, and the in-progress
   // timeline drag. The clipboard holds deep copies so later edits do not leak
   // into what will be pasted.
@@ -1527,6 +1543,26 @@ function App() {
   useEffect(() => {
     activeCompIdRef.current = activeCompId;
   }, [activeCompId]);
+
+  // Move the selection one step in z-order (later in the list renders on top).
+  const moveLayerOrder = useCallback(async (direction: -1 | 1) => {
+    if (!selectedLayer) return;
+    if (selectedLayer.locked) {
+      flashStatus("Layer is locked");
+      return;
+    }
+    try {
+      const p = await invoke<Project>("move_layer_order", {
+        layerId: selectedLayer.id,
+        direction,
+      });
+      applyProject(p);
+      flashStatus(direction > 0 ? "Layer moved forward" : "Layer moved backward");
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not reorder layers");
+    }
+  }, [selectedLayer, applyProject, flashStatus]);
 
   const refreshMissing = useCallback(async () => {
     try {
@@ -2255,6 +2291,26 @@ function App() {
     seekToFrame(frameRef.current + dir);
   }, [seekToFrame, pauseBackend]);
 
+  // Jump the playhead to the nearest keyframe of the selected layer.
+  const jumpToKeyframe = useCallback((dir: -1 | 1) => {
+    if (!selectedLayer) {
+      flashStatus("Select a layer first");
+      return;
+    }
+    const times = keyframeTimes(selectedLayer)
+      .map(time => selectedLayer.startTime + time)
+      .sort((a, b) => a - b);
+    const playhead = frameRef.current / fps;
+    const target = dir > 0
+      ? times.find(time => time > playhead + 1e-4)
+      : [...times].reverse().find(time => time < playhead - 1e-4);
+    if (target === undefined) {
+      flashStatus(dir > 0 ? "No keyframe after the playhead" : "No keyframe before the playhead");
+      return;
+    }
+    seekToFrame(Math.round(target * fps));
+  }, [selectedLayer, fps, seekToFrame, flashStatus]);
+
   // ── Export / render queue ──────────────────────────────────────────────────
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -2391,7 +2447,17 @@ function App() {
     }
 
     const quality = EXPORT_QUALITY[exportQuality];
-    const comp = project.composition;
+    // "Export this pre-comp" uses the open composition's size/duration/fps;
+    // the backend renders and mixes that comp instead of the main timeline.
+    const targetPrecomp = exportPrecomp ? activePrecomp : null;
+    const comp = targetPrecomp
+      ? {
+          width: targetPrecomp.width,
+          height: targetPrecomp.height,
+          duration: targetPrecomp.duration,
+          fps: project.composition.fps,
+        }
+      : project.composition;
     const compDuration = Math.max(0, comp.duration);
     // Resolve the session range against the composition. An empty or inverted
     // range means "full composition", matching the backend normalization.
@@ -2439,6 +2505,7 @@ function App() {
         rangeEnd: rangeValid ? exportEnd : undefined,
         fpsOverride: exportFps === "project" ? undefined : exportFpsValue,
         audioOnly: exportAudioOnly,
+        compId: targetPrecomp ? activeCompId ?? undefined : undefined,
       });
       const output = result.output;
       const fallback = result.fallback ?? "";
@@ -2479,7 +2546,7 @@ function App() {
     } finally {
       setExportRunning(false);
     }
-  }, [project, exportRunning, exportPath, exportQuality, exportScale, exportAudio, exportAudioOnly, exportFps, exportFpsCustom, exportCodec, exportBitrate, rangeStart, rangeEnd, flashStatus, pauseBackend]);
+  }, [project, activeCompId, activePrecomp, exportPrecomp, exportRunning, exportPath, exportQuality, exportScale, exportAudio, exportAudioOnly, exportFps, exportFpsCustom, exportCodec, exportBitrate, rangeStart, rangeEnd, flashStatus, pauseBackend]);
 
   const cancelExport = useCallback(() => {
     invoke("cancel_export").catch(console.error);
@@ -2506,6 +2573,20 @@ function App() {
     }
   }, [project, currentFrame, fps, activeCompId, flashStatus]);
 
+  // Loop window in frames. The In/Out points are timeline times; either can be
+  // missing, in which case the composition edge stands in.
+  const loopStartFrame = Math.min(
+    Math.max(0, Math.round((rangeStart ?? 0) * fps)),
+    Math.max(0, durationFrames - 1),
+  );
+  const loopEndFrame = Math.min(
+    Math.max(1, durationFrames),
+    Math.max(loopStartFrame + 1, Math.round((rangeEnd ?? duration) * fps)),
+  );
+  const loopActive = loopEnabled && loopEndFrame > loopStartFrame;
+  const loopRangeRef = useRef({ active: false, start: 0, end: 0 });
+  loopRangeRef.current = { active: loopActive, start: loopStartFrame, end: loopEndFrame };
+
   // Playback clock — back-pressured: only advances when compositor is idle.
   useEffect(() => {
     if (!playing) return;
@@ -2522,10 +2603,20 @@ function App() {
       if (acc >= 1 && !renderingRef.current) {
         const advance = Math.floor(acc);
         acc -= advance;
-        setCurrentFrame(f => {
-          const next = f + advance;
-          return next >= durationFrames ? next % durationFrames : next;
-        });
+        const current = frameRef.current;
+        let next = current + advance;
+        const loop = loopRangeRef.current;
+        if (loop.active && next >= loop.end) {
+          // Wrap inside the In/Out window and pull the audio mixer back with
+          // the picture so a loop does not drift out of sync.
+          const span = Math.max(1, loop.end - loop.start);
+          next = loop.start + ((next - loop.end) % span);
+          invoke("audio_seek", { time: next / fps }).catch(() => {});
+          invoke("seek", { time: next / fps }).catch(() => {});
+        }
+        if (next >= durationFrames) next %= durationFrames;
+        frameRef.current = next;
+        setCurrentFrame(next);
       }
       raf = requestAnimationFrame(tick);
     };
@@ -2573,6 +2664,31 @@ function App() {
     return () => window.clearInterval(timer);
   }, [playing, fps, durationFrames]);
 
+  // Output level meters. Poll the mixer's block peak while playing and let the
+  // bars fall between samples, so they read as a VU rather than flickering.
+  useEffect(() => {
+    if (!playing) {
+      setAudioLevel([0, 0]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      invoke<[number, number]>("audio_levels")
+        .then(([left, right]) => {
+          if (cancelled) return;
+          setAudioLevel(prev => [
+            Math.max(left, prev[0] * 0.7),
+            Math.max(right, prev[1] * 0.7),
+          ]);
+        })
+        .catch(() => {});
+    }, 60);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [playing]);
+
   // Space toggles playback, arrows step frames, Ctrl+Z/Y history, Ctrl+S/O files
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -2590,6 +2706,12 @@ function App() {
         void applyHistory("redo");
         return;
       }
+      // Z-order: Ctrl+] forward, Ctrl+[ backward.
+      if (mod && (e.key === "]" || e.key === "[")) {
+        e.preventDefault();
+        void moveLayerOrder(e.key === "]" ? 1 : -1);
+        return;
+      }
       if (mod && e.key.toLowerCase() === "s") {
         e.preventDefault();
         if (e.shiftKey) void saveProjectAs();
@@ -2604,6 +2726,18 @@ function App() {
       if (e.code === "Space") { e.preventDefault(); void togglePlay(); }
       if (e.code === "ArrowRight") { e.preventDefault(); stepFrame(1); }
       if (e.code === "ArrowLeft") { e.preventDefault(); stepFrame(-1); }
+      // Previous/next keyframe of the selected layer.
+      if (!mod && !e.altKey && (e.key === "," || e.key === ".")) {
+        e.preventDefault();
+        jumpToKeyframe(e.key === "." ? 1 : -1);
+        return;
+      }
+      if (!mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "l") {
+        e.preventDefault();
+        setLoopEnabled(!loopEnabled);
+        flashStatus(loopEnabled ? "Loop off" : "Looping In/Out");
+        return;
+      }
       // Mark an export in/out point at the playhead. Pre-comp editing has its
       // own local time base, so the range only applies to the main timeline.
       if (!mod && !e.altKey && !e.shiftKey && !activePrecomp) {
@@ -2627,7 +2761,7 @@ function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [togglePlay, stepFrame, applyHistory, saveProject, saveProjectAs, openProject, showProjectSettings, showNewProjectModal, exportOpen, fileMenuOpen, activePrecomp, duration, fps, flashStatus]);
+  }, [togglePlay, stepFrame, jumpToKeyframe, loopEnabled, moveLayerOrder, applyHistory, saveProject, saveProjectAs, openProject, showProjectSettings, showNewProjectModal, exportOpen, fileMenuOpen, activePrecomp, duration, fps, flashStatus]);
 
   // Evaluate the primary selected layer from the Rust animation engine
   useEffect(() => {
@@ -3901,6 +4035,83 @@ function App() {
     }
   }, [primaryLayerId, transform, currentFrame, fps, selectedLayer, refresh, flashStatus]);
 
+  // ── Timeline keyframe drag ────────────────────────────────────────────────
+  // A marker stands for every keyframe sharing one layer-local time, so a drag
+  // moves the whole column in a single history step. The preview lives in the
+  // ref until release; the project is only touched once.
+  const kfDragRef = useRef<{
+    layerId: string;
+    from: number;
+    to: number;
+    startX: number;
+    pxPerSecond: number;
+  } | null>(null);
+  const [kfDrag, setKfDrag] = useState<{ layerId: string; from: number; to: number } | null>(null);
+
+  const beginKeyframeDrag = useCallback((
+    event: ReactPointerEvent<HTMLSpanElement>,
+    layer: Layer,
+    time: number,
+  ) => {
+    if (layer.locked) {
+      flashStatus("Layer is locked");
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const pxPerSecond = Math.max(1e-6, timeToPx(1) - timeToPx(0));
+    kfDragRef.current = {
+      layerId: layer.id,
+      from: time,
+      to: time,
+      startX: event.clientX,
+      pxPerSecond,
+    };
+    setKfDrag({ layerId: layer.id, from: time, to: time });
+  }, [timeToPx, flashStatus]);
+
+  const finishKeyframeDrag = useCallback(async () => {
+    const drag = kfDragRef.current;
+    kfDragRef.current = null;
+    setKfDrag(null);
+    if (!drag || Math.abs(drag.to - drag.from) < 1e-4) return;
+    try {
+      await invoke("move_keyframes", {
+        layerId: drag.layerId,
+        from: drag.from,
+        to: drag.to,
+      });
+      await refresh();
+      flashStatus(`Keyframe moved to ${round(drag.to, 2)}s`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not move keyframe");
+    }
+  }, [refresh, flashStatus]);
+
+  const draggingKeyframe = kfDrag !== null;
+  useEffect(() => {
+    if (!draggingKeyframe) return;
+    const onMove = (event: PointerEvent) => {
+      const drag = kfDragRef.current;
+      if (!drag) return;
+      const delta = (event.clientX - drag.startX) / drag.pxPerSecond;
+      // Snap to whole frames and stay inside the clip.
+      const to = Math.max(0, Math.round((drag.from + delta) * fps) / fps);
+      drag.to = to;
+      setKfDrag({ layerId: drag.layerId, from: drag.from, to });
+    };
+    const onUp = () => { void finishKeyframeDrag(); };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+  }, [draggingKeyframe, fps, finishKeyframeDrag]);
+
   const removeKeyframesAt = useCallback(async (layer: Layer, time: number) => {
     if (layer.locked) {
       flashStatus("Layer is locked");
@@ -4956,8 +5167,24 @@ function App() {
               </button>
               <button className="trans-btn" title="Next frame (→)" onClick={() => stepFrame(1)}><IconFrame /></button>
               <button className="trans-btn" title="Go to end" onClick={() => seekToFrame(durationFrames)}><IconStart /></button>
+              <button
+                className={`trans-btn loop-btn${loopActive ? " on" : ""}`}
+                title={loopActive
+                  ? "Looping the In/Out range — click to stop (L)"
+                  : "Loop the In/Out range (L)"}
+                onClick={() => setLoopEnabled(value => !value)}
+              >
+                <IconLoop />
+              </button>
             </div>
             <div className="transport-extra">
+              <div className="level-meter" title="Output level (L/R)">
+                {[audioLevel[0], audioLevel[1]].map((level, channel) => (
+                  <span className="level-bar" key={channel}>
+                    <i style={{ height: `${Math.min(100, Math.round(level * 100))}%` }} />
+                  </span>
+                ))}
+              </div>
               <label className="master-volume" title="Master volume">
                 <IconAudio />
                 <input
@@ -5317,21 +5544,28 @@ function App() {
                           </>
                         )}
                       </div>
-                      {kfs.map(t => (
-                        <span
-                          key={t}
-                          className="kf-marker"
-                          // Stored times are layer-local; draw them on the
-                          // timeline at the clip's in point.
-                          style={{ left: timeToPx(layer.startTime + t) }}
-                          title={layer.locked
-                            ? "Layer is locked"
-                            : `Keyframe @ ${round(layer.startTime + t, 2)}s — double-click to remove`}
-                          onDoubleClick={e => { e.stopPropagation(); void removeKeyframesAt(layer, t); }}
-                        >
-                          ◆
-                        </span>
-                      ))}
+                      {kfs.map(t => {
+                        const dragging = kfDrag !== null
+                          && kfDrag.layerId === layer.id
+                          && Math.abs(kfDrag.from - t) < 1e-4;
+                        const at = layer.startTime + (dragging ? kfDrag.to : t);
+                        return (
+                          <span
+                            key={t}
+                            className={`kf-marker${dragging ? " dragging" : ""}`}
+                            // Stored times are layer-local; draw them on the
+                            // timeline at the clip's in point.
+                            style={{ left: timeToPx(at) }}
+                            title={layer.locked
+                              ? "Layer is locked"
+                              : `Keyframe @ ${round(at, 2)}s — drag to move, double-click to remove`}
+                            onPointerDown={e => beginKeyframeDrag(e, layer, t)}
+                            onDoubleClick={e => { e.stopPropagation(); void removeKeyframesAt(layer, t); }}
+                          >
+                            ◆
+                          </span>
+                        );
+                      })}
                     </div>
                   </div>
                 );
@@ -6104,6 +6338,27 @@ function App() {
                     <span className="prop-value">{selectedLayer.layerType}</span>
                   </div>
                   <div className="prop-row">
+                    <span className="prop-label">Order</span>
+                    <span className="prop-value">
+                      <button
+                        className="prop-mini-btn"
+                        title="Send backward (Ctrl+[)"
+                        disabled={selectedLayer.locked}
+                        onClick={() => void moveLayerOrder(-1)}
+                      >
+                        ▼
+                      </button>
+                      <button
+                        className="prop-mini-btn"
+                        title="Bring forward (Ctrl+])"
+                        disabled={selectedLayer.locked}
+                        onClick={() => void moveLayerOrder(1)}
+                      >
+                        ▲
+                      </button>
+                    </span>
+                  </div>
+                  <div className="prop-row">
                     <span className="prop-label">Blend Mode</span>
                     <select
                       className="prop-select"
@@ -6572,6 +6827,20 @@ function App() {
                   Audio only (16-bit PCM .wav)
                 </label>
               </div>
+
+              {activePrecomp && (
+                <div className="export-field">
+                  <label className="export-checkbox" title="Render the composition you are editing instead of the main timeline">
+                    <input
+                      type="checkbox"
+                      checked={exportPrecomp}
+                      disabled={exportRunning}
+                      onChange={e => setExportPrecomp(e.target.checked)}
+                    />
+                    Export “{activePrecomp.name}” instead of the main timeline
+                  </label>
+                </div>
+              )}
 
               {!exportAudioOnly && (
                 <div className="export-field">

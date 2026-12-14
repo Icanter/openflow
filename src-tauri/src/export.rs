@@ -1,6 +1,6 @@
 use crate::AppState;
 use openflow_core::{Layer, LayerType, Project};
-use openflow_gpu::compositor::{render_comp_frame_png, render_frame_rgba};
+use openflow_gpu::compositor::{render_comp_frame_png, render_comp_frame_rgba, render_frame_rgba};
 use openflow_media::audio::decode_audio_file_range;
 use openflow_media::encoder::{
     bitrate_bps_from_mbps, AudioSpec, EncodeOptions, VideoCodec, VideoEncoder,
@@ -239,12 +239,19 @@ fn volume_curve(layer: &Layer) -> Vec<(f64, f64)> {
 /// skipped, and a layer whose media has no decodable audio is logged and
 /// dropped instead of failing the export.
 fn build_mix_clips(project: &Project) -> Vec<MixClip> {
+    build_mix_clips_for(project, &project.layers)
+}
+
+/// Mix clips for one composition's layer list. The main composition passes
+/// `project.layers`; exporting a pre-comp passes its own layers, which are
+/// already relative to that composition's zero.
+fn build_mix_clips_for(project: &Project, layers: &[Layer]) -> Vec<MixClip> {
     // Flatten pre-comp references into timeline-positioned media layers, so a
     // nested composition contributes its audio exactly like a top-level one.
     let mut flat = Vec::new();
     flatten_audio_layers(
         project,
-        &project.layers,
+        layers,
         0.0,
         1.0,
         1.0,
@@ -589,6 +596,7 @@ pub async fn export_video(
     range_end: Option<f64>,
     fps_override: Option<f64>,
     audio_only: Option<bool>,
+    comp_id: Option<String>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     export_state: State<'_, ExportState>,
@@ -603,6 +611,31 @@ pub async fn export_video(
     export_state.cancel.store(false, Ordering::SeqCst);
 
     let project = clone_project(&state)?;
+    // `Some(id)` exports that pre-comp instead of the main composition. An
+    // unknown id is an error rather than a silent fallback, so the caller never
+    // gets the wrong picture.
+    let comp = match comp_id.as_deref() {
+        Some(raw) if !raw.is_empty() => {
+            let id = uuid::Uuid::parse_str(raw).map_err(|e| e.to_string())?;
+            if project.precomp(id).is_none() {
+                return Err(format!("Composition {raw} not found"));
+            }
+            Some(id)
+        }
+        _ => None,
+    };
+    let comp_duration = comp
+        .and_then(|id| project.precomp(id))
+        .map(|precomp| precomp.duration)
+        .unwrap_or(project.composition.duration);
+    let comp_width = comp
+        .and_then(|id| project.precomp(id))
+        .map(|precomp| precomp.width)
+        .unwrap_or(project.composition.width);
+    let comp_height = comp
+        .and_then(|id| project.precomp(id))
+        .map(|precomp| precomp.height)
+        .unwrap_or(project.composition.height);
     let audio_only = audio_only.unwrap_or(false);
     let output = if audio_only {
         normalize_audio_output(&path)?
@@ -626,13 +659,11 @@ pub async fn export_video(
         bitrate_bps: bitrate_mbps.and_then(bitrate_bps_from_mbps),
     };
 
-    let (range_start, range_end) =
-        normalize_range(range_start, range_end, project.composition.duration);
+    let (range_start, range_end) = normalize_range(range_start, range_end, comp_duration);
     let fps = normalize_fps(fps_override, project.composition.fps);
     let total = (((range_end - range_start) * fps).round() as u64).max(1);
-    let target_width = ((project.composition.width.max(2) as f64 * scale).round() as u32).max(2);
-    let target_height =
-        ((project.composition.height.max(2) as f64 * scale).round() as u32).max(2);
+    let target_width = ((comp_width.max(2) as f64 * scale).round() as u32).max(2);
+    let target_height = ((comp_height.max(2) as f64 * scale).round() as u32).max(2);
 
     let app_handle = app.clone();
     let cancel = export_state.cancel.clone();
@@ -650,7 +681,10 @@ pub async fn export_video(
         // there is nothing to mux and the file stays video-only. An audio-only
         // export always decodes, because a silent WAV would not be useful.
         let mix_clips = if include_audio.unwrap_or(true) || audio_only {
-            build_mix_clips(&project)
+            match comp.and_then(|id| project.precomp(id)) {
+                Some(precomp) => build_mix_clips_for(&project, &precomp.layers),
+                None => build_mix_clips(&project),
+            }
         } else {
             Vec::new()
         };
@@ -698,8 +732,17 @@ pub async fn export_video(
                 }
 
                 let time = range_start + frame as f64 / fps;
-                let rendered = render_frame_rgba(&project, time, Some(target_width), target_width)
-                    .map_err(|e| e.to_string())?;
+                let rendered = match comp {
+                    Some(comp_id) => render_comp_frame_rgba(
+                        &project,
+                        Some(comp_id),
+                        time,
+                        Some(target_width),
+                        target_width,
+                    ),
+                    None => render_frame_rgba(&project, time, Some(target_width), target_width),
+                }
+                .map_err(|e| e.to_string())?;
                 last_width = rendered.width;
                 last_height = rendered.height;
 
