@@ -1051,6 +1051,31 @@ only a fresh `audio_sync` applied them).
   `channel_curves_leave_other_channels_and_alpha_alone`,
   `curves_without_stored_text_return_false_for_legacy_fallback`.
 
+### Effect workflow: browser and stack reordering (2026-12-14)
+- **Browser.** `EFFECT_PRESETS` became `EFFECT_LIBRARY` (`{name, category}`) using
+  the six existing groups as categories. The Effects panel gained a search box
+  and category chips (`All`, `Favourites`, Blur, Colour, Stylise, Light, Distort,
+  Composite); `filteredEffects` combines the category, favourites and a
+  case-insensitive name search. Chips are now a `<div>` wrapping an apply
+  `<button>` and a favourite `<button>` (nested buttons are invalid HTML), with a
+  zero-result state and a **Clear filters** action.
+- **Favourites.** Persisted in `localStorage["openflow.effect-favorites"]`
+  (parsed defensively on load) and toggled with a star; the `Favourites` chip
+  lists them in library order.
+- **Reorder.** `move_effect(effect_id, delta)` and
+  `move_layer_effect(layer_id, effect_id, delta)` remove and re-insert an entry
+  in the project / layer effect vector, clamped at the edges, one history step
+  per move; the layer variant enforces the locked check and reaches pre-comp
+  layers via `layer_any`/`layer_mut_any`. The compositor already walks the vector
+  in order, so no pass code changed. UI adds `↑`/`↓` buttons to every applied
+  effect, disabled at the ends and while the layer is locked.
+- No new tests: reordering is a bounds-checked remove/insert with no pure helper
+  worth extracting. `tsc --noEmit` and `vite build` pass and the new Rust block
+  is `rustfmt --edition 2021` clean; CI is still unavailable.
+- Deliberately deferred: applying the same effect twice. `ActiveEffect` is keyed
+  by `effect_id` (and effect-param keyframes use `effect:<id>:<param>`), so
+  duplicates need per-instance IDs across the commands, keyframe targets and UI.
+
 ### Validation status
 - `tsc --noEmit` and `vite build` pass locally.
 - Every touched Rust file passes `rustfmt --emit stdout` (syntax/parse only).
