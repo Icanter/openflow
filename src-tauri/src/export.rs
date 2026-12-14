@@ -1,6 +1,6 @@
 use crate::AppState;
 use openflow_core::{Layer, LayerType, Project};
-use openflow_gpu::compositor::{render_frame_png, render_frame_rgba};
+use openflow_gpu::compositor::{render_comp_frame_png, render_frame_rgba};
 use openflow_media::audio::decode_audio_file_range;
 use openflow_media::encoder::{
     bitrate_bps_from_mbps, AudioSpec, EncodeOptions, VideoCodec, VideoEncoder,
@@ -856,19 +856,28 @@ pub async fn export_video(
 }
 
 /// Export a single fully-composited frame as PNG.
+///
+/// `comp_id` selects a pre-comp; omitting it exports the main composition.
 #[tauri::command]
 pub async fn export_frame(
     path: String,
     time_seconds: f64,
+    comp_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     let project = clone_project(&state)?;
+    let comp = match comp_id.as_deref() {
+        Some(raw) if !raw.is_empty() => {
+            Some(uuid::Uuid::parse_str(raw).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
     let output = normalize_output(&path, "png")?;
     ensure_output_folder(&output)?;
 
     tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let png =
-            render_frame_png(&project, time_seconds.max(0.0), None).map_err(|e| e.to_string())?;
+        let png = render_comp_frame_png(&project, comp, time_seconds.max(0.0), None)
+            .map_err(|e| e.to_string())?;
         std::fs::write(&output, png)
             .map_err(|e| format!("Could not write {}: {e}", output.display()))?;
         Ok(output.to_string_lossy().to_string())

@@ -184,6 +184,90 @@ function layersForComp(project: Project, compId: string | null): Layer[] {
   return (project.precomps ?? []).find(precomp => precomp.id === compId)?.layers ?? [];
 }
 
+/// Maximum pre-comp nesting, mirroring `openflow_core::MAX_PRECOMP_DEPTH`.
+const MAX_PRECOMP_DEPTH = 8;
+
+// Effective audio gain of a layer, mirroring `Layer::effective_gain`: mute
+// wins, otherwise volume is clamped to the mixer's 0..=4 range.
+function layerGain(layer: Layer): number {
+  if (layer.muted) return 0;
+  const volume = layer.volume ?? 1;
+  return Math.max(0, Math.min(4, Number.isFinite(volume) ? volume : 1));
+}
+
+// One media layer mapped onto the active composition's timeline.
+interface FlatAudio {
+  layer: Layer;
+  path: string;
+  /// Clip start/duration in the active composition's seconds.
+  start: number;
+  duration: number;
+  /// Cumulative speed of the containing pre-comps.
+  containerScale: number;
+  /// Product of the containing pre-comp layers' gains.
+  gainScale: number;
+}
+
+// Walk `layers` and flatten every media layer, including the ones inside nested
+// pre-comps, onto the active composition's timeline.
+//
+// Mirrors `flatten_audio_layers` in `src-tauri/src/export.rs` so preview and
+// export hear the same clips. `offset` is the timeline time of the container's
+// local zero, `timeScale` converts container-local seconds to timeline seconds,
+// and `limit` clamps clips to the enclosing pre-comp layer's out point. Without
+// this the preview mixer would drop audio that lives inside a pre-comp while
+// export played it.
+function flattenAudioLayers(
+  project: Project,
+  layers: Layer[],
+  offset: number,
+  timeScale: number,
+  gainScale: number,
+  depth: number,
+  limit: number,
+  out: FlatAudio[],
+): void {
+  if (depth > MAX_PRECOMP_DEPTH) return;
+  for (const layer of layers) {
+    if (!layer.visible || !layer.enabled || layer.duration <= 0) continue;
+    const start = offset + Math.max(0, layer.startTime) / timeScale;
+    const end = Math.min(start + layer.duration / timeScale, limit);
+    if (!(end > start)) continue;
+    if (layer.layerType === "Precomp") {
+      const precomp = layer.precompId
+        ? (project.precomps ?? []).find(entry => entry.id === layer.precompId)
+        : undefined;
+      if (!precomp) continue;
+      const speed = clampSpeed(layer.speed ?? 1);
+      const sourceIn = layer.mediaOffset ?? 0;
+      // `source_time_from_local` maps local elapsed seconds into the nested
+      // comp; invert it to place the nested zero.
+      const innerOffset = offset + (layer.startTime - sourceIn / speed) / timeScale;
+      flattenAudioLayers(
+        project,
+        precomp.layers,
+        innerOffset,
+        timeScale * speed,
+        gainScale * layerGain(layer),
+        depth + 1,
+        end,
+        out,
+      );
+      continue;
+    }
+    if (layer.layerType !== "Video" && layer.layerType !== "Audio") continue;
+    if (!layer.mediaPath) continue;
+    out.push({
+      layer,
+      path: layer.mediaPath,
+      start,
+      duration: end - start,
+      containerScale: timeScale,
+      gainScale,
+    });
+  }
+}
+
 // Per-layer playback speed range, mirrored by `openflow-core`.
 const MIN_SPEED = 0.1;
 const MAX_SPEED = 8.0;
@@ -1213,8 +1297,10 @@ function App() {
   const waveformRequestsRef = useRef(new Set<string>());
 
   // Audio layers, plus the audio track of video layers, feed the preview mixer.
-  // Muted layers still produce a clip (with zero gain) so the gain list stays
-  // aligned with the last audio_sync order.
+  // Pre-comps are flattened onto the active composition's timeline first so
+  // nested audio plays in preview exactly as it does in export. Muted layers
+  // still produce a clip (with zero gain) so the gain list stays aligned with
+  // the last audio_sync order.
   const buildAudioClips = useCallback((override?: {
     id: string;
     volume?: number;
@@ -1223,18 +1309,26 @@ function App() {
     duration?: number;
   }): AudioClipSpec[] => {
     const clips: AudioClipSpec[] = [];
+    const flat: FlatAudio[] = [];
+    if (project) {
+      flattenAudioLayers(
+        project,
+        layers,
+        0,
+        1,
+        1,
+        0,
+        Number.POSITIVE_INFINITY,
+        flat,
+      );
+    }
     // Solo is contextual: as soon as one audible layer is soloed, every
-    // non-soloed layer is mixed at zero gain.
-    const anySolo = layers.some(layer =>
-      !!layer.solo
-      && layer.visible
-      && layer.enabled
-      && !!layer.mediaPath
-      && (layer.layerType === "Audio" || layer.layerType === "Video"));
+    // non-soloed layer is mixed at zero gain. Flattened media layers already
+    // exclude hidden/disabled containers.
+    const anySolo = flat.some(entry => !!entry.layer.solo);
     const master = Math.max(0, Math.min(4, masterVolume));
-    for (const layer of layers) {
-      if (!layer.visible || !layer.enabled || !layer.mediaPath) continue;
-      if (layer.layerType !== "Audio" && layer.layerType !== "Video") continue;
+    for (const entry of flat) {
+      const layer = entry.layer;
       const volume = override?.id === layer.id && override.volume !== undefined
         ? override.volume
         : layer.volume ?? 1;
@@ -1242,19 +1336,25 @@ function App() {
         ? override.muted
         : layer.muted ?? false;
       const soloed = !anySolo || !!layer.solo;
-      const speed = override?.id === layer.id && override.speed !== undefined
+      const layerSpeed = override?.id === layer.id && override.speed !== undefined
         ? override.speed
         : clampSpeed(layer.speed ?? 1);
-      const duration = override?.id === layer.id && override.duration !== undefined
+      const layerDuration = override?.id === layer.id && override.duration !== undefined
         ? override.duration
         : layer.duration;
       clips.push({
-        path: layer.mediaPath,
-        start: layer.startTime,
-        duration,
+        path: entry.path,
+        start: entry.start,
+        // Nested clips occupy `layer.duration / containerScale` seconds of the
+        // active composition's timeline, and consume source at the product of
+        // the container and clip speeds.
+        duration: layerDuration / entry.containerScale,
         offset: layer.mediaOffset ?? 0,
-        gain: muted || !soloed ? 0 : Math.max(0, Math.min(4, volume)) * master,
-        speed,
+        gain:
+          muted || !soloed
+            ? 0
+            : Math.max(0, Math.min(4, volume)) * entry.gainScale * master,
+        speed: entry.containerScale * layerSpeed,
         sourceDuration: layer.mediaDuration ?? null,
         fadeIn: Math.max(0, layer.fadeIn ?? 0),
         fadeOut: Math.max(0, layer.fadeOut ?? 0),
@@ -1266,7 +1366,7 @@ function App() {
       });
     }
     return clips;
-  }, [layers, masterVolume]);
+  }, [project, layers, masterVolume]);
 
   // Apply volume/mute/fade/pan changes to the running mixer without
   // re-decoding. `audio_params` keeps the decoded samples and updates the
@@ -2390,13 +2490,14 @@ function App() {
       const output = await invoke<string>("export_frame", {
         path: chosen,
         timeSeconds: currentFrame / fps,
+        compId: activeCompId ?? undefined,
       });
       flashStatus(`Frame saved to ${output.split(/[\\/]/).pop()}`);
     } catch (e) {
       setExportError(String(e));
       flashStatus("Frame export failed");
     }
-  }, [project, currentFrame, fps, flashStatus]);
+  }, [project, currentFrame, fps, activeCompId, flashStatus]);
 
   // Playback clock — back-pressured: only advances when compositor is idle.
   useEffect(() => {

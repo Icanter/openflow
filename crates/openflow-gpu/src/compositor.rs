@@ -149,6 +149,24 @@ pub fn render_frame_png(
     encode_png(&frame.rgba, frame.width, frame.height)
 }
 
+/// Render a frame of any composition (main or a pre-comp) as PNG bytes.
+///
+/// Frame export uses this so saving a still while a pre-comp is open captures
+/// that pre-comp, not the main composition at the same time.
+pub fn render_comp_frame_png(
+    project: &Project,
+    comp_id: Option<Uuid>,
+    time_seconds: f64,
+    max_width: Option<u32>,
+) -> Result<Vec<u8>> {
+    let media_width = max_width.unwrap_or_else(|| match comp_id.and_then(|id| project.precomp(id)) {
+        Some(precomp) => precomp.width.max(1),
+        None => project.composition.width.max(1),
+    });
+    let frame = render_comp_frame_rgba(project, comp_id, time_seconds, max_width, media_width)?;
+    encode_png(&frame.rgba, frame.width, frame.height)
+}
+
 /// Render a frame of any composition (main or a pre-comp) as a base64 PNG
 /// data URL.
 pub fn render_comp_frame_scaled(

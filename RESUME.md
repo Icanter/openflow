@@ -937,6 +937,20 @@ Fixed during the audit: `audio_params` now also accepts `volumeKeys`, so
 animated volume curves reach the running mixer without a re-decode (previously
 only a fresh `audio_sync` applied them).
 
+### Follow-up fixes (post-audit)
+- **Pre-comp audio in preview.** `buildAudioClips` only walked the active
+  composition's own layer list, so audio inside a nested pre-comp was silent in
+  playback while export (which flattens pre-comps) played it. `App.tsx` now
+  flattens the active composition through `flattenAudioLayers`, mirroring
+  `flatten_audio_layers` in `export.rs` (same offset/time-scale/gain math,
+  depth cap, clip clamped to the enclosing pre-comp's out point). Clip duration
+  and speed are expressed in the active composition's time base, so nested
+  layers decode the same source window as export.
+- **Frame export respects the open pre-comp.** `export_frame` always rendered
+  the main composition, so saving a still while a pre-comp was open captured the
+  wrong picture. It now takes an optional `comp_id` and uses the new
+  `render_comp_frame_png`; the UI passes `activeCompId`.
+
 ### Validation status
 - `tsc --noEmit` and `vite build` pass locally.
 - Every touched Rust file passes `rustfmt --emit stdout` (syntax/parse only).
