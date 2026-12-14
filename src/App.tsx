@@ -7378,7 +7378,9 @@ function CurveEffectEditor({
 
   const startDrag = (index: number) => (event: ReactPointerEvent<SVGCircleElement>) => {
     if (disabled || event.button !== 0) return;
-    event.preventDefault();
+    // No preventDefault here: cancelling pointerdown suppresses the
+    // compatibility click/dblclick events, and double-click is how a point is
+    // removed. `touch-action: none` already keeps touch drags from scrolling.
     event.stopPropagation();
     event.currentTarget.setPointerCapture(event.pointerId);
     lastSentRef.current = `${channel}|${formatCurveText(points)}`;
