@@ -573,27 +573,68 @@ const IconLink = ({ broken = false }: { broken?: boolean }) => (
 );
 
 // ─── Constants ───────────────────────────────────────────────────────────────
-const EFFECT_PRESETS = [
+interface EffectEntry {
+  name: string;
+  category: string;
+}
+
+const EFFECT_LIBRARY: EffectEntry[] = [
   // ── Blur & sharpness ──
-  "Gaussian Blur", "Motion Blur", "Radial Blur",
+  { name: "Gaussian Blur", category: "Blur" },
+  { name: "Motion Blur", category: "Blur" },
+  { name: "Radial Blur", category: "Blur" },
   // ── Colour ──
-  "Brightness-Contrast", "Color Balance", "Levels", "Curves",
-  "Saturation", "Vibrance", "Hue Rotate", "Temperature",
-  "Exposure", "Grayscale", "Sepia", "Invert",
-  "Posterize", "Solarize", "Color Phase",
+  { name: "Brightness-Contrast", category: "Colour" },
+  { name: "Color Balance", category: "Colour" },
+  { name: "Levels", category: "Colour" },
+  { name: "Curves", category: "Colour" },
+  { name: "Saturation", category: "Colour" },
+  { name: "Vibrance", category: "Colour" },
+  { name: "Hue Rotate", category: "Colour" },
+  { name: "Temperature", category: "Colour" },
+  { name: "Exposure", category: "Colour" },
+  { name: "Grayscale", category: "Colour" },
+  { name: "Sepia", category: "Colour" },
+  { name: "Invert", category: "Colour" },
+  { name: "Posterize", category: "Colour" },
+  { name: "Solarize", category: "Colour" },
+  { name: "Color Phase", category: "Colour" },
   // ── Stylise ──
-  "Noise", "Film Grain", "Sharpen", "Pixelate", "Mosaic",
-  "Edge Detect", "Emboss", "Threshold", "Dither",
-  "Halftone", "Scanlines", "CRT", "Glitch",
-  // ── Light & lens ──
-  "Glow", "Bloom", "Lens Flare", "Vignette",
+  { name: "Noise", category: "Stylise" },
+  { name: "Film Grain", category: "Stylise" },
+  { name: "Sharpen", category: "Stylise" },
+  { name: "Pixelate", category: "Stylise" },
+  { name: "Mosaic", category: "Stylise" },
+  { name: "Edge Detect", category: "Stylise" },
+  { name: "Emboss", category: "Stylise" },
+  { name: "Threshold", category: "Stylise" },
+  { name: "Dither", category: "Stylise" },
+  { name: "Halftone", category: "Stylise" },
+  { name: "Scanlines", category: "Stylise" },
+  { name: "CRT", category: "Stylise" },
+  { name: "Glitch", category: "Stylise" },
+  // ── Light ──
+  { name: "Glow", category: "Light" },
+  { name: "Bloom", category: "Light" },
+  { name: "Lens Flare", category: "Light" },
+  { name: "Vignette", category: "Light" },
   // ── Distortion ──
-  "Distort", "Fish Eye", "Warp", "Twirl",
-  "Ripple", "Glass", "Kaleidoscope", "Mirror",
+  { name: "Distort", category: "Distort" },
+  { name: "Fish Eye", category: "Distort" },
+  { name: "Warp", category: "Distort" },
+  { name: "Twirl", category: "Distort" },
+  { name: "Ripple", category: "Distort" },
+  { name: "Glass", category: "Distort" },
+  { name: "Kaleidoscope", category: "Distort" },
+  { name: "Mirror", category: "Distort" },
   // ── Composite ──
-  "Chromatic Aberration", "Depth of Field", "Tilt Shift",
-  "Opacity",
+  { name: "Chromatic Aberration", category: "Composite" },
+  { name: "Depth of Field", category: "Composite" },
+  { name: "Tilt Shift", category: "Composite" },
+  { name: "Opacity", category: "Composite" },
 ];
+
+const EFFECT_CATEGORIES = ["All", "Favourites", "Blur", "Colour", "Stylise", "Light", "Distort", "Composite"];
 
 interface EffectParam {
   key: string;
@@ -1072,6 +1113,19 @@ function App() {
   // the "Selected layer" effect scope.
   const [primaryLayerId, setPrimaryLayerId] = useState<string | null>(null);
   const [effectScope, setEffectScope] = useState<EffectScope>("project");
+  // Effect browser: search, category filter and favourites.
+  const [effectQuery, setEffectQuery] = useState("");
+  const [effectCategory, setEffectCategory] = useState("All");
+  const [effectFavorites, setEffectFavorites] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("openflow.effect-favorites");
+      if (!raw) return [];
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+    } catch {
+      return [];
+    }
+  });
   const [transform, setTransform] = useState<EvaluatedTransform | null>(null);
   const [projectFilter, setProjectFilter] = useState("");
   const [addMenuOpen, setAddMenuOpen] = useState(false);
@@ -1434,6 +1488,16 @@ function App() {
   const activeEffects = effectScope === "layer"
     ? (selectedLayer?.effects ?? [])
     : (project?.effects ?? []);
+  // Effect browser filtering: category chip + favourites + free-text search.
+  const trimmedEffectQuery = effectQuery.trim().toLowerCase();
+  const filteredEffects = EFFECT_LIBRARY.filter(entry => {
+    if (effectCategory === "Favourites") {
+      if (!effectFavorites.includes(entry.name)) return false;
+    } else if (effectCategory !== "All" && entry.category !== effectCategory) {
+      return false;
+    }
+    return !trimmedEffectQuery || entry.name.toLowerCase().includes(trimmedEffectQuery);
+  });
   // Source trim window shown in the properties panel. The out point follows
   // the speed: `duration` timeline seconds consume `duration * speed` source
   // seconds.
@@ -4579,6 +4643,46 @@ function App() {
     }
   }, [effectScope, selectedLayer, replaceLayer, invalidatePreview, flashStatus]);
 
+  const moveEffect = useCallback(async (effectId: string, delta: number) => {
+    if (effectScope === "layer") {
+      if (!selectedLayer) return;
+      if (selectedLayer.locked) {
+        flashStatus("Layer is locked");
+        return;
+      }
+      try {
+        const updated = await invoke<Layer>("move_layer_effect", {
+          layerId: selectedLayer.id,
+          effectId,
+          delta,
+        });
+        replaceLayer(updated);
+        invalidatePreview();
+      } catch (e) {
+        console.error(e);
+        flashStatus("Could not reorder layer effect");
+      }
+      return;
+    }
+
+    try {
+      const effects = await invoke<ActiveEffect[]>("move_effect", { effectId, delta });
+      invalidatePreview();
+      setProject(p => (p ? { ...p, effects } : p));
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not reorder effect");
+    }
+  }, [effectScope, selectedLayer, replaceLayer, invalidatePreview, flashStatus]);
+
+  const toggleEffectFavorite = useCallback((name: string) => {
+    setEffectFavorites(prev => {
+      const next = prev.includes(name) ? prev.filter(f => f !== name) : [...prev, name];
+      localStorage.setItem("openflow.effect-favorites", JSON.stringify(next));
+      return next;
+    });
+  }, []);
+
   const setEffectParam = useCallback(async (effectId: string, key: string, value: number) => {
     if (effectScope === "layer") {
       if (!selectedLayer) return;
@@ -6852,23 +6956,36 @@ function App() {
                   No {effectScope === "layer" ? "layer" : "project"} effects — pick a preset below.
                 </div>
               ) : (
-                activeEffects.map(effect => {
+                activeEffects.map((effect, effectIndex) => {
                   const schema = EFFECT_PARAMS[effect.effectId];
+                  const lockedEffect = effectScope === "layer" && !!selectedLayer?.locked;
                   return (
                     <div key={effect.effectId} className={`applied-effect ${effect.enabled ? "" : "disabled"}`}>
                       <button
                         className="ae-toggle"
                         title={effect.enabled ? "Disable" : "Enable"}
-                        disabled={effectScope === "layer" && !!selectedLayer?.locked}
+                        disabled={lockedEffect}
                         onClick={() => toggleEffect(effect.effectId)}
                       >
                         {effect.enabled ? "●" : "○"}
                       </button>
                       <span className="ae-name">{effect.effectId.replace(/_/g, " ")}</span>
                       <button
+                        className="ae-move"
+                        title="Move earlier"
+                        disabled={lockedEffect || effectIndex === 0}
+                        onClick={() => moveEffect(effect.effectId, -1)}
+                      >↑</button>
+                      <button
+                        className="ae-move"
+                        title="Move later"
+                        disabled={lockedEffect || effectIndex === activeEffects.length - 1}
+                        onClick={() => moveEffect(effect.effectId, 1)}
+                      >↓</button>
+                      <button
                         className="ae-remove"
                         title="Remove"
-                        disabled={effectScope === "layer" && !!selectedLayer?.locked}
+                        disabled={lockedEffect}
                         onClick={() => removeEffect(effect.effectId)}
                       >×</button>
                       {effect.effectId === "curves" ? (
@@ -6945,19 +7062,74 @@ function App() {
               )}
             </div>
 
+            <div className="effect-browser">
+              <input
+                className="effect-search"
+                type="text"
+                placeholder="Search effects…"
+                value={effectQuery}
+                onChange={e => setEffectQuery(e.target.value)}
+              />
+              <div className="effect-cats">
+                {EFFECT_CATEGORIES.map(category => (
+                  <button
+                    key={category}
+                    className={`effect-cat ${effectCategory === category ? "active" : ""}`}
+                    onClick={() => setEffectCategory(category)}
+                  >
+                    {category}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div className="effects-grid">
-              {EFFECT_PRESETS.map(effect => (
-                <button
-                  key={effect}
-                  className="effect-chip"
-                  onClick={() => applyEffect(effect)}
-                  disabled={effectScope === "layer" && (!selectedLayer || selectedLayer.locked)}
-                  title={effectScope === "layer" && selectedLayer?.locked ? "Layer is locked" : undefined}
-                >
-                  <IconEffect />
-                  <span>{effect}</span>
-                </button>
-              ))}
+              {filteredEffects.length === 0 ? (
+                <div className="small-empty">
+                  No effects match{" "}
+                  {effectQuery.trim() ? `“${effectQuery.trim()}”` : "this category"}.
+                  <button
+                    className="effect-clear-filter"
+                    onClick={() => {
+                      setEffectQuery("");
+                      setEffectCategory("All");
+                    }}
+                  >
+                    Clear filters
+                  </button>
+                </div>
+              ) : (
+                filteredEffects.map(entry => {
+                  const favorite = effectFavorites.includes(entry.name);
+                  const chipDisabled =
+                    effectScope === "layer" && (!selectedLayer || selectedLayer.locked);
+                  return (
+                    <div key={entry.name} className="effect-chip">
+                      <button
+                        className="effect-chip-main"
+                        onClick={() => applyEffect(entry.name)}
+                        disabled={chipDisabled}
+                        title={
+                          effectScope === "layer" && selectedLayer?.locked
+                            ? "Layer is locked"
+                            : `Apply ${entry.name}`
+                        }
+                      >
+                        <IconEffect />
+                        <span>{entry.name}</span>
+                      </button>
+                      <button
+                        className={`effect-fav ${favorite ? "active" : ""}`}
+                        title={favorite ? "Remove from favourites" : "Add to favourites"}
+                        aria-pressed={favorite}
+                        onClick={() => toggleEffectFavorite(entry.name)}
+                      >
+                        {favorite ? "★" : "☆"}
+                      </button>
+                    </div>
+                  );
+                })
+              )}
             </div>
           </div>
         </aside>

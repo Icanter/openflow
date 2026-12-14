@@ -2854,6 +2854,80 @@ fn toggle_layer_effect(
 }
 
 #[tauri::command]
+fn move_effect(
+    effect_id: String,
+    delta: i32,
+    state: State<AppState>,
+) -> Result<Vec<ActiveEffect>, String> {
+    if delta == 0 {
+        let guard = state.project.lock().map_err(|e| e.to_string())?;
+        let project = guard.as_ref().ok_or("No project loaded")?;
+        return Ok(project.effects.clone());
+    }
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let pos = project
+        .effects
+        .iter()
+        .position(|e| e.effect_id == effect_id)
+        .ok_or_else(|| format!("Effect {effect_id} not found"))?;
+    let target = (pos as i32 + delta).clamp(0, project.effects.len() as i32 - 1) as usize;
+    if target != pos {
+        record_history(&state, project);
+        let effect = project.effects.remove(pos);
+        project.effects.insert(target, effect);
+        project.touch();
+    }
+    Ok(project.effects.clone())
+}
+
+#[tauri::command]
+fn move_layer_effect(
+    layer_id: String,
+    effect_id: String,
+    delta: i32,
+    state: State<AppState>,
+) -> Result<Layer, String> {
+    if delta == 0 {
+        let guard = state.project.lock().map_err(|e| e.to_string())?;
+        let project = guard.as_ref().ok_or("No project loaded")?;
+        let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+        return project
+            .layer_any(id)
+            .cloned()
+            .ok_or_else(|| format!("Layer {layer_id} not found"));
+    }
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let layer = project
+        .layer_any(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    if layer.locked {
+        return Err("Layer is locked".to_string());
+    }
+    let pos = layer
+        .effects
+        .iter()
+        .position(|e| e.effect_id == effect_id)
+        .ok_or_else(|| format!("Effect {effect_id} not found on layer"))?;
+    let target = (pos as i32 + delta).clamp(0, layer.effects.len() as i32 - 1) as usize;
+    if target != pos {
+        record_history(&state, project);
+        let layer = project
+            .layer_mut_any(id)
+            .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+        let effect = layer.effects.remove(pos);
+        layer.effects.insert(target, effect);
+        project.touch();
+    }
+    project
+        .layer_any(id)
+        .cloned()
+        .ok_or_else(|| format!("Layer {layer_id} not found"))
+}
+
+#[tauri::command]
 fn remove_layer_effect(
     layer_id: String,
     effect_id: String,
@@ -3527,12 +3601,14 @@ fn main() {
             set_effect_param,
             toggle_effect,
             remove_effect,
+            move_effect,
             set_effect_text_param,
             apply_layer_effect,
             set_layer_effect_param,
             set_layer_effect_text_param,
             toggle_layer_effect,
             remove_layer_effect,
+            move_layer_effect,
             seek,
             toggle_play,
             set_playing,
