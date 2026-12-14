@@ -980,6 +980,11 @@ only a fresh `audio_sync` applied them).
   that pre-comp, renders through `render_comp_frame_rgba`, and builds the mix
   from its flattened layers with `build_mix_clips_for`. The export dialog shows
   an "Export open pre-comp" checkbox whenever a pre-comp is active.
+- **Keyframes work inside pre-comps.** `add_keyframe`, `remove_keyframe`,
+  `update_keyframe`, `move_keyframes` and `evaluate_layer` used
+  `Project::layer`/`layer_mut`, which only search the main composition; they now
+  use `layer_any`/`layer_mut_any` like the rest of the layer commands, so the
+  inspector and the markers behave the same in an open pre-comp.
 - **Z-order reorder.** `move_layer_order` swaps a layer with its neighbour in
   the same composition list (history-safe, clamps at the edges). UI: Order ▲/▼
   buttons in the Layer section plus `Ctrl+]`/`Ctrl+[`.
