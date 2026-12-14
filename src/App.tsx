@@ -1282,6 +1282,7 @@ function App() {
       fadeIn: clip.fadeIn,
       fadeOut: clip.fadeOut,
       pan: clip.pan,
+      volumeKeys: clip.volumeKeys ?? [],
     }));
     invoke("audio_params", { params }).catch(() => {});
   }, [buildAudioClips]);
@@ -1295,6 +1296,7 @@ function App() {
       fadeIn: clip.fadeIn,
       fadeOut: clip.fadeOut,
       pan: clip.pan,
+      volumeKeys: clip.volumeKeys ?? [],
     }));
     invoke("audio_params", { params }).catch(() => {});
   }, [buildAudioClips]);
@@ -2099,6 +2101,7 @@ function App() {
               fadeIn: c.fadeIn,
               fadeOut: c.fadeOut,
               pan: c.pan,
+              volumeKeys: c.volumeKeys ?? [],
             })),
           });
         }

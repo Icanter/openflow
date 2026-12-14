@@ -179,6 +179,7 @@ fn audio_thread(rx: Receiver<Command>) {
                         clip.fade_in = sanitize_seconds(params.fade_in);
                         clip.fade_out = sanitize_seconds(params.fade_out);
                         clip.pan = sanitize_pan(params.pan);
+                        clip.volume_keys = clean_volume_curve(&params.volume_keys);
                     }
                 }
             }
@@ -494,6 +495,10 @@ pub struct AudioClipParams {
     pub fade_out: f64,
     #[serde(default)]
     pub pan: f64,
+    /// Per-clip volume curve in clip-local seconds. An omitted list clears any
+    /// animated gain, leaving the static `gain` in control.
+    #[serde(default)]
+    pub volume_keys: Vec<AudioCurvePoint>,
 }
 
 fn default_gain() -> f64 {
