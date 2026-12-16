@@ -1076,6 +1076,26 @@ only a fresh `audio_sync` applied them).
   by `effect_id` (and effect-param keyframes use `effect:<id>:<param>`), so
   duplicates need per-instance IDs across the commands, keyframe targets and UI.
 
+### Timeline markers (2026-12-16)
+- **Schema.** `openflow_core::Marker { id, time, name }`; `Project.markers`
+  is `#[serde(default, skip_serializing_if = "Vec::is_empty")]`, so older
+  projects load with no markers and marker-less projects serialize unchanged.
+  Two tests cover the default and a JSON round-trip.
+- **Commands.** `add_marker(time, name?)` clamps the time to the composition,
+  trims the optional name to 120 chars, sorts the list by time and records one
+  history step; `remove_marker(markerId)` and `rename_marker(markerId, name)`
+  follow the same pattern. A malformed id is an error; a missing id is a no-op.
+- **UI.** The timeline toolbar gained **+ Marker** and `M` adds one at the
+  playhead. Markers render as amber diamond flags on the ruler (click to seek)
+  and as a chip strip above the ruler; chips seek on click, rename inline on
+  double-click (Enter/blur commit, Escape cancels) and have a remove button.
+  Everything is hidden while a pre-comp is open because markers use the main
+  timeline's timebase.
+- Markers are project-level, so they survive pre-comp edits and undo; no marker
+  dragging or per-composition markers yet.
+- Validation: `tsc --noEmit`, `vite build`, `rustfmt --edition 2021` on the new
+  blocks and `git diff --check` pass; CI is still unavailable.
+
 ### Validation status
 - `tsc --noEmit` and `vite build` pass locally.
 - Every touched Rust file passes `rustfmt --emit stdout` (syntax/parse only).
