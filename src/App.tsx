@@ -112,6 +112,11 @@ interface Precomp {
   layers: Layer[];
   effects: ActiveEffect[];
 }
+interface Marker {
+  id: string;
+  time: number;
+  name: string;
+}
 interface Project {
   id: string;
   name: string;
@@ -121,6 +126,7 @@ interface Project {
   layers: Layer[];
   effects: ActiveEffect[];
   precomps?: Precomp[];
+  markers?: Marker[];
 }
 interface AutosaveInfo {
   path: string;
@@ -1096,6 +1102,11 @@ function App() {
   // return to when leaving the current one.
   const [precompStack, setPrecompStack] = useState<string[]>([]);
   const activeCompIdRef = useRef<string | null>(null);
+  // Inline marker renaming: `null` means no chip is being edited.
+  const [editingMarkerId, setEditingMarkerId] = useState<string | null>(null);
+  const [markerNameDraft, setMarkerNameDraft] = useState("");
+  // Escape clears the editor; blur fires while unmounting and must not commit.
+  const markerEditCancelRef = useRef(false);
   const [activeTool, setActiveTool] = useState<Tool>("selection");
   const [playing, setPlaying] = useState(false);
   const [currentFrame, setCurrentFrame] = useState(0);
@@ -1488,6 +1499,9 @@ function App() {
   const activeEffects = effectScope === "layer"
     ? (selectedLayer?.effects ?? [])
     : (project?.effects ?? []);
+  // Markers belong to the main project timeline; a pre-comp has its own
+  // timebase, so both the ruler flags and the chip strip are hidden there.
+  const markers = [...(project?.markers ?? [])].sort((a, b) => a.time - b.time);
   // Effect browser filtering: category chip + favourites + free-text search.
   const trimmedEffectQuery = effectQuery.trim().toLowerCase();
   const filteredEffects = EFFECT_LIBRARY.filter(entry => {
@@ -2545,6 +2559,66 @@ function App() {
     invoke("audio_seek", { time: clamped / fps }).catch(() => {});
   }, [durationFrames, fps, pauseBackend]);
 
+  // ── Timeline markers ──────────────────────────────────────────────────────
+  const replaceMarkers = useCallback((next: Marker[]) => {
+    setProject(p => (p ? { ...p, markers: next } : p));
+  }, []);
+
+  const addMarker = useCallback(async () => {
+    if (activeCompIdRef.current) {
+      flashStatus("Markers belong to the main timeline");
+      return;
+    }
+    const time = Math.min(duration, Math.max(0, frameRef.current / fps));
+    try {
+      const next = await invoke<Marker[]>("add_marker", { time, name: null });
+      replaceMarkers(next);
+      flashStatus(`Marker at ${formatRulerLabel(time)}`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not add marker");
+    }
+  }, [duration, fps, flashStatus, replaceMarkers]);
+
+  const removeMarker = useCallback(async (markerId: string) => {
+    try {
+      const next = await invoke<Marker[]>("remove_marker", { markerId });
+      replaceMarkers(next);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not remove marker");
+    }
+  }, [flashStatus, replaceMarkers]);
+
+  const renameMarker = useCallback(async (markerId: string, name: string) => {
+    try {
+      const next = await invoke<Marker[]>("rename_marker", { markerId, name });
+      replaceMarkers(next);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not rename marker");
+    }
+  }, [flashStatus, replaceMarkers]);
+
+  const startMarkerRename = useCallback((marker: Marker) => {
+    markerEditCancelRef.current = false;
+    setEditingMarkerId(marker.id);
+    setMarkerNameDraft(marker.name);
+  }, []);
+
+  const commitMarkerRename = useCallback(() => {
+    const markerId = editingMarkerId;
+    const cancelled = markerEditCancelRef.current;
+    markerEditCancelRef.current = false;
+    setEditingMarkerId(null);
+    if (!markerId || cancelled) return;
+    void renameMarker(markerId, markerNameDraft);
+  }, [editingMarkerId, markerNameDraft, renameMarker]);
+
+  const seekToMarker = useCallback((marker: Marker) => {
+    seekToFrame(Math.round(marker.time * fps));
+  }, [fps, seekToFrame]);
+
   const stepFrame = useCallback((dir: -1 | 1) => {
     pauseBackend();
     seekToFrame(frameRef.current + dir);
@@ -3013,6 +3087,11 @@ function App() {
       // own local time base, so the range only applies to the main timeline.
       if (!mod && !e.altKey && !e.shiftKey && !activePrecomp) {
         const key = e.key.toLowerCase();
+        if (key === "m") {
+          e.preventDefault();
+          void addMarker();
+          return;
+        }
         if (key === "i" || key === "o") {
           e.preventDefault();
           const time = Math.min(duration, Math.max(0, frameRef.current / fps));
@@ -3032,7 +3111,7 @@ function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [togglePlay, stepFrame, jumpToKeyframe, loopEnabled, moveLayerOrder, applyHistory, saveProject, saveProjectAs, openProject, showProjectSettings, showNewProjectModal, exportOpen, fileMenuOpen, activePrecomp, duration, fps, flashStatus]);
+  }, [togglePlay, stepFrame, jumpToKeyframe, loopEnabled, moveLayerOrder, applyHistory, saveProject, saveProjectAs, openProject, showProjectSettings, showNewProjectModal, exportOpen, fileMenuOpen, activePrecomp, duration, fps, flashStatus, addMarker]);
 
   // Evaluate the primary selected layer from the Rust animation engine
   useEffect(() => {
@@ -5639,6 +5718,14 @@ function App() {
               <IconMagnet />
               Snap
             </button>
+            <button
+              className="tl-tool"
+              title="Add a marker at the playhead (M)"
+              disabled={!!activePrecomp}
+              onClick={() => { void addMarker(); }}
+            >
+              + Marker
+            </button>
             <div className="tl-spacer" />
             <button
               className="tl-tool"
@@ -5762,6 +5849,53 @@ function App() {
             )}
           </div>
 
+          {!activePrecomp && markers.length > 0 && (
+            <div className="marker-strip">
+              {markers.map(marker => (
+                <div key={marker.id} className="marker-chip">
+                  {editingMarkerId === marker.id ? (
+                    <input
+                      className="marker-edit"
+                      autoFocus
+                      maxLength={120}
+                      value={markerNameDraft}
+                      onChange={e => setMarkerNameDraft(e.target.value)}
+                      onBlur={commitMarkerRename}
+                      onKeyDown={e => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          e.currentTarget.blur();
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          markerEditCancelRef.current = true;
+                          setEditingMarkerId(null);
+                          setMarkerNameDraft("");
+                        }
+                      }}
+                    />
+                  ) : (
+                    <button
+                      className="marker-chip-main"
+                      title={`${marker.name || formatRulerLabel(marker.time)} — click to seek, double-click to rename`}
+                      onClick={() => seekToMarker(marker)}
+                      onDoubleClick={() => startMarkerRename(marker)}
+                    >
+                      <span className="marker-dot" />
+                      <span className="marker-chip-label">
+                        {marker.name || formatRulerLabel(marker.time)}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    className="marker-remove"
+                    title="Remove marker"
+                    onClick={() => { void removeMarker(marker.id); }}
+                  >×</button>
+                </div>
+              ))}
+            </div>
+          )}
+
           <div className="timeline-body" ref={timelineBodyRef}>
             <div
               className="timeline-ruler"
@@ -5787,6 +5921,21 @@ function App() {
                   }}
                 />
               )}
+              {!activePrecomp && markers.map(marker => (
+                <button
+                  key={marker.id}
+                  className="ruler-marker"
+                  style={{ left: timeToPx(marker.time) }}
+                  title={`${marker.name || formatRulerLabel(marker.time)} — click to seek`}
+                  onPointerDown={e => e.stopPropagation()}
+                  onClick={e => {
+                    e.stopPropagation();
+                    seekToMarker(marker);
+                  }}
+                >
+                  <span className="ruler-marker-flag" />
+                </button>
+              ))}
               <div
                 className="playhead"
                 style={{ left: timeToPx(currentFrame / fps) }}

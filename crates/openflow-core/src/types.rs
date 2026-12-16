@@ -930,6 +930,23 @@ pub struct ActiveEffect {
     pub enabled: bool,
 }
 
+/// A named point on the main timeline.
+///
+/// Markers are composition-level notes (beats, sections, cut points). They are
+/// stored on the `Project` rather than the `Composition` so they survive
+/// pre-comp edits, and pre-viewers hide them because they use the main
+/// timebase.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Marker {
+    pub id: Uuid,
+    /// Timeline position in seconds.
+    pub time: f64,
+    /// Optional display name; an empty name shows the timecode in the UI.
+    #[serde(default)]
+    pub name: String,
+}
+
 /// Maximum nesting depth for pre-compositions.
 ///
 /// The compositor stops recursing once this many pre-comps are on the stack and
@@ -972,6 +989,9 @@ pub struct Project {
     /// with an empty list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub precomps: Vec<Precomp>,
+    /// Main-timeline markers. Older projects omit the field and load with none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<Marker>,
 }
 
 impl Project {
@@ -992,6 +1012,7 @@ impl Project {
             layers: Vec::new(),
             effects: Vec::new(),
             precomps: Vec::new(),
+            markers: Vec::new(),
         }
     }
 
@@ -1560,6 +1581,31 @@ mod tests {
         old.remove("precomps");
         let parsed: Project = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
         assert!(parsed.precomps.is_empty());
+    }
+
+    #[test]
+    fn old_project_json_defaults_markers_to_empty() {
+        let project = Project::new("Test");
+        let json = serde_json::to_value(&project).unwrap();
+        let mut old = json.as_object().unwrap().clone();
+        old.remove("markers");
+        let parsed: Project = serde_json::from_value(serde_json::Value::Object(old)).unwrap();
+        assert!(parsed.markers.is_empty());
+    }
+
+    #[test]
+    fn markers_round_trip_through_json() {
+        let mut project = Project::new("Test");
+        project.markers.push(Marker {
+            id: Uuid::new_v4(),
+            time: 3.5,
+            name: "Chorus".to_string(),
+        });
+        let json = serde_json::to_string(&project).unwrap();
+        let parsed: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.markers.len(), 1);
+        assert_eq!(parsed.markers[0].time, 3.5);
+        assert_eq!(parsed.markers[0].name, "Chorus");
     }
 
     #[test]

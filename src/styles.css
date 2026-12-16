@@ -666,6 +666,63 @@ body {
   border-top: 8px solid #ff4444;
 }
 
+/* Timeline markers: a strip of named chips plus flags on the ruler. */
+.marker-strip {
+  display: flex; flex-wrap: wrap; gap: 4px;
+  padding: 3px 8px;
+  background: #202020;
+  border-bottom: 1px solid #2a2a2a;
+  flex-shrink: 0;
+}
+.marker-chip {
+  display: flex; align-items: center;
+  background: #2a2a2a; border: 1px solid #3a3a3a;
+  border-radius: 10px; overflow: hidden; max-width: 220px;
+}
+.marker-chip-main {
+  display: flex; align-items: center; gap: 5px;
+  background: transparent; border: none; color: #c9d1cd;
+  font-size: 10px; padding: 2px 7px; cursor: pointer;
+  white-space: nowrap; overflow: hidden;
+}
+.marker-chip-main:hover { color: #ffd166; }
+.marker-chip-label { overflow: hidden; text-overflow: ellipsis; }
+.marker-dot {
+  width: 6px; height: 6px; border-radius: 50%;
+  background: #ffd166; flex-shrink: 0;
+}
+.marker-edit {
+  background: #1e1e1e; border: 1px solid #00d4aa66; border-radius: 8px;
+  color: #eee; font-size: 10px; padding: 2px 6px;
+  width: 120px; outline: none;
+}
+.marker-remove {
+  background: transparent; border: none; border-left: 1px solid #3a3a3a;
+  color: #777; font-size: 12px; line-height: 1;
+  padding: 0 5px; cursor: pointer;
+}
+.marker-remove:hover { color: #ff6666; }
+.ruler-marker {
+  position: absolute; top: 0; bottom: 0; width: 12px;
+  transform: translateX(-6px);
+  background: transparent; border: none; padding: 0;
+  cursor: pointer; z-index: 8;
+}
+.ruler-marker::before {
+  content: ""; position: absolute; left: 50%; top: 0;
+  width: 1px; height: 100%;
+  background: rgba(255, 209, 102, 0.5);
+  transform: translateX(-0.5px);
+}
+.ruler-marker-flag {
+  position: absolute; left: 50%; top: 1px;
+  width: 7px; height: 7px; background: #ffd166;
+  transform: translateX(-50%) rotate(45deg);
+  border-radius: 1px;
+}
+.ruler-marker:hover .ruler-marker-flag { background: #ffe08a; }
+.ruler-marker:hover::before { background: rgba(255, 209, 102, 0.9); }
+
 /* Layer tracks */
 .layer-tracks {
   flex: 1; overflow-y: auto; overflow-x: hidden;

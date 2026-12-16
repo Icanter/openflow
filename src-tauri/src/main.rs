@@ -3,7 +3,7 @@
 use openflow_core::animation::evaluate_keyframe;
 use openflow_core::timeline::Timeline;
 use openflow_core::{
-    ActiveEffect, EasingType, Keyframe, Layer, LayerType, Point, Precomp, Project,
+    ActiveEffect, EasingType, Keyframe, Layer, LayerType, Marker, Point, Precomp, Project,
 };
 use openflow_gpu::compositor::render_comp_frame_scaled;
 use std::collections::HashMap;
@@ -2957,6 +2957,75 @@ fn remove_layer_effect(
         .ok_or_else(|| format!("Layer {layer_id} not found"))
 }
 
+// ─── Marker Commands ─────────────────────────────────────────────────────────
+
+/// Trim a user-supplied marker name to something a ruler chip can display.
+fn sanitize_marker_name(raw: &str) -> String {
+    raw.trim().chars().take(120).collect()
+}
+
+#[tauri::command]
+fn add_marker(
+    time: f64,
+    name: Option<String>,
+    state: State<AppState>,
+) -> Result<Vec<Marker>, String> {
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let duration = project.composition.duration;
+    let time = if time.is_finite() {
+        time.clamp(0.0, duration)
+    } else {
+        0.0
+    };
+    record_history(&state, project);
+    project.markers.push(Marker {
+        id: Uuid::new_v4(),
+        time,
+        name: sanitize_marker_name(name.as_deref().unwrap_or("")),
+    });
+    project.markers.sort_by(|a, b| {
+        a.time
+            .partial_cmp(&b.time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    project.touch();
+    Ok(project.markers.clone())
+}
+
+#[tauri::command]
+fn remove_marker(marker_id: String, state: State<AppState>) -> Result<Vec<Marker>, String> {
+    let id = Uuid::parse_str(&marker_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    if project.markers.iter().any(|marker| marker.id == id) {
+        record_history(&state, project);
+        project.markers.retain(|marker| marker.id != id);
+        project.touch();
+    }
+    Ok(project.markers.clone())
+}
+
+#[tauri::command]
+fn rename_marker(
+    marker_id: String,
+    name: String,
+    state: State<AppState>,
+) -> Result<Vec<Marker>, String> {
+    let id = Uuid::parse_str(&marker_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let exists = project.markers.iter().any(|marker| marker.id == id);
+    if exists {
+        record_history(&state, project);
+        if let Some(marker) = project.markers.iter_mut().find(|marker| marker.id == id) {
+            marker.name = sanitize_marker_name(&name);
+        }
+        project.touch();
+    }
+    Ok(project.markers.clone())
+}
+
 // ─── Timeline Commands ───────────────────────────────────────────────────────
 
 #[tauri::command]
@@ -3609,6 +3678,9 @@ fn main() {
             toggle_layer_effect,
             remove_layer_effect,
             move_layer_effect,
+            add_marker,
+            remove_marker,
+            rename_marker,
             seek,
             toggle_play,
             set_playing,
