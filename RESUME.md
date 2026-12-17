@@ -802,6 +802,16 @@ Merged on `integration/base3` and validated by CI run 48907216525 (`feab914`).
   still overshoot by one output buffer, but the tail is enveloped to silence.
 - HEVC export depends on the optional Windows HEVC Video Extensions package;
   without it exports fall back to H.264 (reported in the export dialog).
+- Duplicate effects share keyframe curves because param targets are still
+  keyed by case name (`effect:<effect_id>:<param>`); per-instance animation
+  needs a target-format migration. Applying an effect from the browser still
+  no-ops when that effect name is already in the stack; use the ⧉ button on a
+  stack entry to add a second copy.
+- LUT effect paths are stored as absolute filesystem paths (not bundled by
+  portable projects). Subtitle import supports `.srt` only and always targets
+  the main composition.
+- Project-panel snapping (the project panel still has no drag reordering) and
+  nested groups remain unimplemented.
 - Clip transitions are per-clip edge effects, not linked cross-clip dissolves
   between overlapping clips.
 - Per-layer effects run on a bounded crop of the layer's alpha; depth-of-field
@@ -1091,10 +1101,46 @@ only a fresh `audio_sync` applied them).
   double-click (Enter/blur commit, Escape cancels) and have a remove button.
   Everything is hidden while a pre-comp is open because markers use the main
   timeline's timebase.
-- Markers are project-level, so they survive pre-comp edits and undo; no marker
-  dragging or per-composition markers yet.
+- Markers are project-level, so they survive pre-comp edits and undo. **Ruler
+  flags drag to retime** (`move_marker`, one history step on release; a plain
+  click still seeks). Per-composition markers are not implemented.
 - Validation: `tsc --noEmit`, `vite build`, `rustfmt --edition 2021` on the new
   blocks and `git diff --check` pass; CI is still unavailable.
+
+### Import and finishing batch (2026-12-16)
+- **Clip colour labels.** `Layer.label_color` is an optional `#rrggbb` tag
+  (`serde(default, skip_serializing_if)`) written through the existing
+  `update_layer` command. The Layer section has a swatch row (plus × to clear)
+  and clips draw the tag as a 4 px stripe at their left edge.
+- **Text wrapping and tracking.** `crates/openflow-gpu/src/text_wrap.rs` exposes
+  `wrap_paragraphs(text, max_width, measure)` with tests for greedy wrapping,
+  long words, explicit newlines, blank paragraphs and invalid widths.
+  `TextOptions` gained `wrap` and `letter_spacing`, both baked into the text
+  cache key. `Layer.text_wrap` (default off) and `Layer.letter_spacing` (default
+  0) are opt-in, so existing titles rasterize unchanged. The Layer section has
+  Tracking, Wrap and Wrap Width controls.
+- **3D LUT import.** `crates/openflow-gpu/src/lut.rs` parses `.cube` files
+  (`LUT_3D_SIZE` 2..=64, optional domain, red-fastest ordering), samples with
+  trilinear interpolation and caches parsed LUTs by path + mtime + length.
+  The new `lut` effect reads its `path` text parameter and blends by `amount`;
+  `choose_lut_path` opens the file picker and the effect card shows the file
+  name plus a Browse button. A missing file is a no-op.
+- **Subtitle import.** `crates/openflow-core/src/subtitles.rs` parses SRT
+  (BOM/CRLF, dot milliseconds, multiline cues, overlap/ordering) with unit
+  tests. `import_subtitles` opens a picker and creates one styled Text layer per
+  cue on the main timeline: centred, bottom-weighted, white with a black
+  outline, wrapped to 82% of the composition, amber label. Add Layer has an
+  **Import Subtitles…** entry; importing is refused while a pre-comp is open.
+- **Duplicate effects.** `ActiveEffect` gained a persisted `id` (Uuid, defaulted
+  for older projects). Commands resolve an instance by id first and fall back to
+  the effect name, so old keyframe targets and callers keep working.
+  `duplicate_effect` / `duplicate_layer_effect` insert a copy with a fresh id and
+  a ⧉ button on each applied effect. Static parameters are independent; because
+  keyframe targets stay name-based (`effect:<id>:<param>`), two copies share one
+  animation curve — per-instance curves need a target-format migration.
+- Validation: `tsc --noEmit`, `vite build` (304.64 KB JS / 43.27 KB CSS),
+  `rustfmt --edition 2021` on the new blocks and `git diff --check` pass. Rust
+  still cannot be compiled locally; CI remains the validator.
 
 ### Validation status
 - `tsc --noEmit` and `vite build` pass locally.
