@@ -582,6 +582,54 @@ const IconLink = ({ broken = false }: { broken?: boolean }) => (
   </svg>
 );
 
+// KeyFlow-style rail/toolbar glyphs (original, drawn for OPENFLOW).
+const IconGrid = () => (
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3">
+    <rect x="2" y="2" width="12" height="12" rx="2" />
+    <path d="M2 6h12M2 10h12M6 2v12M10 2v12" />
+  </svg>
+);
+const IconLayers = () => (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round">
+    <path d="m8 2 6 3.2L8 8.4 2 5.2 8 2Z" />
+    <path d="m2 8.4 6 3.2 6-3.2M2 11.4l6 3.2 6-3.2" />
+  </svg>
+);
+const IconSliders = () => (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
+    <path d="M3 4h10M3 8h10M3 12h10" />
+    <circle cx="6" cy="4" r="1.5" fill="currentColor" stroke="none" />
+    <circle cx="10.5" cy="8" r="1.5" fill="currentColor" stroke="none" />
+    <circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none" />
+  </svg>
+);
+const IconSpark = () => (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round">
+    <path d="M8 1.8 9.6 6l4.2 1.6-4.2 1.6L8 13.4 6.4 9.2 2.2 7.6 6.4 6 8 1.8Z" />
+  </svg>
+);
+const IconBack = () => (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M9.5 3.5 5 8l4.5 4.5" />
+  </svg>
+);
+const IconSave = () => (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round">
+    <path d="M3 2.5h8l2 2v9H3v-11Z" />
+    <path d="M5.5 2.5v3.5h5V2.5M5.5 13.5V9.5h5v4" />
+  </svg>
+);
+const IconOpen = () => (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round">
+    <path d="M2 4.5h4l1.2 1.5H14v6.5H2V4.5Z" />
+  </svg>
+);
+const IconExport = () => (
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M8 10.5V2.5M4.8 5.6 8 2.4l3.2 3.2M2.5 10v3.5h11V10" />
+  </svg>
+);
+
 // ─── Constants ───────────────────────────────────────────────────────────────
 interface EffectEntry {
   name: string;
@@ -987,14 +1035,16 @@ function normalizeTextAlign(value?: string | null): string {
 const DEFAULT_FONT_FAMILY = "Segoe UI";
 const DEFAULT_LINE_HEIGHT = 1.2;
 
+// KeyFlow-inspired clip palette: saturated bars with a mint outline for the
+// active layer. All colours are OPENFLOW's own.
 const CLIP_COLORS: Record<string, { bg: string; border: string; text: string }> = {
-  Video: { bg: "#243447", border: "#3a5a7a", text: "#8ab4c8" },
-  Image: { bg: "#3a2444", border: "#6a3a7a", text: "#c89ad8" },
-  Text: { bg: "#35244a", border: "#5a3a7a", text: "#b49ad8" },
-  Shape: { bg: "#244a3a", border: "#3a7a5a", text: "#8ad8b4" },
-  Audio: { bg: "#4a3a24", border: "#7a5a3a", text: "#d8b48a" },
-  Null: { bg: "#333333", border: "#555555", text: "#999999" },
-  Precomp: { bg: "#2d2f52", border: "#5a5fa8", text: "#a9b0f0" },
+  Video: { bg: "#0d7c5e", border: "#2ce59a", text: "#effff8" },
+  Image: { bg: "#6d3bbf", border: "#b197fc", text: "#f7f2ff" },
+  Text: { bg: "#2563b8", border: "#63b3ff", text: "#f2f8ff" },
+  Shape: { bg: "#0f8f6f", border: "#2ce59a", text: "#effff8" },
+  Audio: { bg: "#b7791f", border: "#f6c453", text: "#fff9ec" },
+  Null: { bg: "#b03a2e", border: "#ff7a6b", text: "#fff2f0" },
+  Precomp: { bg: "#5b3bbf", border: "#a78bfa", text: "#f4efff" },
 };
 
 /// Quick-pick tints for colour-coding clips. `null` clears the tag.
@@ -1162,6 +1212,12 @@ function App() {
   const [transform, setTransform] = useState<EvaluatedTransform | null>(null);
   const [projectFilter, setProjectFilter] = useState("");
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  // KeyFlow-style desktop chrome: the project/layers list slides in from the
+  // left, the inspector switches between properties and effects, and the
+  // preview grid overlay can be toggled from the viewer toolbar.
+  const [projectDrawerOpen, setProjectDrawerOpen] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<"props" | "effects">("props");
+  const [showGrid, setShowGrid] = useState(true);
   const [fileMenuOpen, setFileMenuOpen] = useState(false);
   const fileMenuRef = useRef<HTMLDivElement | null>(null);
   // Absolute path of the file backing the open project; `null` until the first
@@ -5446,13 +5502,25 @@ function App() {
       )}
       <header className="titlebar" data-tauri-drag-region>
         <div className="titlebar-left" data-tauri-drag-region>
-          <span className="logo" data-tauri-drag-region>OPENFLOW</span>
-          <span className="proj-name" data-tauri-drag-region title={projectFile ?? undefined}>
-            — {project.name}
-            {dirty && (
-              <span className="proj-dirty" data-tauri-drag-region title="Unsaved changes" aria-label="Unsaved changes">●</span>
-            )}
-          </span>
+          <button
+            className="tb-btn tb-back"
+            title={projectDrawerOpen ? "Hide project & layers" : "Show project & layers"}
+            aria-label="Toggle project and layers panel"
+            aria-pressed={projectDrawerOpen}
+            onClick={() => setProjectDrawerOpen(open => !open)}
+          >
+            <IconBack />
+          </button>
+          <span className="logo-mark" data-tauri-drag-region aria-hidden="true"><IconSpark /></span>
+          <div className="proj-title" data-tauri-drag-region>
+            <span className="logo" data-tauri-drag-region>OPENFLOW</span>
+            <span className="proj-name" data-tauri-drag-region title={projectFile ?? undefined}>
+              {project.name}
+              {dirty && (
+                <span className="proj-dirty" data-tauri-drag-region title="Unsaved changes" aria-label="Unsaved changes">●</span>
+              )}
+            </span>
+          </div>
         </div>
         <div className="titlebar-center" data-tauri-drag-region>
           {status
@@ -5462,45 +5530,16 @@ function App() {
               </span>}
         </div>
         <div className="titlebar-controls">
-          <button className="tb-btn" title="Open project (Ctrl+O)" onClick={() => { void openProject(); }}>📂</button>
-          <span className="tb-sep" />
-          <button className="tb-btn" title="Undo (Ctrl+Z)" onClick={() => { void applyHistory("undo"); }}><IconUndo /></button>
-          <button className="tb-btn" title="Redo (Ctrl+Shift+Z / Ctrl+Y)" onClick={() => { void applyHistory("redo"); }}><IconRedo /></button>
-          <span className="tb-sep" />
-          <button className="tb-btn" title="Save (Ctrl+S)" onClick={saveProject}>💾</button>
-          <button className="tb-btn" title="Save As… (Ctrl+Shift+S)" onClick={() => { void saveProjectAs(); }}>🗂</button>
-          <span className="tb-sep" />
           <button
-            className="tb-btn tb-window-btn"
-            title="Minimize"
-            aria-label="Minimize window"
-            onClick={() => { void getCurrentWindow().minimize().catch(() => {}); }}
-          >—</button>
-          <button
-            className="tb-btn tb-window-btn"
-            title="Maximize / Restore"
-            aria-label="Maximize or restore window"
-            onClick={() => { void getCurrentWindow().toggleMaximize().catch(() => {}); }}
-          >□</button>
-          <button
-            className="tb-btn tb-window-btn tb-close"
-            title="Close window"
-            aria-label="Close window"
-            onClick={() => { void getCurrentWindow().close().catch(() => {}); }}
-          >✕</button>
-        </div>
-      </header>
-
-      <nav className="menubar">
-        <div className="menu-wrap" ref={fileMenuRef}>
-          <button
-            className={`menu-item ${fileMenuOpen ? "open" : ""}`}
-            onClick={() => setFileMenuOpen(open => !open)}
-            aria-haspopup="menu"
-            aria-expanded={fileMenuOpen}
+            className={`tb-btn tb-layers ${projectDrawerOpen ? "active" : ""}`}
+            title="Project & layers"
+            aria-label="Project and layers panel"
+            aria-pressed={projectDrawerOpen}
+            onClick={() => setProjectDrawerOpen(open => !open)}
           >
-            File
+            <IconLayers />
           </button>
+          <div className="menu-wrap" ref={fileMenuRef}>
           {fileMenuOpen && (
             <div className="file-menu" role="menu">
               <button
@@ -5596,20 +5635,64 @@ function App() {
               )}
             </div>
           )}
+          </div>
+          <span className="tb-sep" />
+          <button className="tb-btn" title="Undo (Ctrl+Z)" aria-label="Undo" onClick={() => { void applyHistory("undo"); }}><IconUndo /></button>
+          <button className="tb-btn" title="Redo (Ctrl+Shift+Z / Ctrl+Y)" aria-label="Redo" onClick={() => { void applyHistory("redo"); }}><IconRedo /></button>
+          <span className="tb-sep" />
+          <button className="tb-btn" title="Save (Ctrl+S)" aria-label="Save project" onClick={saveProject}><IconSave /></button>
+          <button className="tb-btn" title="Open project (Ctrl+O)" aria-label="Open project" onClick={() => { void openProject(); }}><IconOpen /></button>
+          <button
+            className="tb-export"
+            title="Export video"
+            disabled={exportRunning}
+            onClick={openExport}
+          >
+            <IconExport />
+            <span>Export</span>
+          </button>
+          <span className="tb-sep" />
+          <button
+            className="tb-btn tb-window-btn"
+            title="Minimize"
+            aria-label="Minimize window"
+            onClick={() => { void getCurrentWindow().minimize().catch(() => {}); }}
+          >—</button>
+          <button
+            className="tb-btn tb-window-btn"
+            title="Maximize / Restore"
+            aria-label="Maximize or restore window"
+            onClick={() => { void getCurrentWindow().toggleMaximize().catch(() => {}); }}
+          >□</button>
+          <button
+            className="tb-btn tb-window-btn tb-close"
+            title="Close window"
+            aria-label="Close window"
+            onClick={() => { void getCurrentWindow().close().catch(() => {}); }}
+          >✕</button>
         </div>
-        {["Edit", "Composition", "Layer", "Animation", "Effects", "View", "Help"].map(m => (
-          <button key={m} className="menu-item" disabled>{m}</button>
-        ))}
-      </nav>
+      </header>
 
       <div className="workspace">
-        {/* ═══ LEFT: Project ═══ */}
-        <aside className="panel panel-project">
+        {/* ═══ LEFT: Project & layers drawer ═══ */}
+        {projectDrawerOpen && (
+          <div
+            className="drawer-backdrop"
+            onClick={() => setProjectDrawerOpen(false)}
+            aria-hidden="true"
+          />
+        )}
+        <aside className={`panel panel-project ${projectDrawerOpen ? "open" : ""}`}>
           <div className="panel-header">
-            <span>Project</span>
+            <span>Project &amp; Layers</span>
             <div className="panel-actions">
               <button className="panel-btn" title="Import media" onClick={() => { void importMedia(); }}>+</button>
-              <button className="panel-btn" title="Export video" onClick={openExport} disabled={exportRunning}>⬇</button>
+              <button
+                className="panel-btn drawer-close"
+                title="Close panel"
+                aria-label="Close project panel"
+                onClick={() => setProjectDrawerOpen(false)}
+              >✕</button>
             </div>
           </div>
           <div className="search-bar">
@@ -5625,7 +5708,7 @@ function App() {
             <div className="tree-folder">
               <div className="folder-row static">
                 <span className="chevron">▾</span>
-                <span className="folder-icon">🎞️</span>
+                <span className="folder-icon"><IconGrid /></span>
                 <span>{comp.name}</span>
                 <span className="tree-count">{layers.length}</span>
               </div>
@@ -5716,6 +5799,15 @@ function App() {
               {toolBtn("zoom", "Zoom (Z)", <IconZoom />)}
             </div>
             <div className="tools-group tools-group-right">
+              <button
+                className={`tool-btn grid-btn ${showGrid ? "active" : ""}`}
+                title={showGrid ? "Hide composition grid" : "Show composition grid"}
+                aria-label="Toggle composition grid"
+                aria-pressed={showGrid}
+                onClick={() => setShowGrid(g => !g)}
+              >
+                <IconGrid />
+              </button>
               <span className="viewer-meta">{comp.name}</span>
               <button
                 className={`tool-btn draft-btn ${draftPreview ? "active" : ""}`}
@@ -5759,13 +5851,26 @@ function App() {
           )}
 
           <div className="canvas-area">
-            {imageSrc ? (
-              <img src={imageSrc} alt="Preview" className="preview-img" />
-            ) : (
-              <div className="preview-placeholder">
-                <span>Rendering…</span>
+            <div className="preview-stage">
+              <div
+                className="preview-frame"
+                style={{ aspectRatio: `${comp.width} / ${comp.height}` }}
+              >
+                {imageSrc ? (
+                  <img src={imageSrc} alt="Preview" className="preview-img" />
+                ) : (
+                  <div className="preview-placeholder">
+                    <span>Rendering…</span>
+                  </div>
+                )}
+                {showGrid && imageSrc && (
+                  <div className="preview-grid" aria-hidden="true">
+                    <span className="pg-v" /><span className="pg-v" />
+                    <span className="pg-h" /><span className="pg-h" />
+                  </div>
+                )}
               </div>
-            )}
+            </div>
             <div className="hud-overlay">
               <span className="hud-label">RGBA · Rust Compositor</span>
               <span className="hud-res">{comp.width}×{comp.height}</span>
@@ -6080,7 +6185,15 @@ function App() {
               <div
                 className="playhead"
                 style={{ left: timeToPx(currentFrame / fps) }}
-              />
+              >
+                <span
+                  className="playhead-pill"
+                  style={{
+                    left: Math.max(0, 24 - timeToPx(currentFrame / fps)),
+                    transform: `translateX(${timeToPx(currentFrame / fps) < 24 ? "0" : "-50%"})`,
+                  }}
+                >{formatRulerLabel(currentFrame / fps)}</span>
+              </div>
             </div>
 
             {snapGuide !== null && (
@@ -6291,11 +6404,35 @@ function App() {
           </div>
         </section>
 
-        {/* ═══ RIGHT: Properties + Effects ═══ */}
+        {/* ═══ RIGHT: Inspector (properties + effects) ═══ */}
         <aside className="panel-right">
+          <div className="inspector-rail" role="tablist" aria-label="Inspector sections">
+            <button
+              role="tab"
+              aria-selected={inspectorTab === "props"}
+              className={`rail-tab ${inspectorTab === "props" ? "active" : ""}`}
+              title="Properties"
+              onClick={() => setInspectorTab("props")}
+            >
+              <IconSliders />
+              <span>Props</span>
+            </button>
+            <button
+              role="tab"
+              aria-selected={inspectorTab === "effects"}
+              className={`rail-tab ${inspectorTab === "effects" ? "active" : ""}`}
+              title="Effects & presets"
+              onClick={() => setInspectorTab("effects")}
+            >
+              <IconSpark />
+              <span>Effects</span>
+            </button>
+          </div>
+          <div className="inspector-body">
+          {inspectorTab === "props" && (
           <div className="prop-panel">
             <div className="panel-header">
-              <span>Effect Controls</span>
+              <span>Properties</span>
               <div className="panel-actions">
                 {selectedLayer && (
                   <span className="selected-chip" style={{ borderColor: selectedColors?.border }}>
@@ -7280,7 +7417,8 @@ function App() {
               </div>
             )}
           </div>
-
+          )}
+          {inspectorTab === "effects" && (
           <div className="effects-panel">
             <div className="panel-header">
               <span>Effects &amp; Presets</span>
@@ -7490,6 +7628,12 @@ function App() {
                     effectScope === "layer" && (!selectedLayer || selectedLayer.locked);
                   return (
                     <div key={entry.name} className="effect-chip">
+                      <span
+                        className={`effect-thumb thumb-${entry.category.toLowerCase()}`}
+                        aria-hidden="true"
+                      >
+                        <IconEffect />
+                      </span>
                       <button
                         className="effect-chip-main"
                         onClick={() => applyEffect(entry.name)}
@@ -7516,6 +7660,8 @@ function App() {
                 })
               )}
             </div>
+          </div>
+          )}
           </div>
         </aside>
       </div>
