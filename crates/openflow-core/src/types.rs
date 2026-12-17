@@ -497,6 +497,14 @@ pub struct Layer {
     /// font's natural line spacing.
     #[serde(default)]
     pub line_height: Option<f64>,
+    /// Extra tracking between glyphs in composition pixels. `0.0` keeps the
+    /// font's natural advance, so older projects render unchanged.
+    #[serde(default)]
+    pub letter_spacing: f64,
+    /// When set, long lines wrap to the layer's width instead of running off
+    /// frame. Defaults to off so existing titles keep their exact layout.
+    #[serde(default)]
+    pub text_wrap: bool,
     /// Outline colour for text. Only used when `stroke_width > 0`.
     #[serde(default)]
     pub stroke_color: Option<String>,
@@ -537,6 +545,11 @@ pub struct Layer {
     /// layers omit this field and load with `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precomp_id: Option<Uuid>,
+    /// Optional colour tag (`#rrggbb`) for colour-coding clips on the timeline.
+    /// The compositor ignores it; `None` keeps the layer-type palette, so older
+    /// projects render and serialize unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_color: Option<String>,
 }
 
 /// Partition keyframes around `cut` (layer-local seconds).
@@ -600,6 +613,8 @@ impl Layer {
             italic: false,
             text_align: None,
             line_height: None,
+            letter_spacing: 0.0,
+            text_wrap: false,
             stroke_color: None,
             stroke_width: None,
             shadow_color: None,
@@ -612,6 +627,7 @@ impl Layer {
             group_id: None,
             link_group: None,
             precomp_id: None,
+            label_color: None,
         }
     }
 
@@ -925,6 +941,11 @@ pub struct Composition {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveEffect {
+    /// Per-instance identity, so the same effect can be stacked twice and each
+    /// copy keeps its own parameters. Older projects omit the field and get a
+    /// fresh id on load; the id is then persisted on the next save.
+    #[serde(default = "Uuid::new_v4")]
+    pub id: Uuid,
     pub effect_id: EffectId,
     pub params: std::collections::HashMap<String, serde_json::Value>,
     pub enabled: bool,

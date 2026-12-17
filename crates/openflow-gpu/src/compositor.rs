@@ -588,6 +588,8 @@ fn draw_layer(
                 px,
                 align,
                 line_height: layer.line_height,
+                letter_spacing: (layer.letter_spacing * sy * resolution) as f32,
+                wrap: layer.text_wrap,
                 bold: layer.bold,
                 italic: layer.italic,
                 box_width,
@@ -2147,6 +2149,22 @@ fn apply_effect_pass_with(
                     get("midtones", 0.0),
                     get("highlights", 0.0),
                 );
+            }
+        }
+        "lut" => {
+            // The `.cube` path is a text parameter; the numeric `amount` slider
+            // blends the grade by strength. An unset or unreadable file is a
+            // no-op so a moved LUT never blanks the frame.
+            let path = effect
+                .params
+                .get("path")
+                .and_then(|value| value.as_str())
+                .unwrap_or("")
+                .trim();
+            if !path.is_empty() {
+                if let Some(lut) = crate::lut::load_cached(path) {
+                    crate::lut::apply_rgba(buf, get("amount", 1.0) as f32, lut.as_ref());
+                }
             }
         }
         "depth_of_field" => {
@@ -3905,6 +3923,7 @@ mod tests {
     #[test]
     fn channel_curves_leave_other_channels_and_alpha_alone() {
         let mut effect = ActiveEffect {
+            id: Default::default(),
             effect_id: "curves".to_string(),
             params: std::collections::HashMap::new(),
             enabled: true,
@@ -3924,6 +3943,7 @@ mod tests {
     #[test]
     fn curves_without_stored_text_return_false_for_legacy_fallback() {
         let effect = ActiveEffect {
+            id: Default::default(),
             effect_id: "curves".to_string(),
             params: std::collections::HashMap::new(),
             enabled: true,
@@ -4055,6 +4075,7 @@ mod tests {
     #[test]
     fn static_effect_param_falls_back_to_default() {
         let effect = ActiveEffect {
+            id: Default::default(),
             effect_id: "gaussian_blur".to_string(),
             params: std::collections::HashMap::new(),
             enabled: true,

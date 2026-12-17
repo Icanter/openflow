@@ -22,6 +22,7 @@
 //! When no font can be loaded the compositor falls back to the old
 //! placeholder rendering, so text layers never break the preview.
 
+use crate::text_wrap::wrap_paragraphs;
 use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -79,9 +80,13 @@ pub struct TextOptions<'a> {
     /// `None` keeps the font's natural line spacing so projects written before
     /// the line-height field existed render unchanged.
     pub line_height: Option<f64>,
+    /// Extra advance between glyphs in mask pixels.
+    pub letter_spacing: f32,
+    /// Wrap long lines to `box_width` instead of letting them run off frame.
+    pub wrap: bool,
     pub bold: bool,
     pub italic: bool,
-    /// Layer box width in mask pixels, used for left/right alignment.
+    /// Layer box width in mask pixels, used for left/right alignment and wrapping.
     pub box_width: f32,
     pub fill: (u8, u8, u8),
     /// Outline colour and radius in mask pixels.
@@ -98,6 +103,9 @@ struct CacheKey {
     align: u8,
     /// 0 means "natural line spacing".
     line_height_milli: u32,
+    /// Tracking in hundredths of a mask pixel; 0 means natural advance.
+    letter_spacing_hundredths: i32,
+    wrap: bool,
     bold: bool,
     italic: bool,
     box_width: u32,
@@ -109,6 +117,8 @@ struct CacheKey {
 struct Params {
     px: f32,
     line_height: Option<f32>,
+    letter_spacing: f32,
+    wrap: bool,
     bold: bool,
     italic: bool,
     box_width: f32,
@@ -134,6 +144,10 @@ pub fn render_text(opts: &TextOptions) -> Option<Arc<TextImage>> {
         ((clamped * 1000.0).round() / 1000.0) as f32
     });
     let box_width = (opts.box_width.max(0.0) * 10.0).round() / 10.0;
+    // Tracking is clamped to a sane band and quantised so the cache key is
+    // stable across float noise from the layer transform.
+    let letter_spacing =
+        ((opts.letter_spacing.clamp(-64.0, 256.0) * 100.0).round() / 100.0).max(-64.0);
     let stroke = opts
         .stroke
         .map(|(color, radius)| ([color.0, color.1, color.2], (radius * 4.0).round() / 4.0))
@@ -153,6 +167,8 @@ pub fn render_text(opts: &TextOptions) -> Option<Arc<TextImage>> {
     let params = Params {
         px,
         line_height,
+        letter_spacing,
+        wrap: opts.wrap,
         bold: opts.bold,
         italic: opts.italic,
         box_width,
@@ -174,6 +190,8 @@ pub fn render_text(opts: &TextOptions) -> Option<Arc<TextImage>> {
         line_height_milli: line_height
             .map(|value| (value * 1000.0).round() as u32)
             .unwrap_or(0),
+        letter_spacing_hundredths: (params.letter_spacing * 100.0).round() as i32,
+        wrap: params.wrap,
         bold: params.bold,
         italic: params.italic,
         box_width: (params.box_width * 10.0).round() as u32,
@@ -218,11 +236,7 @@ fn build_image(text: &str, family: Option<&str>, params: &Params) -> Option<Text
     let line_gap = scaled.line_gap();
     let natural_line = (ascent - descent + line_gap).max(params.px * 1.15);
 
-    let lines: Vec<&str> = text
-        .split('\n')
-        .map(|line| line.trim_end_matches('\r'))
-        .collect();
-
+    let spacing = params.letter_spacing;
     let measure = |line: &str| -> f32 {
         let mut width = 0.0_f32;
         let mut prev: Option<ab_glyph::GlyphId> = None;
@@ -231,12 +245,21 @@ fn build_image(text: &str, family: Option<&str>, params: &Params) -> Option<Text
             if let Some(previous) = prev {
                 width += scaled.kern(previous, id);
             }
-            width += scaled.h_advance(id);
+            width += scaled.h_advance(id) + spacing;
             prev = Some(id);
         }
         width
     };
-    let widths: Vec<f32> = lines.iter().map(|line| measure(line)).collect();
+    // Wrapping is opt-in: without it a long title keeps its historical
+    // single-line layout, so existing projects rasterize byte-for-byte.
+    let lines: Vec<String> = if params.wrap && params.box_width > 0.0 {
+        wrap_paragraphs(text, params.box_width, &measure)
+    } else {
+        text.split('\n')
+            .map(|line| line.trim_end_matches('\r').to_string())
+            .collect()
+    };
+    let widths: Vec<f32> = lines.iter().map(|line| measure(line.as_str())).collect();
     let max_width = widths.iter().cloned().fold(0.0_f32, f32::max);
     if max_width <= 0.0 {
         return None;
@@ -337,7 +360,7 @@ fn build_image(text: &str, family: Option<&str>, params: &Params) -> Option<Text
                     });
                 }
             }
-            pen_x += scaled.h_advance(id);
+            pen_x += scaled.h_advance(id) + spacing;
         }
     }
 

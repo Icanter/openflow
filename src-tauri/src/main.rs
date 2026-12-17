@@ -1009,6 +1009,30 @@ async fn choose_media_path(app: tauri::AppHandle) -> Result<Option<String>, Stri
         .map(|path| path.to_string_lossy().to_string()))
 }
 
+/// Pick a `.cube` 3D LUT for the LUT effect.
+#[tauri::command]
+async fn choose_lut_path(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose a 3D LUT")
+        .add_filter("3D LUT", &["cube"])
+        .pick_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+
+    let picked = rx.await.map_err(|e| e.to_string())?;
+    match picked {
+        Some(path) => Ok(Some(
+            path.into_path()
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .to_string(),
+        )),
+        None => Ok(None),
+    }
+}
+
 /// Pick a folder. `title` lets each caller describe what the folder is for;
 /// the media relink flow keeps the historical prompt when it passes `None`.
 #[tauri::command]
@@ -2586,6 +2610,16 @@ fn evaluate_layer_params(
 
 // ─── Effect Commands ─────────────────────────────────────────────────────────
 
+/// Resolve a position in an effect stack. The frontend sends the instance id
+/// for new stacks; legacy name-based callers still resolve by `effect_id`, so
+/// both forms keep working after the per-instance id was introduced.
+fn find_effect_index(effects: &[ActiveEffect], key: &str) -> Option<usize> {
+    effects
+        .iter()
+        .position(|effect| effect.id.to_string() == key)
+        .or_else(|| effects.iter().position(|effect| effect.effect_id == key))
+}
+
 #[tauri::command]
 fn apply_effect(
     effect_name: String,
@@ -2598,12 +2632,33 @@ fn apply_effect(
     if !project.effects.iter().any(|e| e.effect_id == effect_id) {
         record_history(&state, project);
         project.effects.push(ActiveEffect {
+            id: Uuid::new_v4(),
             effect_id,
             params: params.unwrap_or_default(),
             enabled: true,
         });
         project.touch();
     }
+    Ok(project.effects.clone())
+}
+
+/// Insert a copy of an existing effect right after it, with a new instance id
+/// and the same parameters, so both copies can be tuned independently.
+#[tauri::command]
+fn duplicate_effect(
+    effect_id: String,
+    state: State<AppState>,
+) -> Result<Vec<ActiveEffect>, String> {
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let Some(index) = find_effect_index(&project.effects, &effect_id) else {
+        return Ok(project.effects.clone());
+    };
+    record_history(&state, project);
+    let mut copy = project.effects[index].clone();
+    copy.id = Uuid::new_v4();
+    project.effects.insert(index + 1, copy);
+    project.touch();
     Ok(project.effects.clone())
 }
 
@@ -2616,7 +2671,7 @@ fn set_effect_param(
 ) -> Result<Vec<ActiveEffect>, String> {
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
-    let index = project.effects.iter().position(|e| e.effect_id == effect_id);
+    let index = find_effect_index(&project.effects, &effect_id);
     if let Some(index) = index {
         record_history(&state, project);
         let effect = &mut project.effects[index];
@@ -2648,7 +2703,7 @@ fn set_effect_text_param(
     let value = sanitize_text_param(value)?;
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
-    let index = project.effects.iter().position(|e| e.effect_id == effect_id);
+    let index = find_effect_index(&project.effects, &effect_id);
     if let Some(index) = index {
         record_history(&state, project);
         let effect = &mut project.effects[index];
@@ -2669,7 +2724,7 @@ fn toggle_effect(
 ) -> Result<Vec<ActiveEffect>, String> {
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
-    let index = project.effects.iter().position(|e| e.effect_id == effect_id);
+    let index = find_effect_index(&project.effects, &effect_id);
     if let Some(index) = index {
         record_history(&state, project);
         let effect = &mut project.effects[index];
@@ -2686,9 +2741,9 @@ fn remove_effect(
 ) -> Result<Vec<ActiveEffect>, String> {
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
-    if project.effects.iter().any(|e| e.effect_id == effect_id) {
+    if let Some(index) = find_effect_index(&project.effects, &effect_id) {
         record_history(&state, project);
-        project.effects.retain(|e| e.effect_id != effect_id);
+        project.effects.remove(index);
         project.touch();
     }
     Ok(project.effects.clone())
@@ -2722,12 +2777,49 @@ fn apply_layer_effect(
             .layer_mut_any(id)
             .ok_or_else(|| format!("Layer {layer_id} not found"))?;
         layer.effects.push(ActiveEffect {
+            id: Uuid::new_v4(),
             effect_id,
             params: params.unwrap_or_default(),
             enabled: true,
         });
         project.touch();
     }
+    project
+        .layer_any(id)
+        .cloned()
+        .ok_or_else(|| format!("Layer {layer_id} not found"))
+}
+
+/// Copy one of a layer's effects in place, giving the copy its own instance id.
+#[tauri::command]
+fn duplicate_layer_effect(
+    layer_id: String,
+    effect_id: String,
+    state: State<AppState>,
+) -> Result<Layer, String> {
+    let id = Uuid::parse_str(&layer_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let layer = project
+        .layer_any(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    if layer.locked {
+        return Err("Layer is locked".to_string());
+    }
+    let Some(index) = find_effect_index(&layer.effects, &effect_id) else {
+        return project
+            .layer_any(id)
+            .cloned()
+            .ok_or_else(|| format!("Layer {layer_id} not found"));
+    };
+    record_history(&state, project);
+    let layer = project
+        .layer_mut_any(id)
+        .ok_or_else(|| format!("Layer {layer_id} not found"))?;
+    let mut copy = layer.effects[index].clone();
+    copy.id = Uuid::new_v4();
+    layer.effects.insert(index + 1, copy);
+    project.touch();
     project
         .layer_any(id)
         .cloned()
@@ -2751,19 +2843,15 @@ fn set_layer_effect_param(
     if layer.locked {
         return Err("Layer is locked".to_string());
     }
-    let has_effect = layer.effects.iter().any(|effect| effect.effect_id == effect_id);
-    if has_effect {
+    let index = find_effect_index(&layer.effects, &effect_id);
+    if let Some(index) = index {
         record_history(&state, project);
         let layer = project
             .layer_mut_any(id)
             .ok_or_else(|| format!("Layer {layer_id} not found"))?;
-        if let Some(effect) = layer
-            .effects
-            .iter_mut()
-            .find(|effect| effect.effect_id == effect_id)
-        {
-            effect.params.insert(key, serde_json::json!(value));
-        }
+        layer.effects[index]
+            .params
+            .insert(key, serde_json::json!(value));
         project.touch();
     }
     project
@@ -2792,22 +2880,17 @@ fn set_layer_effect_text_param(
     if layer.locked {
         return Err("Layer is locked".to_string());
     }
-    let has_effect = layer.effects.iter().any(|effect| effect.effect_id == effect_id);
-    if has_effect {
+    let index = find_effect_index(&layer.effects, &effect_id);
+    if let Some(index) = index {
         record_history(&state, project);
         let layer = project
             .layer_mut_any(id)
             .ok_or_else(|| format!("Layer {layer_id} not found"))?;
-        if let Some(effect) = layer
-            .effects
-            .iter_mut()
-            .find(|effect| effect.effect_id == effect_id)
-        {
-            if value.is_empty() {
-                effect.params.remove(&key);
-            } else {
-                effect.params.insert(key, serde_json::Value::String(value));
-            }
+        let effect = &mut layer.effects[index];
+        if value.is_empty() {
+            effect.params.remove(&key);
+        } else {
+            effect.params.insert(key, serde_json::Value::String(value));
         }
         project.touch();
     }
@@ -2832,19 +2915,13 @@ fn toggle_layer_effect(
     if layer.locked {
         return Err("Layer is locked".to_string());
     }
-    let has_effect = layer.effects.iter().any(|effect| effect.effect_id == effect_id);
-    if has_effect {
+    let index = find_effect_index(&layer.effects, &effect_id);
+    if let Some(index) = index {
         record_history(&state, project);
         let layer = project
             .layer_mut_any(id)
             .ok_or_else(|| format!("Layer {layer_id} not found"))?;
-        if let Some(effect) = layer
-            .effects
-            .iter_mut()
-            .find(|effect| effect.effect_id == effect_id)
-        {
-            effect.enabled = !effect.enabled;
-        }
+        layer.effects[index].enabled = !layer.effects[index].enabled;
         project.touch();
     }
     project
@@ -2866,10 +2943,7 @@ fn move_effect(
     }
     let mut guard = state.project.lock().map_err(|e| e.to_string())?;
     let project = guard.as_mut().ok_or("No project loaded")?;
-    let pos = project
-        .effects
-        .iter()
-        .position(|e| e.effect_id == effect_id)
+    let pos = find_effect_index(&project.effects, &effect_id)
         .ok_or_else(|| format!("Effect {effect_id} not found"))?;
     let target = (pos as i32 + delta).clamp(0, project.effects.len() as i32 - 1) as usize;
     if target != pos {
@@ -2906,10 +2980,7 @@ fn move_layer_effect(
     if layer.locked {
         return Err("Layer is locked".to_string());
     }
-    let pos = layer
-        .effects
-        .iter()
-        .position(|e| e.effect_id == effect_id)
+    let pos = find_effect_index(&layer.effects, &effect_id)
         .ok_or_else(|| format!("Effect {effect_id} not found on layer"))?;
     let target = (pos as i32 + delta).clamp(0, layer.effects.len() as i32 - 1) as usize;
     if target != pos {
@@ -2942,13 +3013,12 @@ fn remove_layer_effect(
     if layer.locked {
         return Err("Layer is locked".to_string());
     }
-    let exists = layer.effects.iter().any(|effect| effect.effect_id == effect_id);
-    if exists {
+    if let Some(index) = find_effect_index(&layer.effects, &effect_id) {
         record_history(&state, project);
         let layer = project
             .layer_mut_any(id)
             .ok_or_else(|| format!("Layer {layer_id} not found"))?;
-        layer.effects.retain(|effect| effect.effect_id != effect_id);
+        layer.effects.remove(index);
         project.touch();
     }
     project
@@ -3021,6 +3091,38 @@ fn rename_marker(
         if let Some(marker) = project.markers.iter_mut().find(|marker| marker.id == id) {
             marker.name = sanitize_marker_name(&name);
         }
+        project.touch();
+    }
+    Ok(project.markers.clone())
+}
+
+/// Move an existing marker to `time`, clamped to the composition and re-sorted
+/// so the chip strip and the ruler flags keep the same order.
+#[tauri::command]
+fn move_marker(
+    marker_id: String,
+    time: f64,
+    state: State<AppState>,
+) -> Result<Vec<Marker>, String> {
+    let id = Uuid::parse_str(&marker_id).map_err(|e| e.to_string())?;
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let duration = project.composition.duration;
+    let time = if time.is_finite() {
+        time.clamp(0.0, duration)
+    } else {
+        0.0
+    };
+    if project.markers.iter().any(|marker| marker.id == id) {
+        record_history(&state, project);
+        if let Some(marker) = project.markers.iter_mut().find(|marker| marker.id == id) {
+            marker.time = time;
+        }
+        project.markers.sort_by(|a, b| {
+            a.time
+                .partial_cmp(&b.time)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         project.touch();
     }
     Ok(project.markers.clone())
@@ -3442,6 +3544,69 @@ async fn import_media(
     Ok(Some(layer))
 }
 
+/// Import an `.srt` file as one styled Text layer per cue on the main timeline.
+/// Returns the created layers (empty when the user cancels), so the caller can
+/// refresh and select them.
+#[tauri::command]
+async fn import_subtitles(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<Layer>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Import Subtitles")
+        .add_filter("SubRip subtitles", &["srt"])
+        .pick_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+
+    let picked = rx.await.map_err(|e| e.to_string())?;
+    let Some(picked) = picked else {
+        return Ok(Vec::new());
+    };
+    let path = picked.into_path().map_err(|e| e.to_string())?;
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Could not read subtitles: {e}"))?;
+    let cues = openflow_core::subtitles::parse_srt(&raw);
+    if cues.is_empty() {
+        return Err("No usable subtitle cues found".to_string());
+    }
+
+    let mut guard = state.project.lock().map_err(|e| e.to_string())?;
+    let project = guard.as_mut().ok_or("No project loaded")?;
+    let comp_w = project.composition.width as f64;
+    let comp_h = project.composition.height as f64;
+    let comp_duration = project.composition.duration;
+    record_history(&state, project);
+
+    // Caption style: centred, bottom-weighted, with a thin outline so white
+    // text stays readable over any footage. Wrap to the caption box.
+    let base_font = (comp_h * 0.055).clamp(24.0, 120.0);
+    let mut created = Vec::with_capacity(cues.len());
+    for (index, cue) in cues.iter().enumerate() {
+        let mut layer = Layer::new(&format!("Subtitle {}", index + 1), LayerType::Text);
+        layer.text_content = Some(cue.text.clone());
+        layer.font_size = Some(base_font);
+        layer.color = Some("#ffffff".to_string());
+        layer.stroke_color = Some("#000000".to_string());
+        layer.stroke_width = Some((base_font * 0.06).max(1.0));
+        layer.text_align = Some("center".to_string());
+        layer.text_wrap = true;
+        layer.width = comp_w * 0.82;
+        layer.height = comp_h;
+        layer.x = comp_w / 2.0;
+        layer.y = comp_h * 0.86;
+        layer.label_color = Some("#ffd166".to_string());
+        layer.start_time = cue.start.min(comp_duration);
+        let available = (comp_duration - layer.start_time).max(0.04);
+        layer.duration = (cue.end - cue.start).clamp(0.04, available);
+        created.push(project.add_layer(layer));
+    }
+    project.touch();
+    Ok(created)
+}
+
 /// Build an image/video/audio layer for a media file, sized to the composition.
 ///
 /// Shared by the dialog picker and drag-and-drop so both paths behave the same.
@@ -3632,6 +3797,7 @@ fn main() {
             choose_project_path,
             missing_media,
             choose_media_path,
+            choose_lut_path,
             choose_folder,
             relink_media,
             relink_folder,
@@ -3667,12 +3833,14 @@ fn main() {
             evaluate_layer,
             evaluate_layer_params,
             apply_effect,
+            duplicate_effect,
             set_effect_param,
             toggle_effect,
             remove_effect,
             move_effect,
             set_effect_text_param,
             apply_layer_effect,
+            duplicate_layer_effect,
             set_layer_effect_param,
             set_layer_effect_text_param,
             toggle_layer_effect,
@@ -3681,6 +3849,7 @@ fn main() {
             add_marker,
             remove_marker,
             rename_marker,
+            move_marker,
             seek,
             toggle_play,
             set_playing,
@@ -3691,6 +3860,7 @@ fn main() {
             prefetch_preview,
             import_media,
             import_media_path,
+            import_subtitles,
             export::choose_export_path,
             export::export_video,
             export::export_frame,

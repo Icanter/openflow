@@ -1,8 +1,10 @@
 pub mod compositor;
 pub mod effects;
+pub mod lut;
 pub mod preview_cache;
 pub mod renderer;
 pub mod text;
+pub mod text_wrap;
 
 pub use compositor::*;
 pub use preview_cache::{

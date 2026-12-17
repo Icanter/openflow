@@ -804,6 +804,11 @@ body {
   overflow: hidden; text-overflow: ellipsis;
   position: relative; z-index: 1;
 }
+/* Optional user colour tag drawn as a stripe at the clip's left edge. */
+.clip-label-color {
+  position: absolute; left: 0; top: 0; bottom: 0; width: 4px;
+  border-radius: 2px 0 0 2px; z-index: 2; pointer-events: none;
+}
 
 /* Small "Group" tag shown on clips that belong to a layer group. */
 .clip-group-badge {
@@ -904,6 +909,16 @@ body {
 }
 .prop-row:hover { background: #252525; }
 .prop-label { font-size: 11px; color: #999; }
+/* Clip colour tags: a compact row of round swatches. */
+.label-swatch-row { display: flex; align-items: center; gap: 4px; }
+.label-swatch {
+  width: 14px; height: 14px; border-radius: 50%;
+  border: 1px solid #4a4a4a; padding: 0; cursor: pointer;
+  font-size: 10px; line-height: 1; color: #888; background: #242424;
+}
+.label-swatch.active { border-color: #fff; box-shadow: 0 0 0 1px #00d4aa; }
+.label-swatch.none { color: #999; }
+.label-swatch:disabled { opacity: 0.4; cursor: default; }
 .prop-value { font-size: 11px; color: #ccc; font-variant-numeric: tabular-nums; }
 .prop-mini-btn {
   background: #262626; border: 1px solid #3a3a3a; color: #aaa;
@@ -1032,6 +1047,12 @@ body {
 }
 .ae-move:hover:not(:disabled) { color: #00d4aa; }
 .ae-move:disabled { opacity: 0.3; cursor: default; }
+.ae-dup {
+  background: transparent; border: none; color: #666;
+  cursor: pointer; font-size: 11px; line-height: 1; padding: 0 3px;
+}
+.ae-dup:hover:not(:disabled) { color: #00d4aa; }
+.ae-dup:disabled { opacity: 0.3; cursor: default; }
 .ae-remove {
   background: transparent; border: none; color: #666;
   cursor: pointer; font-size: 14px; line-height: 1; padding: 0 4px;
@@ -1050,6 +1071,22 @@ body {
 .ae-slider { flex: 1; height: 4px; }
 .ae-param-value { width: 36px; text-align: right; color: #bbb; font-variant-numeric: tabular-nums; }
 .ae-no-params { width: 100%; font-size: 10px; color: #555; font-style: italic; padding: 2px 2px; }
+/* LUT file picker row spans the full effect card. */
+.ae-lut-row {
+  width: 100%; display: flex; align-items: center; gap: 6px;
+  padding: 2px 2px 2px 2px; font-size: 10px; color: #999;
+}
+.ae-text-input {
+  flex: 1; min-width: 0; background: #1e1e1e; border: 1px solid #3e3e42;
+  border-radius: 3px; color: #bbb; font-size: 10px; padding: 2px 5px;
+  outline: none; text-overflow: ellipsis;
+}
+.ae-browse {
+  background: #2c2c2c; border: 1px solid #3e3e42; border-radius: 3px;
+  color: #bbb; font-size: 10px; padding: 2px 7px; cursor: pointer;
+}
+.ae-browse:hover:not(:disabled) { border-color: #00d4aa; color: #fff; }
+.ae-browse:disabled { opacity: 0.4; cursor: default; }
 .curve-editor {
   width: 100%;
   display: flex; flex-direction: column; gap: 5px;

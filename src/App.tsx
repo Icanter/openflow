@@ -65,6 +65,7 @@ interface Layer {
   fadeOut?: number | null;
   pan?: number | null;
   speed?: number | null;
+  labelColor?: string | null;
   textContent?: string | null;
   fontSize?: number | null;
   color?: string | null;
@@ -75,6 +76,8 @@ interface Layer {
   italic?: boolean | null;
   textAlign?: string | null;
   lineHeight?: number | null;
+  letterSpacing?: number | null;
+  textWrap?: boolean | null;
   strokeColor?: string | null;
   strokeWidth?: number | null;
   shadowColor?: string | null;
@@ -98,6 +101,7 @@ interface Composition {
   masterVolume?: number | null;
 }
 interface ActiveEffect {
+  id: string;
   effectId: string;
   params: Record<string, unknown>;
   enabled: boolean;
@@ -594,6 +598,7 @@ const EFFECT_LIBRARY: EffectEntry[] = [
   { name: "Color Balance", category: "Colour" },
   { name: "Levels", category: "Colour" },
   { name: "Curves", category: "Colour" },
+  { name: "LUT", category: "Colour" },
   { name: "Saturation", category: "Colour" },
   { name: "Vibrance", category: "Colour" },
   { name: "Hue Rotate", category: "Colour" },
@@ -666,6 +671,9 @@ const EFFECT_PARAMS: Record<string, EffectParam[]> = {
     { key: "red", label: "Red", min: -1, max: 1, step: 0.01, default: 0 },
     { key: "green", label: "Green", min: -1, max: 1, step: 0.01, default: 0 },
     { key: "blue", label: "Blue", min: -1, max: 1, step: 0.01, default: 0 },
+  ],
+  lut: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 1 },
   ],
   levels: [
     { key: "gamma", label: "Gamma", min: 0.1, max: 5, step: 0.01, default: 1 },
@@ -989,6 +997,17 @@ const CLIP_COLORS: Record<string, { bg: string; border: string; text: string }> 
   Precomp: { bg: "#2d2f52", border: "#5a5fa8", text: "#a9b0f0" },
 };
 
+/// Quick-pick tints for colour-coding clips. `null` clears the tag.
+const LABEL_COLORS: (string | null)[] = [
+  null,
+  "#ff6b6b",
+  "#ffd166",
+  "#06d6a0",
+  "#4dabf7",
+  "#b197fc",
+  "#f783ac",
+];
+
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 /// Cache key for a layer's waveform: the trim window is part of the key so a
 /// source in/out change fetches peaks for the new range.
@@ -1107,6 +1126,9 @@ function App() {
   const [markerNameDraft, setMarkerNameDraft] = useState("");
   // Escape clears the editor; blur fires while unmounting and must not commit.
   const markerEditCancelRef = useRef(false);
+  // Active ruler-marker drag. Moves update the marker locally and one command
+  // commits the final time on pointer up, so a drag is a single history step.
+  const markerDragRef = useRef<{ id: string; ruler: HTMLElement; time: number; startX: number } | null>(null);
   const [activeTool, setActiveTool] = useState<Tool>("selection");
   const [playing, setPlaying] = useState(false);
   const [currentFrame, setCurrentFrame] = useState(0);
@@ -2619,6 +2641,56 @@ function App() {
     seekToFrame(Math.round(marker.time * fps));
   }, [fps, seekToFrame]);
 
+  const beginMarkerDrag = useCallback((marker: Marker, e: ReactPointerEvent<HTMLElement>) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const ruler = e.currentTarget.parentElement;
+    if (!ruler) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    markerDragRef.current = {
+      id: marker.id,
+      ruler,
+      time: marker.time,
+      startX: e.clientX,
+    };
+  }, []);
+
+  const moveMarkerDrag = useCallback((e: ReactPointerEvent<HTMLElement>) => {
+    const drag = markerDragRef.current;
+    if (!drag) return;
+    // Treat sub-3px jitter as a click so a double-click to rename does not
+    // nudge the marker by a pixel.
+    if (Math.abs(e.clientX - drag.startX) < 3) return;
+    const rect = drag.ruler.getBoundingClientRect();
+    const time = Math.min(duration, Math.max(0, pxToTime(e.clientX - rect.left)));
+    drag.time = time;
+    setProject(p => p
+      ? { ...p, markers: (p.markers ?? []).map(m => m.id === drag.id ? { ...m, time } : m) }
+      : p);
+  }, [duration, pxToTime]);
+
+  const endMarkerDrag = useCallback(async (e: ReactPointerEvent<HTMLElement>) => {
+    const drag = markerDragRef.current;
+    markerDragRef.current = null;
+    if (!drag) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    // A near-stationary press is a click: leave the marker where it is and let
+    // the click handler seek to it.
+    if (Math.abs(e.clientX - drag.startX) < 3) return;
+    try {
+      const next = await invoke<Marker[]>("move_marker", {
+        markerId: drag.id,
+        time: drag.time,
+      });
+      replaceMarkers(next);
+    } catch (err) {
+      console.error(err);
+      flashStatus("Could not move marker");
+    }
+  }, [flashStatus, replaceMarkers]);
+
   const stepFrame = useCallback((dir: -1 | 1) => {
     pauseBackend();
     seekToFrame(frameRef.current + dir);
@@ -3390,6 +3462,26 @@ function App() {
       flashStatus("Import failed");
     }
   }, [activeCompId, refresh, applyLayerSelection, flashStatus]);
+
+  // Import an .srt as one text layer per cue. Subtitles always land on the main
+  // timeline; pre-comp captions would need their own timebase.
+  const importSubtitles = useCallback(async () => {
+    setAddMenuOpen(false);
+    if (activeCompIdRef.current) {
+      flashStatus("Return to the main timeline to import subtitles");
+      return;
+    }
+    try {
+      const created = await invoke<Layer[]>("import_subtitles");
+      if (created.length === 0) return;
+      await refresh();
+      applyLayerSelection(created.map(layer => layer.id), created[created.length - 1].id);
+      flashStatus(`Imported ${created.length} subtitle${created.length === 1 ? "" : "s"}`);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Subtitle import failed");
+    }
+  }, [refresh, applyLayerSelection, flashStatus]);
 
   // Drag-and-drop import. Tauri intercepts OS file drops, so the HTML5 drop
   // events never fire; enter/over only toggle the drop hint.
@@ -4754,6 +4846,37 @@ function App() {
     }
   }, [effectScope, selectedLayer, replaceLayer, invalidatePreview, flashStatus]);
 
+  const duplicateEffect = useCallback(async (effectId: string) => {
+    if (effectScope === "layer") {
+      if (!selectedLayer) return;
+      if (selectedLayer.locked) {
+        flashStatus("Layer is locked");
+        return;
+      }
+      try {
+        const updated = await invoke<Layer>("duplicate_layer_effect", {
+          layerId: selectedLayer.id,
+          effectId,
+        });
+        replaceLayer(updated);
+        invalidatePreview();
+      } catch (e) {
+        console.error(e);
+        flashStatus("Could not duplicate layer effect");
+      }
+      return;
+    }
+
+    try {
+      const effects = await invoke<ActiveEffect[]>("duplicate_effect", { effectId });
+      invalidatePreview();
+      setProject(p => (p ? { ...p, effects } : p));
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not duplicate effect");
+    }
+  }, [effectScope, selectedLayer, replaceLayer, invalidatePreview, flashStatus]);
+
   const toggleEffectFavorite = useCallback((name: string) => {
     setEffectFavorites(prev => {
       const next = prev.includes(name) ? prev.filter(f => f !== name) : [...prev, name];
@@ -4776,7 +4899,7 @@ function App() {
           ? {
               ...layer,
               effects: (layer.effects ?? []).map(e =>
-                e.effectId === effectId
+                e.id === effectId
                   ? { ...e, params: { ...e.params, [key]: value } }
                   : e
               ),
@@ -4805,7 +4928,7 @@ function App() {
       return {
         ...p,
         effects: p.effects.map(e =>
-          e.effectId === effectId
+          e.id === effectId
             ? { ...e, params: { ...e.params, [key]: value } }
             : e
         ),
@@ -4835,7 +4958,7 @@ function App() {
           ? {
               ...layer,
               effects: (layer.effects ?? []).map(e =>
-                e.effectId === effectId
+                e.id === effectId
                   ? { ...e, params: { ...e.params, [key]: value } }
                   : e
               ),
@@ -4864,7 +4987,7 @@ function App() {
       return {
         ...p,
         effects: p.effects.map(e =>
-          e.effectId === effectId
+          e.id === effectId
             ? { ...e, params: { ...e.params, [key]: value } }
             : e
         ),
@@ -4883,6 +5006,17 @@ function App() {
       flashStatus("Could not update curve");
     }
   }, [effectScope, selectedLayer, replaceLayer, invalidatePreview, patchActiveLayers, flashStatus]);
+
+  // Pick a `.cube` file and store its path as the LUT effect's text parameter.
+  const chooseLut = useCallback(async (effectId: string) => {
+    try {
+      const path = await invoke<string | null>("choose_lut_path");
+      if (path) await setEffectTextParam(effectId, "path", path);
+    } catch (e) {
+      console.error(e);
+      flashStatus("Could not open LUT");
+    }
+  }, [setEffectTextParam, flashStatus]);
 
   // ── Timeline ruler ─────────────────────────────────────────────────────────
   // The ruler and the tracks share the same left origin, so a pointer position
@@ -5764,6 +5898,10 @@ function App() {
                     <span className="layer-type-dot type-image" />
                     Import Media…
                   </button>
+                  <button className="add-layer-item" onClick={() => { void importSubtitles(); }}>
+                    <span className="layer-type-dot type-text" />
+                    Import Subtitles…
+                  </button>
                   <button className="add-layer-item" onClick={() => { void createPrecompLayer(); }}>
                     <span className="layer-type-dot type-precomp" />
                     New Pre-comp
@@ -5926,8 +6064,11 @@ function App() {
                   key={marker.id}
                   className="ruler-marker"
                   style={{ left: timeToPx(marker.time) }}
-                  title={`${marker.name || formatRulerLabel(marker.time)} — click to seek`}
-                  onPointerDown={e => e.stopPropagation()}
+                  title={`${marker.name || formatRulerLabel(marker.time)} — drag to move, click to seek`}
+                  onPointerDown={e => beginMarkerDrag(marker, e)}
+                  onPointerMove={moveMarkerDrag}
+                  onPointerUp={e => { void endMarkerDrag(e); }}
+                  onPointerCancel={e => { void endMarkerDrag(e); }}
                   onClick={e => {
                     e.stopPropagation();
                     seekToMarker(marker);
@@ -6044,13 +6185,16 @@ function App() {
                       <div
                         className={`clip-bar ${layer.blendMode !== "Normal" ? "blend-special" : ""}`}
                         title={layer.locked ? "Locked — unlock to move" : "Drag to move"}
-                        style={{ left: timeToPx(layer.startTime), width: Math.max(0, layer.duration * pixelsPerSecond), background: colors.bg, borderColor: colors.border, cursor: layer.locked ? "not-allowed" : undefined }}
+                        style={{ left: timeToPx(layer.startTime), width: Math.max(0, layer.duration * pixelsPerSecond), background: colors.bg, borderColor: layer.labelColor ?? colors.border, cursor: layer.locked ? "not-allowed" : undefined }}
                         onPointerDown={e => beginLayerDrag(layer, e, timelineIds)}
                         onPointerMove={moveLayerDrag}
                         onPointerUp={e => { void endLayerDrag(e); }}
                         onPointerCancel={cancelLayerDrag}
                         onClick={e => e.stopPropagation()}
                       >
+                        {layer.labelColor && (
+                          <span className="clip-label-color" style={{ background: layer.labelColor }} />
+                        )}
                         {peaks && peaks.length > 0 && (
                           <svg
                             className="clip-waveform"
@@ -6328,6 +6472,55 @@ function App() {
                         }
                       />
                     </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Tracking</span>
+                      <input
+                        type="number"
+                        className="prop-number-input"
+                        min={-50}
+                        max={200}
+                        step={0.5}
+                        value={selectedLayer.letterSpacing ?? 0}
+                        disabled={selectedLayer.locked}
+                        title="Extra spacing between glyphs, in composition pixels"
+                        onChange={e =>
+                          updateLayerField(selectedLayer, {
+                            letterSpacing: parseFloat(e.target.value) || 0,
+                          }, true)
+                        }
+                      />
+                    </div>
+                    <div className="prop-row">
+                      <span className="prop-label">Wrap</span>
+                      <button
+                        className={`prop-toggle ${selectedLayer.textWrap ? "on" : ""}`}
+                        disabled={selectedLayer.locked}
+                        title={selectedLayer.textWrap ? "Wrap long lines to the box width" : "Let lines run past the box"}
+                        onClick={() => updateLayerField(selectedLayer, { textWrap: !selectedLayer.textWrap })}
+                      >
+                        {selectedLayer.textWrap ? "On" : "Off"}
+                      </button>
+                    </div>
+                    {selectedLayer.textWrap && (
+                      <div className="prop-row">
+                        <span className="prop-label">Wrap Width</span>
+                        <input
+                          type="number"
+                          className="prop-number-input"
+                          min={16}
+                          max={4096}
+                          step={10}
+                          value={Math.round(selectedLayer.width)}
+                          disabled={selectedLayer.locked}
+                          title="Box width used for wrapping"
+                          onChange={e =>
+                            updateLayerField(selectedLayer, {
+                              width: Math.max(16, parseFloat(e.target.value) || 16),
+                            }, true)
+                          }
+                        />
+                      </div>
+                    )}
                     <div className="prop-row">
                       <span className="prop-label">Fill</span>
                       <input
@@ -6964,6 +7157,23 @@ function App() {
                       ))}
                     </select>
                   </div>
+                  <div className="prop-row">
+                    <span className="prop-label">Label</span>
+                    <span className="label-swatch-row">
+                      {LABEL_COLORS.map(color => (
+                        <button
+                          key={color ?? "none"}
+                          className={`label-swatch${(selectedLayer.labelColor ?? null) === color ? " active" : ""}${color === null ? " none" : ""}`}
+                          style={color ? { background: color } : undefined}
+                          title={color ? `Tag clip ${color}` : "Clear label colour"}
+                          disabled={selectedLayer.locked}
+                          onClick={() => updateLayerField(selectedLayer, { labelColor: color })}
+                        >
+                          {color === null ? "×" : ""}
+                        </button>
+                      ))}
+                    </span>
+                  </div>
                   {selectedLayer.layerType === "Shape" && (
                     <div className="prop-row">
                       <span className="prop-label">Shape</span>
@@ -7109,12 +7319,12 @@ function App() {
                   const schema = EFFECT_PARAMS[effect.effectId];
                   const lockedEffect = effectScope === "layer" && !!selectedLayer?.locked;
                   return (
-                    <div key={effect.effectId} className={`applied-effect ${effect.enabled ? "" : "disabled"}`}>
+                    <div key={effect.id} className={`applied-effect ${effect.enabled ? "" : "disabled"}`}>
                       <button
                         className="ae-toggle"
                         title={effect.enabled ? "Disable" : "Enable"}
                         disabled={lockedEffect}
-                        onClick={() => toggleEffect(effect.effectId)}
+                        onClick={() => toggleEffect(effect.id)}
                       >
                         {effect.enabled ? "●" : "○"}
                       </button>
@@ -7123,26 +7333,32 @@ function App() {
                         className="ae-move"
                         title="Move earlier"
                         disabled={lockedEffect || effectIndex === 0}
-                        onClick={() => moveEffect(effect.effectId, -1)}
+                        onClick={() => moveEffect(effect.id, -1)}
                       >↑</button>
                       <button
                         className="ae-move"
                         title="Move later"
                         disabled={lockedEffect || effectIndex === activeEffects.length - 1}
-                        onClick={() => moveEffect(effect.effectId, 1)}
+                        onClick={() => moveEffect(effect.id, 1)}
                       >↓</button>
+                      <button
+                        className="ae-dup"
+                        title="Duplicate this effect"
+                        disabled={lockedEffect}
+                        onClick={() => { void duplicateEffect(effect.id); }}
+                      >⧉</button>
                       <button
                         className="ae-remove"
                         title="Remove"
                         disabled={lockedEffect}
-                        onClick={() => removeEffect(effect.effectId)}
+                        onClick={() => removeEffect(effect.id)}
                       >×</button>
                       {effect.effectId === "curves" ? (
                         <CurveEffectEditor
                           params={effect.params ?? {}}
                           disabled={effectScope === "layer" && !!selectedLayer?.locked}
                           onChange={(key, value) =>
-                            void setEffectTextParam(effect.effectId, key, value)
+                            void setEffectTextParam(effect.id, key, value)
                           }
                         />
                       ) : schema && schema.length > 0 ? (
@@ -7174,7 +7390,7 @@ function App() {
                                       stageParam(selectedLayer, target, value);
                                       return;
                                     }
-                                    setEffectParam(effect.effectId, param.key, value);
+                                    setEffectParam(effect.id, param.key, value);
                                   }}
                                   onPointerUp={() => {
                                     if (selectedLayer) void commitStagedParam(selectedLayer, target);
@@ -7204,6 +7420,26 @@ function App() {
                         </div>
                       ) : (
                         <div className="ae-no-params">no parameters</div>
+                      )}
+                      {effect.effectId === "lut" && (
+                        <div className="ae-lut-row">
+                          <span className="ae-param-label">LUT File</span>
+                          <input
+                            className="ae-text-input"
+                            type="text"
+                            readOnly
+                            value={String(effect.params?.path ?? "")}
+                            placeholder="No .cube loaded"
+                            title={String(effect.params?.path ?? "") || "Choose a .cube file"}
+                          />
+                          <button
+                            className="ae-browse"
+                            disabled={lockedEffect}
+                            onClick={() => { void chooseLut(effect.id); }}
+                          >
+                            Browse…
+                          </button>
+                        </div>
                       )}
                     </div>
                   );
