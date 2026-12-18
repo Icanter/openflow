@@ -348,6 +348,7 @@ const MAX_ZOOM = 20;
 // ─── Export types ────────────────────────────────────────────────────────────
 type ExportQuality = "high" | "balanced" | "web";
 type ExportCodec = "h264" | "hevc";
+type ThemeMode = "dark" | "light" | "system";
 
 const EXPORT_QUALITY: Record<ExportQuality, { crf: number; preset: string; label: string }> = {
   high: { crf: 16, preset: "slow", label: "High quality" },
@@ -406,6 +407,32 @@ function readStoredExportFps(): ExportFpsChoice {
 
 function readStoredExportFpsCustom(): string {
   return window.localStorage.getItem("openflow.exportFpsCustom") ?? "";
+}
+
+const THEME_KEY = "openflow.theme";
+const SETTINGS_KEYS = [
+  THEME_KEY,
+  "openflow.exportScale",
+  "openflow.exportQuality",
+  "openflow.exportAudio",
+  "openflow.exportFps",
+  "openflow.exportFpsCustom",
+  "openflow.exportCodec",
+  "openflow.exportBitrate",
+  "openflow.exportWavRate",
+  "openflow.exportWavBits",
+  "openflow.snap",
+  "openflow-draft-preview",
+] as const;
+
+function readStoredTheme(): ThemeMode {
+  const raw = window.localStorage.getItem(THEME_KEY);
+  return raw === "light" || raw === "system" || raw === "dark" ? raw : "dark";
+}
+
+function resolveTheme(mode: ThemeMode): "dark" | "light" {
+  if (mode === "light" || mode === "dark") return mode;
+  return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
 }
 
 /** Resolve the fps select into a concrete rate, falling back to the project. */
@@ -627,6 +654,13 @@ const IconOpen = () => (
 const IconExport = () => (
   <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
     <path d="M8 10.5V2.5M4.8 5.6 8 2.4l3.2 3.2M2.5 10v3.5h11V10" />
+  </svg>
+);
+
+const IconGear = () => (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="8" cy="8" r="2.3" />
+    <path d="M8 1.8v1.2M8 13v1.2M1.8 8H3M13 8h1.2M3.5 3.5l.85.85M11.65 11.65l.85.85M12.5 3.5l-.85.85M4.35 11.65l-.85.85" />
   </svg>
 );
 
@@ -1275,6 +1309,10 @@ function App() {
   const [settingsFps, setSettingsFps] = useState("30");
   const [settingsDuration, setSettingsDuration] = useState("10");
   const [settingsError, setSettingsError] = useState("");
+  // App settings (persisted): appearance + export defaults.
+  const [showAppSettings, setShowAppSettings] = useState(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(readStoredTheme);
+  const [resolvedTheme, setResolvedTheme] = useState<"dark" | "light">(() => resolveTheme(readStoredTheme()));
   // Draft text for the source in/out inputs, so a half-typed number is not
   // clamped and rounded back before the user finishes typing.
   const [trimDraft, setTrimDraft] = useState<{
@@ -2248,6 +2286,63 @@ function App() {
   // composition is editable here; pre-comps are edited by entering them and
   // using the composition panel, which is why the header button is disabled
   // while a pre-comp is active.
+  // ?? App settings: theme + Escape to close ?????????????????????????????????
+  useEffect(() => {
+    document.documentElement.dataset.theme = resolvedTheme;
+  }, [resolvedTheme]);
+
+  useEffect(() => {
+    if (themeMode !== "system") {
+      setResolvedTheme(themeMode);
+      return;
+    }
+    const media = window.matchMedia("(prefers-color-scheme: light)");
+    const apply = () => setResolvedTheme(media.matches ? "light" : "dark");
+    apply();
+    media.addEventListener("change", apply);
+    return () => media.removeEventListener("change", apply);
+  }, [themeMode]);
+
+  useEffect(() => {
+    if (!showAppSettings) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      setShowAppSettings(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showAppSettings]);
+
+  const openAppSettings = useCallback(() => {
+    setFileMenuOpen(false);
+    setShowAppSettings(true);
+  }, []);
+
+  const chooseTheme = useCallback((mode: ThemeMode) => {
+    setThemeMode(mode);
+    window.localStorage.setItem(THEME_KEY, mode);
+    setResolvedTheme(resolveTheme(mode));
+  }, []);
+
+  const resetAppSettings = useCallback(() => {
+    for (const key of SETTINGS_KEYS) window.localStorage.removeItem(key);
+    setThemeMode("dark");
+    setResolvedTheme("dark");
+    setExportScale(1);
+    setExportQuality("balanced");
+    setExportAudio(true);
+    setExportFps("project");
+    setExportFpsCustom("");
+    setExportCodec("h264");
+    setExportBitrate("");
+    setExportWavRate(48000);
+    setExportWavBits(16);
+    setSnapEnabled(true);
+    setDraftPreview(false);
+    flashStatus("Settings reset to defaults");
+  }, [flashStatus]);
+
   const openProjectSettings = useCallback(() => {
     if (!project) return;
     const composition = project.composition;
@@ -2815,9 +2910,25 @@ function App() {
     window.localStorage.setItem("openflow.exportScale", String(clamped));
   }, []);
 
+  const chooseExportScale = useCallback((value: number) => {
+    const clamped = Math.min(EXPORT_MAX_SCALE, Math.max(EXPORT_MIN_SCALE, value));
+    setExportScale(clamped);
+    window.localStorage.setItem("openflow.exportScale", String(clamped));
+  }, []);
+
   const chooseExportQuality = useCallback((quality: ExportQuality) => {
     setExportQuality(quality);
     window.localStorage.setItem("openflow.exportQuality", quality);
+  }, []);
+
+  const chooseExportAudio = useCallback((enabled: boolean) => {
+    setExportAudio(enabled);
+    window.localStorage.setItem("openflow.exportAudio", String(enabled));
+  }, []);
+
+  const chooseExportFpsCustom = useCallback((value: string) => {
+    setExportFpsCustom(value);
+    window.localStorage.setItem("openflow.exportFpsCustom", value);
   }, []);
 
   const toggleExportAudio = useCallback((enabled: boolean) => {
@@ -3167,7 +3278,7 @@ function App() {
     const onKey = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target)) return;
       // Editor shortcuts stay out of the way while a modal or menu is open.
-      if (showProjectSettings || showNewProjectModal || exportOpen || fileMenuOpen) return;
+      if (showProjectSettings || showNewProjectModal || exportOpen || showAppSettings || fileMenuOpen) return;
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === "z") {
         e.preventDefault();
@@ -4286,6 +4397,7 @@ function App() {
     showProjectSettings,
     showNewProjectModal,
     exportOpen,
+    showAppSettings,
     fileMenuOpen,
   ]);
 
@@ -5160,7 +5272,7 @@ function App() {
   // ── Splash ─────────────────────────────────────────────────────────────────
   if (!project) {
     return (
-      <div className="app dark">
+      <div className={`app ${resolvedTheme}`}>
         <div className="splash-screen">
           {dragActive && (
             <div className="splash-drop-overlay">
@@ -5540,7 +5652,16 @@ function App() {
             <IconLayers />
           </button>
           <div className="menu-wrap" ref={fileMenuRef}>
-          {fileMenuOpen && (
+            <button
+              className={`tb-btn tb-menu ${fileMenuOpen ? "open" : ""}`}
+              title="File menu"
+              aria-haspopup="menu"
+              aria-expanded={fileMenuOpen}
+              onClick={() => setFileMenuOpen(open => !open)}
+            >
+              File
+            </button>
+            {fileMenuOpen && (
             <div className="file-menu" role="menu">
               <button
                 className="file-menu-item"
@@ -5601,6 +5722,16 @@ function App() {
               >
                 Project Settings…
               </button>
+              <button
+                className="file-menu-item"
+                role="menuitem"
+                onClick={() => {
+                  setFileMenuOpen(false);
+                  openAppSettings();
+                }}
+              >
+                Settings…
+              </button>
               <div className="file-menu-sep" />
               <button
                 className="file-menu-item"
@@ -5642,6 +5773,7 @@ function App() {
           <span className="tb-sep" />
           <button className="tb-btn" title="Save (Ctrl+S)" aria-label="Save project" onClick={saveProject}><IconSave /></button>
           <button className="tb-btn" title="Open project (Ctrl+O)" aria-label="Open project" onClick={() => { void openProject(); }}><IconOpen /></button>
+          <button className="tb-btn" title="Settings (theme & export defaults)" aria-label="Settings" onClick={openAppSettings}><IconGear /></button>
           <button
             className="tb-export"
             title="Export video"
@@ -7667,6 +7799,94 @@ function App() {
       </div>
 
       {/* ═══ Project Settings Modal ═══ */}
+      {/* ??? App Settings Modal ??? */}
+      {showAppSettings && (
+        <div className="modal-backdrop" onClick={() => setShowAppSettings(false)}>
+          <div className="modal settings-modal" onClick={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <span>Settings</span>
+              <button className="modal-close" onClick={() => setShowAppSettings(false)}>?</button>
+            </div>
+            <div className="modal-body">
+              <div className="np-section">
+                <label className="np-label">Appearance</label>
+                <div className="settings-choice-row">
+                  {(["dark", "light", "system"] as ThemeMode[]).map(mode => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={`np-preset-btn ${themeMode === mode ? "active" : ""}`}
+                      onClick={() => chooseTheme(mode)}
+                    >
+                      {mode === "dark" ? "Dark" : mode === "light" ? "Light" : "System"}
+                    </button>
+                  ))}
+                </div>
+                <p className="settings-note">Theme follows your choice now and is saved for next launch.</p>
+              </div>
+
+              <div className="np-section">
+                <label className="np-label">Default Export Settings</label>
+                <div className="np-grid settings-grid">
+                  <div className="np-field">
+                    <label>Quality</label>
+                    <select className="np-select" value={exportQuality} onChange={e => chooseExportQuality(e.target.value as ExportQuality)}>
+                      {(Object.keys(EXPORT_QUALITY) as ExportQuality[]).map(q => (
+                        <option key={q} value={q}>{EXPORT_QUALITY[q].label}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="np-field">
+                    <label>Scale</label>
+                    <select className="np-select" value={String(exportScale)} onChange={e => chooseExportScale(Number(e.target.value))}>
+                      <option value="1">100% (full)</option>
+                      <option value="0.75">75%</option>
+                      <option value="0.5">50%</option>
+                      <option value="0.25">25%</option>
+                    </select>
+                  </div>
+                  <div className="np-field">
+                    <label>Codec</label>
+                    <select className="np-select" value={exportCodec} onChange={e => chooseExportCodec(e.target.value as ExportCodec)}>
+                      <option value="h264">H.264</option>
+                      <option value="hevc">HEVC (H.265)</option>
+                    </select>
+                  </div>
+                  <div className="np-field">
+                    <label>Frame rate</label>
+                    <select className="np-select" value={exportFps} onChange={e => chooseExportFps(e.target.value as ExportFpsChoice)}>
+                      <option value="project">Project ({fps} fps)</option>
+                      <option value="24">24 fps</option>
+                      <option value="25">25 fps</option>
+                      <option value="30">30 fps</option>
+                      <option value="50">50 fps</option>
+                      <option value="60">60 fps</option>
+                      <option value="custom">Custom?</option>
+                    </select>
+                  </div>
+                </div>
+                {exportFps === "custom" && (
+                  <div className="np-field">
+                    <label>Custom FPS</label>
+                    <input className="np-input np-duration" type="number" min={EXPORT_MIN_FPS} max={EXPORT_MAX_FPS} value={exportFpsCustom} onChange={e => chooseExportFpsCustom(e.target.value)} placeholder={`e.g. ${fps}`} />
+                  </div>
+                )}
+                <label className="settings-check">
+                  <input type="checkbox" checked={exportAudio} onChange={e => chooseExportAudio(e.target.checked)} />
+                  <span>Include audio by default</span>
+                </label>
+                <p className="settings-note">These defaults are used when you open Export. Bitrate and per-export output path stay per export.</p>
+              </div>
+            </div>
+            <div className="modal-footer settings-footer">
+              <button className="btn-ghost danger" onClick={resetAppSettings}>Reset to defaults</button>
+              <div style={{ flex: 1 }} />
+              <button className="btn-primary" onClick={() => setShowAppSettings(false)}>Done</button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {showProjectSettings && (
         <div className="modal-backdrop" onClick={() => setShowProjectSettings(false)}>
           <div
