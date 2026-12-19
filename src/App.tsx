@@ -692,6 +692,8 @@ const EFFECT_LIBRARY: EffectEntry[] = [
   { name: "Posterize", category: "Colour" },
   { name: "Solarize", category: "Colour" },
   { name: "Color Phase", category: "Colour" },
+  { name: "Gradient Map", category: "Colour" },
+  { name: "Shadow Highlight", category: "Colour" },
   // ── Stylise ──
   { name: "Noise", category: "Stylise" },
   { name: "Film Grain", category: "Stylise" },
@@ -706,6 +708,9 @@ const EFFECT_LIBRARY: EffectEntry[] = [
   { name: "Scanlines", category: "Stylise" },
   { name: "CRT", category: "Stylise" },
   { name: "Glitch", category: "Stylise" },
+  { name: "VHS", category: "Stylise" },
+  { name: "Datamosh", category: "Stylise" },
+  { name: "Old Film", category: "Stylise" },
   // ── Light ──
   { name: "Glow", category: "Light" },
   { name: "Bloom", category: "Light" },
@@ -720,14 +725,27 @@ const EFFECT_LIBRARY: EffectEntry[] = [
   { name: "Glass", category: "Distort" },
   { name: "Kaleidoscope", category: "Distort" },
   { name: "Mirror", category: "Distort" },
+  { name: "Spherize", category: "Distort" },
   // ── Composite ──
   { name: "Chromatic Aberration", category: "Composite" },
   { name: "Depth of Field", category: "Composite" },
   { name: "Tilt Shift", category: "Composite" },
   { name: "Opacity", category: "Composite" },
+  { name: "Tile Repeat", category: "Composite" },
+  // ── Beat (time-driven, Rust clip-local clock) ──
+  { name: "Blink", category: "Beat" },
+  { name: "Pulse Opacity", category: "Beat" },
+  { name: "Strobe Flash", category: "Beat" },
+  { name: "Beat Glow", category: "Beat" },
+  // ── Move ──
+  { name: "Oscillate", category: "Move" },
+  { name: "Spin", category: "Move" },
+  // ── Keying ──
+  { name: "Chroma Key", category: "Keying" },
+  { name: "Luma Key", category: "Keying" },
 ];
 
-const EFFECT_CATEGORIES = ["All", "Favourites", "Blur", "Colour", "Stylise", "Light", "Distort", "Composite"];
+const EFFECT_CATEGORIES = ["All", "Favourites", "Blur", "Colour", "Stylise", "Light", "Distort", "Composite", "Beat", "Move", "Keying"];
 
 interface EffectParam {
   key: string;
@@ -909,6 +927,75 @@ const EFFECT_PARAMS: Record<string, EffectParam[]> = {
   opacity: [
     { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 1 },
   ],
+  // ── Ported batch: defaults mirror the Rust pass defaults ──
+  blink: [
+    { key: "frequency", label: "Frequency", min: 0.1, max: 10, step: 0.1, default: 1 },
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 1 },
+  ],
+  pulse_opacity: [
+    { key: "frequency", label: "Frequency", min: 0.1, max: 10, step: 0.1, default: 1 },
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 0.7 },
+  ],
+  strobe_flash: [
+    { key: "frequency", label: "Frequency", min: 0.1, max: 20, step: 0.1, default: 2 },
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 0.6 },
+  ],
+  beat_glow: [
+    { key: "radius", label: "Radius", min: 0, max: 64, step: 0.5, default: 10 },
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 0.6 },
+    { key: "frequency", label: "Frequency", min: 0.1, max: 10, step: 0.1, default: 1.5 },
+  ],
+  oscillate: [
+    { key: "amount", label: "Distance", min: 0, max: 128, step: 1, default: 14 },
+    { key: "frequency", label: "Frequency", min: 0.05, max: 10, step: 0.05, default: 1 },
+  ],
+  spin: [
+    { key: "amount", label: "Degrees / Sec", min: -720, max: 720, step: 5, default: 90 },
+  ],
+  chroma_key: [
+    { key: "red", label: "Key Red", min: 0, max: 1, step: 0.01, default: 0 },
+    { key: "green", label: "Key Green", min: 0, max: 1, step: 0.01, default: 1 },
+    { key: "blue", label: "Key Blue", min: 0, max: 1, step: 0.01, default: 0 },
+    { key: "tolerance", label: "Tolerance", min: 0, max: 1, step: 0.01, default: 0.3 },
+    { key: "feather", label: "Feather", min: 0, max: 1, step: 0.01, default: 0.2 },
+  ],
+  luma_key: [
+    { key: "low", label: "Low", min: 0, max: 1, step: 0.01, default: 0 },
+    { key: "high", label: "High", min: 0, max: 1, step: 0.01, default: 0.4 },
+    { key: "feather", label: "Feather", min: 0, max: 1, step: 0.01, default: 0.1 },
+    { key: "invert", label: "Invert", min: 0, max: 1, step: 1, default: 0 },
+  ],
+  gradient_map: [
+    { key: "low_r", label: "Low Red", min: 0, max: 1, step: 0.01, default: 0.02 },
+    { key: "low_g", label: "Low Green", min: 0, max: 1, step: 0.01, default: 0.03 },
+    { key: "low_b", label: "Low Blue", min: 0, max: 1, step: 0.01, default: 0.12 },
+    { key: "high_r", label: "High Red", min: 0, max: 1, step: 0.01, default: 1 },
+    { key: "high_g", label: "High Green", min: 0, max: 1, step: 0.01, default: 0.82 },
+    { key: "high_b", label: "High Blue", min: 0, max: 1, step: 0.01, default: 0.55 },
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 1 },
+  ],
+  shadow_highlight: [
+    { key: "shadows", label: "Shadows", min: -1, max: 1, step: 0.01, default: 0.35 },
+    { key: "highlights", label: "Highlights", min: -1, max: 1, step: 0.01, default: 0.25 },
+  ],
+  vhs: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 0.6 },
+  ],
+  datamosh: [
+    { key: "amount", label: "Amount", min: 0, max: 256, step: 1, default: 32 },
+    { key: "block", label: "Block Size", min: 4, max: 128, step: 1, default: 32 },
+  ],
+  old_film: [
+    { key: "amount", label: "Amount", min: 0, max: 1, step: 0.01, default: 0.6 },
+  ],
+  spherize: [
+    { key: "strength", label: "Strength", min: -1, max: 1, step: 0.01, default: 0.6 },
+  ],
+  tile_repeat: [
+    { key: "columns", label: "Columns", min: 1, max: 8, step: 1, default: 3 },
+    { key: "rows", label: "Rows", min: 1, max: 8, step: 1, default: 2 },
+    { key: "mirror", label: "Mirror", min: 0, max: 1, step: 1, default: 0 },
+  ],
 };
 
 const LAYER_TYPES: { value: string; label: string }[] = [
@@ -1069,16 +1156,25 @@ function normalizeTextAlign(value?: string | null): string {
 const DEFAULT_FONT_FAMILY = "Segoe UI";
 const DEFAULT_LINE_HEIGHT = 1.2;
 
-// KeyFlow-inspired clip palette: saturated bars with a mint outline for the
-// active layer. All colours are OPENFLOW's own.
+/// Width of the fixed track gutter (eye/lock/solo/mute + layer name) at the
+/// left of every timeline row. The ruler and clip bodies share the remaining
+/// width, so every timeline x coordinate is `TRACK_GUTTER_PX + timeToPx(t)`
+/// in the ruler and `timeToPx(t)` inside a clip body. Keep in sync with the
+/// `.track-header` width in styles.css.
+const TRACK_GUTTER_PX = 196;
+
+// Clip palette modelled on the AbsentMotion timeline: warm amber text
+// clips, teal shape clips and dark filmstrip media clips. The `bg` values
+// are the flat fallback; `.clip-type-*` classes in styles.css paint the
+// striped/filmstrip gradients. All colours are OPENFLOW's own.
 const CLIP_COLORS: Record<string, { bg: string; border: string; text: string }> = {
-  Video: { bg: "#0d7c5e", border: "#2ce59a", text: "#effff8" },
-  Image: { bg: "#6d3bbf", border: "#b197fc", text: "#f7f2ff" },
-  Text: { bg: "#2563b8", border: "#63b3ff", text: "#f2f8ff" },
-  Shape: { bg: "#0f8f6f", border: "#2ce59a", text: "#effff8" },
-  Audio: { bg: "#b7791f", border: "#f6c453", text: "#fff9ec" },
-  Null: { bg: "#b03a2e", border: "#ff7a6b", text: "#fff2f0" },
-  Precomp: { bg: "#5b3bbf", border: "#a78bfa", text: "#f4efff" },
+  Video: { bg: "#46617a", border: "#8fb0cc", text: "#eef4fa" },
+  Image: { bg: "#54748e", border: "#a8c4dc", text: "#f2f7fb" },
+  Text: { bg: "#dda02e", border: "#f2c14e", text: "#2a1d03" },
+  Shape: { bg: "#45a892", border: "#7fd1bd", text: "#052e26" },
+  Audio: { bg: "#7a5c2e", border: "#d9a44a", text: "#fff3d6" },
+  Null: { bg: "#8a4a42", border: "#d98a7a", text: "#fff2f0" },
+  Precomp: { bg: "#6a5a8a", border: "#a894cc", text: "#f4efff" },
 };
 
 /// Quick-pick tints for colour-coding clips. `null` clears the tag.
@@ -1477,7 +1573,10 @@ function App() {
   // Fall back to a sane width for the first paint, before the ResizeObserver
   // has measured the viewport, so clips never collapse to a few pixels.
   const timelineWidth = viewportWidth > 0 ? viewportWidth : 800;
-  const pixelsPerSecond = (timelineWidth / Math.max(duration, 1e-6)) * zoom;
+  // Clips live in the track body to the right of the fixed gutter, so the
+  // usable width for time→px mapping excludes it.
+  const clipViewportWidth = Math.max(1, timelineWidth - TRACK_GUTTER_PX);
+  const pixelsPerSecond = (clipViewportWidth / Math.max(duration, 1e-6)) * zoom;
   const visibleDuration = Math.max(1e-6, duration / zoom);
   const maxScrollTime = Math.max(0, duration - visibleDuration);
   const clampedScrollTime = Math.min(maxScrollTime, Math.max(0, scrollTime));
@@ -1497,7 +1596,7 @@ function App() {
     if (Math.abs(clampedZoom - zoom) < 1e-6) return;
     // Use the same fallback width as `pixelsPerSecond`; using 1px here made the
     // first wheel-zoom (before the ResizeObserver reports) jump the scrollbar.
-    const width = timelineWidth;
+    const width = clipViewportWidth;
     const anchorTime = clampedScrollTime + anchorPx / pixelsPerSecond;
     const nextPps = (width / Math.max(duration, 1e-6)) * clampedZoom;
     const nextMaxScroll = Math.max(0, duration - width / nextPps);
@@ -1506,7 +1605,7 @@ function App() {
   }, [duration, timelineWidth, clampedScrollTime, pixelsPerSecond, zoom]);
 
   const zoomAroundPlayhead = useCallback((nextZoom: number) => {
-    const width = viewportWidth > 0 ? viewportWidth : 1;
+    const width = viewportWidth > 0 ? Math.max(1, viewportWidth - TRACK_GUTTER_PX) : 1;
     const playheadPx = timeToPx(currentFrame / fps);
     // When the playhead is off-screen, zoom around the viewport centre.
     const anchorPx = playheadPx >= 0 && playheadPx <= width ? playheadPx : width / 2;
@@ -1549,7 +1648,10 @@ function App() {
         e.preventDefault();
         const rect = timelineViewportRef.current?.getBoundingClientRect()
           ?? el.getBoundingClientRect();
-        const anchorPx = Math.min(viewportWidth, Math.max(0, e.clientX - rect.left));
+        const anchorPx = Math.min(
+          Math.max(1, viewportWidth - TRACK_GUTTER_PX),
+          Math.max(0, e.clientX - rect.left - TRACK_GUTTER_PX),
+        );
         applyZoom(zoom * Math.exp(-e.deltaY * 0.002), anchorPx);
         return;
       }
@@ -2813,7 +2915,7 @@ function App() {
     // nudge the marker by a pixel.
     if (Math.abs(e.clientX - drag.startX) < 3) return;
     const rect = drag.ruler.getBoundingClientRect();
-    const time = Math.min(duration, Math.max(0, pxToTime(e.clientX - rect.left)));
+    const time = Math.min(duration, Math.max(0, pxToTime(e.clientX - rect.left - TRACK_GUTTER_PX)));
     drag.time = time;
     setProject(p => p
       ? { ...p, markers: (p.markers ?? []).map(m => m.id === drag.id ? { ...m, time } : m) }
@@ -5191,7 +5293,7 @@ function App() {
   // converts through the same px → time helper used for clip geometry.
   const scrubRuler = useCallback((clientX: number, element: HTMLElement) => {
     const rect = element.getBoundingClientRect();
-    const time = Math.min(duration, Math.max(0, pxToTime(clientX - rect.left)));
+    const time = Math.min(duration, Math.max(0, pxToTime(clientX - rect.left - TRACK_GUTTER_PX)));
     seekToFrame(time * fps);
     // Audible scrubbing: play a short local burst at the dragged time. Skip it
     // while normal playback is running and throttle so a fast drag does not
@@ -5240,6 +5342,25 @@ function App() {
     ) {
       if (s < -1e-9 || s > duration + 1e-9) continue;
       rulerMarks.push(Math.round(s * 1e6) / 1e6);
+    }
+  }
+  // Minor ticks subdivided five ways between the labels, drawn as the thin
+  // ruler comb AbsentMotion uses. Positions already carrying a label are
+  // skipped so majors keep their longer tick.
+  const rulerMinors: number[] = [];
+  {
+    const first = Math.floor(clampedScrollTime / rulerStep) * rulerStep;
+    const last = clampedScrollTime + visibleDuration;
+    for (
+      let s = first;
+      s <= last + 1e-6 && rulerMinors.length < 600;
+      s += rulerStep / 5
+    ) {
+      const rounded = Math.round(s * 1e6) / 1e6;
+      if (rounded < 0 || rounded > duration) continue;
+      const frac = rounded / rulerStep;
+      if (Math.abs(frac - Math.round(frac)) < 1e-6) continue;
+      rulerMinors.push(rounded);
     }
   }
 
@@ -5913,7 +6034,7 @@ function App() {
         )}
         <aside className={`panel panel-project ${projectDrawerOpen ? "open" : ""}`}>
           <div className="panel-header">
-            <span>Project &amp; Layers</span>
+            <span>Project</span>
             <div className="panel-actions">
               <button className="panel-btn" title="Import media" onClick={() => { void importMedia(); }}>+</button>
               <button
@@ -6375,8 +6496,11 @@ function App() {
               onPointerMove={onRulerPointerMove}
               onPointerUp={onRulerPointerUp}
             >
+              {rulerMinors.map(s => (
+                <span key={s} className="ruler-tick" style={{ left: TRACK_GUTTER_PX + timeToPx(s) }} />
+              ))}
               {rulerMarks.map(s => (
-                <span key={s} className="ruler-mark" style={{ left: timeToPx(s) }}>
+                <span key={s} className="ruler-mark" style={{ left: TRACK_GUTTER_PX + timeToPx(s) }}>
                   {formatRulerLabel(s)}
                 </span>
               ))}
@@ -6385,7 +6509,7 @@ function App() {
                   className="range-shade"
                   title="Export in/out range"
                   style={{
-                    left: timeToPx(rangeStart ?? 0),
+                    left: TRACK_GUTTER_PX + timeToPx(rangeStart ?? 0),
                     width: Math.max(
                       0,
                       timeToPx(rangeEnd ?? duration) - timeToPx(rangeStart ?? 0),
@@ -6397,7 +6521,7 @@ function App() {
                 <button
                   key={marker.id}
                   className="ruler-marker"
-                  style={{ left: timeToPx(marker.time) }}
+                  style={{ left: TRACK_GUTTER_PX + timeToPx(marker.time) }}
                   title={`${marker.name || formatRulerLabel(marker.time)} — drag to move, click to seek`}
                   onPointerDown={e => beginMarkerDrag(marker, e)}
                   onPointerMove={moveMarkerDrag}
@@ -6413,22 +6537,30 @@ function App() {
               ))}
               <div
                 className="playhead"
-                style={{ left: timeToPx(currentFrame / fps) }}
+                style={{ left: TRACK_GUTTER_PX + timeToPx(currentFrame / fps) }}
               >
                 <span
                   className="playhead-pill"
                   style={{
-                    left: Math.max(0, 24 - timeToPx(currentFrame / fps)),
-                    transform: `translateX(${timeToPx(currentFrame / fps) < 24 ? "0" : "-50%"})`,
+                    left: Math.max(0, 24 - (TRACK_GUTTER_PX + timeToPx(currentFrame / fps))),
+                    transform: `translateX(${TRACK_GUTTER_PX + timeToPx(currentFrame / fps) < 24 ? "0" : "-50%"})`,
                   }}
                 >{formatRulerLabel(currentFrame / fps)}</span>
               </div>
             </div>
 
+            {/* Full-height playhead line through the tracks (the ruler keeps
+                the timecode pill). Anchored to the timeline body so it spans
+                the ruler-to-scrollbar height like AbsentMotion's. */}
+            <div
+              className="playhead-line"
+              style={{ left: TRACK_GUTTER_PX + timeToPx(currentFrame / fps) }}
+            />
+
             {snapGuide !== null && (
               <div
                 className="snap-guide"
-                style={{ left: timeToPx(snapGuide) }}
+                style={{ left: TRACK_GUTTER_PX + timeToPx(snapGuide) }}
               />
             )}
 
@@ -6458,6 +6590,7 @@ function App() {
                     onClick={e => selectLayer(layer.id, e, timelineIds)}
                   >
                     <div className="track-header">
+                      <div className="track-icons">
                       <button
                         className={`track-icon-btn ${layer.visible ? "on" : "off"}`}
                         title={layer.visible ? "Hide layer" : "Show layer"}
@@ -6502,6 +6635,8 @@ function App() {
                       ) : (
                         <span className="track-icon-btn dim"><IconAudio /></span>
                       )}
+                      </div>
+                      <div className="track-meta">
                       <span
                         className="track-label"
                         title={layer.layerType === "Precomp" ? "Double-click to edit this pre-comp" : undefined}
@@ -6522,12 +6657,13 @@ function App() {
                         </span>
                       )}
                       <span className="track-type-tag">{layer.layerType}</span>
+                      </div>
                     </div>
                     <div className="track-body">
                       <div
-                        className={`clip-bar ${layer.blendMode !== "Normal" ? "blend-special" : ""}`}
+                        className={`clip-bar clip-type-${layer.layerType.toLowerCase()} ${layer.blendMode !== "Normal" ? "blend-special" : ""}`}
                         title={layer.locked ? "Locked — unlock to move" : "Drag to move"}
-                        style={{ left: timeToPx(layer.startTime), width: Math.max(0, layer.duration * pixelsPerSecond), background: colors.bg, borderColor: layer.labelColor ?? colors.border, cursor: layer.locked ? "not-allowed" : undefined }}
+                        style={{ left: timeToPx(layer.startTime), width: Math.max(0, layer.duration * pixelsPerSecond), background: layer.labelColor ?? undefined, borderColor: layer.labelColor ?? colors.border, cursor: layer.locked ? "not-allowed" : undefined }}
                         onPointerDown={e => beginLayerDrag(layer, e, timelineIds)}
                         onPointerMove={moveLayerDrag}
                         onPointerUp={e => { void endLayerDrag(e); }}
@@ -6661,7 +6797,7 @@ function App() {
           {inspectorTab === "props" && (
           <div className="prop-panel">
             <div className="panel-header">
-              <span>Properties</span>
+              <span>Inspector</span>
               <div className="panel-actions">
                 {selectedLayer && (
                   <span className="selected-chip" style={{ borderColor: selectedColors?.border }}>
