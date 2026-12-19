@@ -5713,35 +5713,35 @@ function App() {
         <div className="titlebar-left" data-tauri-drag-region>
           <button
             className="tb-btn tb-back"
-            title={projectDrawerOpen ? "Hide project & layers" : "Show project & layers"}
+            title={projectDrawerOpen ? "Hide project and layers" : "Show project and layers"}
             aria-label="Toggle project and layers panel"
             aria-pressed={projectDrawerOpen}
             onClick={() => setProjectDrawerOpen(open => !open)}
           >
             <IconBack />
           </button>
-          <span className="logo-mark" data-tauri-drag-region aria-hidden="true"><IconSpark /></span>
-          <div className="proj-title" data-tauri-drag-region>
-            <span className="logo" data-tauri-drag-region>OPENFLOW</span>
+          <div className="tb-brand" data-tauri-drag-region>
+            <span className="logo-mark" data-tauri-drag-region aria-hidden="true"><span className="logo-mark-bar" /></span>
+            <span className="logo-name" data-tauri-drag-region>OpenFlow</span>
+            <span className="tb-brand-sep" data-tauri-drag-region aria-hidden="true" />
             <span className="proj-name" data-tauri-drag-region title={projectFile ?? undefined}>
               {project.name}
-              {dirty && (
-                <span className="proj-dirty" data-tauri-drag-region title="Unsaved changes" aria-label="Unsaved changes">●</span>
-              )}
             </span>
+            {dirty && <span className="proj-dirty" data-tauri-drag-region title="Unsaved changes" aria-label="Unsaved changes" />}
           </div>
         </div>
         <div className="titlebar-center" data-tauri-drag-region>
           {status
             ? <span className="title-status status-flash" data-tauri-drag-region>{status}</span>
             : <span className="title-status" data-tauri-drag-region>
-                {playing ? "▶ PLAYING" : "■ STOPPED"} · {frameToTimecode(currentFrame, fps)} / {frameToTimecode(durationFrames, fps)}
+                <span className={`title-status-dot ${playing ? "playing" : ""}`} aria-hidden="true" />
+                {playing ? "Playing" : "Paused"}  {frameToTimecode(currentFrame, fps)} / {frameToTimecode(durationFrames, fps)}
               </span>}
         </div>
         <div className="titlebar-controls">
           <button
             className={`tb-btn tb-layers ${projectDrawerOpen ? "active" : ""}`}
-            title="Project & layers"
+            title="Project and layers"
             aria-label="Project and layers panel"
             aria-pressed={projectDrawerOpen}
             onClick={() => setProjectDrawerOpen(open => !open)}
@@ -5768,7 +5768,7 @@ function App() {
                   requestNewProject();
                 }}
               >
-                New Project…
+                New project
               </button>
               <button
                 className="file-menu-item"
@@ -5778,7 +5778,7 @@ function App() {
                   void openProject();
                 }}
               >
-                Open Existing…
+                Open project
               </button>
               <button
                 className="file-menu-item"
@@ -5800,7 +5800,7 @@ function App() {
                   void saveProjectAs();
                 }}
               >
-                Save As…
+                Save as
               </button>
               <div className="file-menu-sep" />
               <button
@@ -5817,7 +5817,7 @@ function App() {
                   openProjectSettings();
                 }}
               >
-                Project Settings…
+                Project settings
               </button>
               <button
                 className="file-menu-item"
@@ -5827,7 +5827,7 @@ function App() {
                   openAppSettings();
                 }}
               >
-                Settings…
+                Settings
               </button>
               <div className="file-menu-sep" />
               <button
