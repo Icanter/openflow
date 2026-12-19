@@ -1956,7 +1956,7 @@ fn apply_effect_pass_for_layer(
     layer: &Layer,
     local_time: f64,
 ) {
-    apply_effect_pass_with(buf, w, h, effect, |name, default| {
+    apply_effect_pass_with(buf, w, h, effect, local_time, |name, default| {
         animated_effect_param(layer, &effect.effect_id, name, local_time)
             .unwrap_or_else(|| static_effect_param(effect, name, default))
     });
@@ -2061,7 +2061,7 @@ fn apply_effect_pass_for_comp(
     layers: &[Layer],
     time_seconds: f64,
 ) {
-    apply_effect_pass_with(buf, w, h, effect, |name, default| {
+    apply_effect_pass_with(buf, w, h, effect, time_seconds, |name, default| {
         for layer in layers {
             if !layer.visible || !layer.enabled {
                 continue;
@@ -2087,6 +2087,7 @@ fn apply_effect_pass_with(
     w: usize,
     h: usize,
     effect: &ActiveEffect,
+    time_seconds: f64,
     get: impl Fn(&str, f64) -> f64,
 ) {
     match effect.effect_id.as_str() {
@@ -2299,6 +2300,94 @@ fn apply_effect_pass_with(
             h,
             get("amount", 0.3),
             get("seed", 1337.0) as u32,
+        ),
+        // ── Beat / time-driven (AbsentMotion-style categories, original passes) ──
+        "blink" => apply_blink(
+            buf,
+            time_seconds,
+            get("frequency", 1.0),
+            get("amount", 1.0),
+        ),
+        "pulse_opacity" => apply_pulse_opacity(
+            buf,
+            time_seconds,
+            get("frequency", 1.0),
+            get("amount", 0.7),
+        ),
+        "strobe_flash" => apply_strobe_flash(
+            buf,
+            time_seconds,
+            get("frequency", 2.0),
+            get("amount", 0.6),
+        ),
+        "beat_glow" => {
+            let wave = 0.5 + 0.5 * (std::f64::consts::TAU * time_seconds * get("frequency", 1.5)).sin();
+            let radius = (get("radius", 10.0) * (0.55 + 0.45 * wave)).round().clamp(0.0, 64.0) as usize;
+            apply_glow(buf, w, h, radius, get("amount", 0.6) * (0.35 + 0.65 * wave));
+        }
+        // ── Move (whole-frame motion approximations) ──
+        "oscillate" => {
+            let angle = std::f64::consts::TAU * time_seconds * get("frequency", 1.0);
+            let amount = get("amount", 14.0);
+            apply_frame_shift(buf, w, h, amount * angle.sin(), amount * 0.6 * angle.cos());
+        }
+        "spin" => apply_rotate(buf, w, h, time_seconds * get("amount", 90.0)),
+        // ── Keying ──
+        "chroma_key" => apply_chroma_key(
+            buf,
+            get("red", 0.0),
+            get("green", 1.0),
+            get("blue", 0.0),
+            get("tolerance", 0.3),
+            get("feather", 0.2),
+        ),
+        "luma_key" => apply_luma_key(
+            buf,
+            get("low", 0.0),
+            get("high", 0.4),
+            get("feather", 0.1),
+            get("invert", 0.0),
+        ),
+        // ── Colour (ported batch) ──
+        "gradient_map" => apply_gradient_map(
+            buf,
+            [
+                get("low_r", 0.02),
+                get("low_g", 0.03),
+                get("low_b", 0.12),
+            ],
+            [
+                get("high_r", 1.0),
+                get("high_g", 0.82),
+                get("high_b", 0.55),
+            ],
+            get("amount", 1.0),
+        ),
+        "shadow_highlight" => apply_shadow_highlight(
+            buf,
+            get("shadows", 0.35),
+            get("highlights", 0.25),
+        ),
+        // ── Stylise (ported batch) ──
+        "vhs" => apply_vhs(buf, w, h, get("amount", 0.6), get("seed", 1337.0) as u32),
+        "datamosh" => apply_datamosh(
+            buf,
+            w,
+            h,
+            get("amount", 32.0),
+            get("block", 32.0),
+            get("seed", 1337.0) as u32,
+        ),
+        "old_film" => apply_old_film(buf, w, h, get("amount", 0.6), get("seed", 1337.0) as u32),
+        // ── Distort / Composite (ported batch) ──
+        "spherize" => apply_spherize(buf, w, h, get("strength", 0.6)),
+        "tile_repeat" => apply_tile_repeat(
+            buf,
+            w,
+            h,
+            get("columns", 3.0),
+            get("rows", 2.0),
+            get("mirror", 0.0),
         ),
         "opacity" => apply_opacity(buf, get("amount", 1.0)),
         // Recognised presets without a software pass yet: stay no-op instead of
@@ -3710,6 +3799,416 @@ fn apply_opacity(buf: &mut [u8], amount: f64) {
     }
 }
 
+// ── Ported AbsentMotion-style effect batch ───────────────────────────────────
+// Original CPU passes modelled on the effect categories AbsentMotion exposes
+// (Beat, Move, Keying, Colour, Stylise, Distort, Composite). Time-driven
+// passes read the clip-local time threaded through the dispatch above, the
+// same clock keyframed parameters use, so preview and export agree.
+
+/// Deterministic 0..1 hash used by the seeded passes (VHS bands, datamosh
+/// blocks, film scratches) so a given seed always produces the same frame.
+fn effect_hash(seed: u32, a: u32, b: u32) -> f64 {
+    let mut s = seed
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add(a.wrapping_mul(0x85EB_CA6B))
+        .wrapping_add(b.wrapping_mul(0x27D4_EB2F));
+    s ^= s >> 16;
+    s = s.wrapping_mul(0x21F0_AAAD);
+    s ^= s >> 15;
+    (s >> 8) as f64 / 16_777_216.0
+}
+
+fn effect_smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Square-wave blink: fully visible for half of every cycle, dropped to
+/// `1 - amount` alpha for the other half (`amount = 1` blinks off entirely).
+fn apply_blink(buf: &mut [u8], time: f64, frequency: f64, amount: f64) {
+    let freq = frequency.clamp(0.01, 30.0);
+    let amount = amount.clamp(0.0, 1.0);
+    let phase = (time * freq).fract();
+    let factor = if phase < 0.5 { 1.0 } else { 1.0 - amount };
+    if factor >= 0.999 {
+        return;
+    }
+    apply_opacity(buf, factor);
+}
+
+/// Sinusoidal opacity pulse between `1 - amount` and full opacity.
+fn apply_pulse_opacity(buf: &mut [u8], time: f64, frequency: f64, amount: f64) {
+    let freq = frequency.clamp(0.01, 30.0);
+    let amount = amount.clamp(0.0, 1.0);
+    let wave = 0.5 + 0.5 * (std::f64::consts::TAU * time * freq).sin();
+    apply_opacity(buf, (1.0 - amount) + amount * wave);
+}
+
+/// Periodic white flash at the start of every cycle, blended toward white in
+/// proportion to each pixel's alpha so transparent areas stay transparent.
+fn apply_strobe_flash(buf: &mut [u8], time: f64, frequency: f64, amount: f64) {
+    let freq = frequency.clamp(0.01, 30.0);
+    let amount = amount.clamp(0.0, 1.0);
+    let phase = (time * freq).fract();
+    let width = 0.12;
+    if phase >= width {
+        return;
+    }
+    let intensity = amount * (1.0 - phase / width);
+    for pixel in buf.chunks_exact_mut(4) {
+        let a = pixel[3] as f64 / 255.0;
+        let f = intensity * a;
+        for c in 0..3 {
+            let v = pixel[c] as f64;
+            pixel[c] = (v + (255.0 - v) * f).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Shift the whole frame by (`dx`, `dy`) pixels with transparent falloff.
+/// Backs the Oscillate pass, which feeds it a circular offset over time.
+fn apply_frame_shift(buf: &mut [u8], w: usize, h: usize, dx: f64, dy: f64) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let dx = dx.round() as i32;
+    let dy = dy.round() as i32;
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    let src = buf.to_vec();
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let sx = x - dx;
+            let sy = y - dy;
+            let o = ((y as usize) * w + x as usize) * 4;
+            if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
+                buf[o..o + 4].copy_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let so = ((sy as usize) * w + sx as usize) * 4;
+                buf[o..o + 4].copy_from_slice(&src[so..so + 4]);
+            }
+        }
+    }
+}
+
+/// Rotate the frame about its centre by `angle_deg` (nearest neighbour,
+/// transparent where the inverse map leaves the frame). Backs Spin.
+fn apply_rotate(buf: &mut [u8], w: usize, h: usize, angle_deg: f64) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let angle = angle_deg.to_radians();
+    let turns = (angle / std::f64::consts::TAU).fract();
+    if turns.abs() < 1e-9 {
+        return;
+    }
+    let (sin, cos) = angle.sin_cos();
+    let src = buf.to_vec();
+    let cx = (w - 1) as f64 * 0.5;
+    let cy = (h - 1) as f64 * 0.5;
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let sx = (cx + dx * cos + dy * sin).round() as i32;
+            let sy = (cy - dx * sin + dy * cos).round() as i32;
+            let o = (y * w + x) * 4;
+            if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
+                buf[o..o + 4].copy_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let so = ((sy as usize) * w + sx as usize) * 4;
+                buf[o..o + 4].copy_from_slice(&src[so..so + 4]);
+            }
+        }
+    }
+}
+
+/// Key out pixels close to a target colour: alpha fades to zero inside
+/// `tolerance` and back to full over the `feather` band outside it.
+fn apply_chroma_key(buf: &mut [u8], r: f64, g: f64, b: f64, tolerance: f64, feather: f64) {
+    let kr = r.clamp(0.0, 1.0) * 255.0;
+    let kg = g.clamp(0.0, 1.0) * 255.0;
+    let kb = b.clamp(0.0, 1.0) * 255.0;
+    let tol = tolerance.clamp(0.0, 1.0);
+    let feather = feather.clamp(0.0, 1.0).max(0.001);
+    for pixel in buf.chunks_exact_mut(4) {
+        let dr = (pixel[0] as f64 - kr) / 255.0;
+        let dg = (pixel[1] as f64 - kg) / 255.0;
+        let db = (pixel[2] as f64 - kb) / 255.0;
+        let dist = (dr * dr + dg * dg + db * db).sqrt() / std::f64::consts::SQRT_3;
+        let factor = effect_smoothstep(tol, tol + feather, dist);
+        pixel[3] = ((pixel[3] as f64 * factor).round().clamp(0.0, 255.0)) as u8;
+    }
+}
+
+/// Key out a luminance band `[low, high]` (e.g. pure blacks), optionally
+/// inverted so only that band stays visible.
+fn apply_luma_key(buf: &mut [u8], low: f64, high: f64, feather: f64, invert: f64) {
+    let lo = low.clamp(0.0, 1.0);
+    let hi = high.clamp(0.0, 1.0).max(lo + 0.001);
+    let feather = feather.clamp(0.0, 1.0).max(0.001);
+    let inverted = invert >= 0.5;
+    for pixel in buf.chunks_exact_mut(4) {
+        let lum = (0.2126 * pixel[0] as f64 + 0.7152 * pixel[1] as f64 + 0.0722 * pixel[2] as f64)
+            / 255.0;
+        let outside = if lum < lo {
+            lo - lum
+        } else if lum > hi {
+            lum - hi
+        } else {
+            0.0
+        };
+        let mut factor = effect_smoothstep(0.0, feather, outside);
+        if inverted {
+            factor = 1.0 - factor;
+        }
+        pixel[3] = ((pixel[3] as f64 * factor).round().clamp(0.0, 255.0)) as u8;
+    }
+}
+
+/// Remap luminance onto a two-colour gradient (duotone when the stops are
+/// chosen that way), blended over the original by `amount`.
+fn apply_gradient_map(buf: &mut [u8], low: [f64; 3], high: [f64; 3], amount: f64) {
+    let amount = amount.clamp(0.0, 1.0);
+    if amount == 0.0 {
+        return;
+    }
+    let lo: [f64; 3] = [
+        low[0].clamp(0.0, 1.0),
+        low[1].clamp(0.0, 1.0),
+        low[2].clamp(0.0, 1.0),
+    ];
+    let hi: [f64; 3] = [
+        high[0].clamp(0.0, 1.0),
+        high[1].clamp(0.0, 1.0),
+        high[2].clamp(0.0, 1.0),
+    ];
+    for pixel in buf.chunks_exact_mut(4) {
+        let lum = (0.2126 * pixel[0] as f64 + 0.7152 * pixel[1] as f64 + 0.0722 * pixel[2] as f64)
+            / 255.0;
+        for c in 0..3 {
+            let mapped = (lo[c] + (hi[c] - lo[c]) * lum) * 255.0;
+            let v = pixel[c] as f64;
+            pixel[c] = (v + (mapped - v) * amount).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Lift crushed shadows and/or roll off highlights with opposed gammas,
+/// weighted toward the dark/light ends so midtones barely move.
+fn apply_shadow_highlight(buf: &mut [u8], shadows: f64, highlights: f64) {
+    let gs = (1.0 - shadows.clamp(-1.0, 1.0) * 0.7).clamp(0.15, 4.0);
+    let gh = (1.0 + highlights.clamp(-1.0, 1.0) * 0.7).clamp(0.15, 4.0);
+    for pixel in buf.chunks_exact_mut(4) {
+        for c in 0..3 {
+            let v = pixel[c] as f64 / 255.0;
+            let ws = (1.0 - 2.0 * v).clamp(0.0, 1.0);
+            let wh = (2.0 * v - 1.0).clamp(0.0, 1.0);
+            let lifted = v.powf(gs);
+            let rolled = v.powf(gh);
+            let nv = v + ws * (lifted - v) + wh * (rolled - v);
+            pixel[c] = (nv.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+}
+
+/// VHS flavour: per-band horizontal tearing, RGB channel splitting, a dark
+/// tracking line and a partial desaturation, all scaled by `amount`.
+fn apply_vhs(buf: &mut [u8], w: usize, h: usize, amount: f64, seed: u32) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let amount = amount.clamp(0.0, 1.0);
+    if amount == 0.0 {
+        return;
+    }
+    let src = buf.to_vec();
+    let chroma = (amount * 3.0).round() as i32;
+    let band_h = 18usize;
+    let track_y = (effect_hash(seed, 77, 31) * h as f64) as usize;
+    let clamp_x = |x: i32| x.clamp(0, w as i32 - 1) as usize;
+    for y in 0..h {
+        let band = (y / band_h) as u32;
+        let shift = ((effect_hash(seed, band, 5) - 0.5) * 2.0 * amount * 28.0).round() as i32;
+        let darken = if y.abs_diff(track_y) <= 2 { 1.0 - amount * 0.45 } else { 1.0 };
+        for x in 0..w {
+            let xi = x as i32;
+            let o = (y * w + x) * 4;
+            let r = src[(y * w + clamp_x(xi + shift + chroma)) * 4] as f64;
+            let g = src[(y * w + clamp_x(xi + shift)) * 4 + 1] as f64;
+            let b = src[(y * w + clamp_x(xi + shift - chroma)) * 4 + 2] as f64;
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let desat = amount * 0.3;
+            let channels = [r, g, b];
+            for c in 0..3 {
+                let v = channels[c] + (lum - channels[c]) * desat;
+                buf[o + c] = (v * darken).round().clamp(0.0, 255.0) as u8;
+            }
+            buf[o + 3] = src[o + 3];
+        }
+    }
+}
+
+/// Datamosh-style block displacement: every `block`-sized cell slides
+/// horizontally by a seeded amount (some also slip vertically), smearing
+/// the frame into codec-error ribbons.
+fn apply_datamosh(buf: &mut [u8], w: usize, h: usize, amount: f64, block: f64, seed: u32) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let amount = amount.clamp(0.0, 512.0);
+    if amount == 0.0 {
+        return;
+    }
+    let block = block.round().clamp(4.0, 256.0) as usize;
+    let src = buf.to_vec();
+    for by in 0..h.div_ceil(block) {
+        for bx in 0..w.div_ceil(block) {
+            let dx = ((effect_hash(seed, bx as u32, by as u32) - 0.5) * 2.0 * amount).round() as i32;
+            let hv = effect_hash(seed, by as u32, (bx as u32) ^ 0x9E37);
+            let dy = if hv > 0.75 {
+                (((hv - 0.75) * 4.0 - 0.5) * amount * 0.5).round() as i32
+            } else {
+                0
+            };
+            let y0 = by * block;
+            let y1 = ((by + 1) * block).min(h);
+            let x0 = bx * block;
+            let x1 = ((bx + 1) * block).min(w);
+            for y in y0..y1 {
+                let sy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                for x in x0..x1 {
+                    let sx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
+                    let o = (y * w + x) * 4;
+                    let so = (sy * w + sx) * 4;
+                    buf[o..o + 4].copy_from_slice(&src[so..so + 4]);
+                }
+            }
+        }
+    }
+}
+
+/// Aged-film composite: sepia tint, grain, seeded vertical scratches and
+/// darkened edges, all scaled together by `amount`.
+fn apply_old_film(buf: &mut [u8], w: usize, h: usize, amount: f64, seed: u32) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let amount = amount.clamp(0.0, 1.0);
+    if amount == 0.0 {
+        return;
+    }
+    apply_sepia(buf, amount * 0.5);
+    apply_noise(buf, amount * 0.10, seed);
+    // Vertical scratches at seeded columns.
+    for x in 0..w {
+        if effect_hash(seed, x as u32, 4242) >= amount * 0.10 {
+            continue;
+        }
+        let lighten = effect_hash(seed, x as u32, 777) > 0.5;
+        let target = if lighten { 255.0 } else { 0.0 };
+        let f = amount * 0.45;
+        for y in 0..h {
+            let o = (y * w + x) * 4;
+            for c in 0..3 {
+                let v = buf[o + c] as f64;
+                buf[o + c] = (v + (target - v) * f).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    // Darken toward the corners.
+    let cx = (w - 1) as f64 * 0.5;
+    let cy = (h - 1) as f64 * 0.5;
+    let max_r = cx.hypot(cy).max(1.0);
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let r = (dx * dx + dy * dy).sqrt() / max_r;
+            let edge = (r - 0.55).clamp(0.0, 1.0);
+            if edge == 0.0 {
+                continue;
+            }
+            let factor = 1.0 - amount * 0.45 * edge;
+            let o = (y * w + x) * 4;
+            for c in 0..3 {
+                buf[o + c] = ((buf[o + c] as f64) * factor).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Spherize: radial remap that bulges (`strength > 0`) or pinches the
+/// centre of the frame, leaving the corners untouched.
+fn apply_spherize(buf: &mut [u8], w: usize, h: usize, strength: f64) {
+    let strength = strength.clamp(-0.9, 2.0);
+    if strength == 0.0 || w == 0 || h == 0 {
+        return;
+    }
+    let src = buf.to_vec();
+    let cx = (w - 1) as f64 * 0.5;
+    let cy = (h - 1) as f64 * 0.5;
+    let radius = ((w.min(h) as f64) * 0.5).max(1.0);
+    let exponent = (1.0 / (1.0 + strength)).clamp(0.3, 5.0);
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let r = (dx * dx + dy * dy).sqrt() / radius;
+            let (sx, sy) = if r >= 1.0 || r < 1e-6 {
+                (x as f64, y as f64)
+            } else {
+                let scale = r.powf(exponent) / r;
+                (cx + dx * scale, cy + dy * scale)
+            };
+            let sample = sample_pixel_bilinear(&src, w, h, sx, sy);
+            let o = (y * w + x) * 4;
+            for c in 0..4 {
+                buf[o + c] = sample[c].round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Repeat the frame into a `columns × rows` tile grid, optionally mirroring
+/// alternate tiles so the pattern seams line up.
+fn apply_tile_repeat(buf: &mut [u8], w: usize, h: usize, columns: f64, rows: f64, mirror: f64) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let cols = columns.round().clamp(1.0, 16.0) as usize;
+    let rows = rows.round().clamp(1.0, 16.0) as usize;
+    if cols == 1 && rows == 1 {
+        return;
+    }
+    let mirror = mirror >= 0.5;
+    let src = buf.to_vec();
+    let tile_w = w as f64 / cols as f64;
+    let tile_h = h as f64 / rows as f64;
+    for y in 0..h {
+        let gy = ((y as f64 / tile_h).floor() as usize).min(rows - 1);
+        let mut v = (y as f64 - gy as f64 * tile_h) / tile_h;
+        if mirror && gy % 2 == 1 {
+            v = 1.0 - v;
+        }
+        let sy = v * (h - 1) as f64;
+        for x in 0..w {
+            let gx = ((x as f64 / tile_w).floor() as usize).min(cols - 1);
+            let mut u = (x as f64 - gx as f64 * tile_w) / tile_w;
+            if mirror && gx % 2 == 1 {
+                u = 1.0 - u;
+            }
+            let sx = u * (w - 1) as f64;
+            let sample = sample_pixel_bilinear(&src, w, h, sx, sy);
+            let o = (y * w + x) * 4;
+            for c in 0..4 {
+                buf[o + c] = sample[c].round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // PNG encoding (RGBA8, filter 0, zlib/deflate)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4081,6 +4580,45 @@ mod tests {
             enabled: true,
         };
         assert_eq!(static_effect_param(&effect, "radius", 2.0), 2.0);
+    }
+
+    #[test]
+    fn chroma_key_removes_matching_colour() {
+        // Pure green is keyed out at the default tolerance; red survives.
+        let mut buf = vec![0u8, 255, 0, 255, 255, 0, 0, 255];
+        apply_chroma_key(&mut buf, 0.0, 1.0, 0.0, 0.3, 0.2);
+        assert_eq!(buf[3], 0);
+        assert_eq!(buf[7], 255);
+    }
+
+    #[test]
+    fn gradient_map_sends_black_to_low_colour() {
+        let mut buf = vec![0u8, 0, 0, 255, 255, 255, 255, 255];
+        apply_gradient_map(&mut buf, [0.0, 0.0, 0.5], [1.0, 0.0, 0.0], 1.0);
+        assert_eq!(&buf[0..3], &[0, 0, 128]);
+        assert_eq!(&buf[4..7], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn blink_drops_alpha_on_off_half_cycle() {
+        let mut on_buf = vec![10u8, 20, 30, 200];
+        apply_blink(&mut on_buf, 0.1, 1.0, 1.0);
+        assert_eq!(on_buf[3], 200);
+        let mut off_buf = vec![10u8, 20, 30, 200];
+        apply_blink(&mut off_buf, 0.6, 1.0, 1.0);
+        assert_eq!(off_buf[3], 0);
+    }
+
+    #[test]
+    fn tile_repeat_mirrors_alternate_columns() {
+        // 4x1 frame [black, white, black, white]; two mirrored columns make
+        // the second tile a flipped copy: white, black.
+        let mut buf = vec![
+            0u8, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255,
+        ];
+        apply_tile_repeat(&mut buf, 4, 1, 2.0, 1.0, 1.0);
+        assert_eq!(buf[8], 255);
+        assert!(buf[12] > 100, "mirrored edge should blend, got {}", buf[12]);
     }
 
     #[test]
