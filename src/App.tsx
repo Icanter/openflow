@@ -2063,7 +2063,7 @@ function App() {
     }
   }, [applyProject, applyLayerSelection, flashStatus, refreshMissing]);
 
-  // ── Workbench (splash recent projects) ────────────────────────────────────
+  // -- Workbench (splash recent projects) ------------------------------------
   const refreshRecent = useCallback(async () => {
     try {
       const list = await invoke<RecentProject[]>("list_recent_projects");
@@ -5269,6 +5269,93 @@ function App() {
     </button>
   );
 
+  const appSettingsModal = showAppSettings ? (
+    <div className="modal-backdrop" onClick={() => setShowAppSettings(false)}>
+      <div className="modal settings-modal" onClick={e => e.stopPropagation()}>
+        <div className="modal-header">
+          <span>Settings</span>
+          <button className="modal-close" onClick={() => setShowAppSettings(false)} aria-label="Close settings"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+        </div>
+        <div className="modal-body">
+          <div className="np-section">
+            <label className="np-label">Appearance</label>
+            <div className="settings-choice-row">
+              {(["dark", "light", "system"] as ThemeMode[]).map(mode => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={`np-preset-btn ${themeMode === mode ? "active" : ""}`}
+                  onClick={() => chooseTheme(mode)}
+                >
+                  {mode === "dark" ? "Dark" : mode === "light" ? "Light" : "System"}
+                </button>
+              ))}
+            </div>
+            <p className="settings-note">Theme follows your choice now and is saved for next launch.</p>
+          </div>
+
+          <div className="np-section">
+            <label className="np-label">Default Export Settings</label>
+            <div className="np-grid settings-grid">
+              <div className="np-field">
+                <label>Quality</label>
+                <select className="np-select" value={exportQuality} onChange={e => chooseExportQuality(e.target.value as ExportQuality)}>
+                  {(Object.keys(EXPORT_QUALITY) as ExportQuality[]).map(q => (
+                    <option key={q} value={q}>{EXPORT_QUALITY[q].label}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="np-field">
+                <label>Scale</label>
+                <select className="np-select" value={String(exportScale)} onChange={e => chooseExportScale(Number(e.target.value))}>
+                  <option value="1">100% (full)</option>
+                  <option value="0.75">75%</option>
+                  <option value="0.5">50%</option>
+                  <option value="0.25">25%</option>
+                </select>
+              </div>
+              <div className="np-field">
+                <label>Codec</label>
+                <select className="np-select" value={exportCodec} onChange={e => chooseExportCodec(e.target.value as ExportCodec)}>
+                  <option value="h264">H.264</option>
+                  <option value="hevc">HEVC (H.265)</option>
+                </select>
+              </div>
+              <div className="np-field">
+                <label>Frame rate</label>
+                <select className="np-select" value={exportFps} onChange={e => chooseExportFps(e.target.value as ExportFpsChoice)}>
+                  <option value="project">Project ({fps} fps)</option>
+                  <option value="24">24 fps</option>
+                  <option value="25">25 fps</option>
+                  <option value="30">30 fps</option>
+                  <option value="50">50 fps</option>
+                  <option value="60">60 fps</option>
+                  <option value="custom">Custom…</option>
+                </select>
+              </div>
+            </div>
+            {exportFps === "custom" && (
+              <div className="np-field">
+                <label>Custom FPS</label>
+                <input className="np-input np-duration" type="number" min={EXPORT_MIN_FPS} max={EXPORT_MAX_FPS} value={exportFpsCustom} onChange={e => chooseExportFpsCustom(e.target.value)} placeholder={`e.g. ${fps}`} />
+              </div>
+            )}
+            <label className="settings-check">
+              <input type="checkbox" checked={exportAudio} onChange={e => chooseExportAudio(e.target.checked)} />
+              <span>Include audio by default</span>
+            </label>
+            <p className="settings-note">These defaults are used when you open Export. Bitrate and per-export output path stay per export.</p>
+          </div>
+        </div>
+        <div className="modal-footer settings-footer">
+          <button className="btn-ghost danger" onClick={resetAppSettings}>Reset to defaults</button>
+          <div style={{ flex: 1 }} />
+          <button className="btn-primary" onClick={() => setShowAppSettings(false)}>Done</button>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   // ── Splash ─────────────────────────────────────────────────────────────────
   if (!project) {
     return (
@@ -5277,41 +5364,51 @@ function App() {
           {dragActive && (
             <div className="splash-drop-overlay">
               <div className="splash-drop-hint">
-                <span className="drop-icon">⬇</span>
-                <strong>Drop a .ofproj to open it</strong>
+                <span className="drop-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M5 19h14"/></svg></span>
+                <strong>Drop a project to open it</strong>
               </div>
             </div>
           )}
           {status && <div className="splash-status status-flash">{status}</div>}
+          {appSettingsModal}
           <div className="splash-hero">
             <div className="splash-logo">
-              <span className="splash-icon">◆</span>
-              <span className="splash-title">OPENFLOW</span>
+              <span className="splash-mark" aria-hidden="true"><span /><span /><span /></span>
+              <div className="splash-wordmark">
+                <span className="splash-title">OpenFlow</span>
+                <span className="splash-kicker">Motion compositing</span>
+              </div>
             </div>
-            <p className="splash-sub">Professional Motion Compositing &amp; VFX Editor</p>
+            <p className="splash-sub">A desktop editor for motion, effects, and finishing.</p>
             <div className="splash-actions">
+              <button className="btn-primary" onClick={requestNewProject} disabled={busy}>
+                New project
+              </button>
+              <button className="btn-secondary" onClick={openProject} disabled={busy}>
+                Open project
+              </button>
               {autosave && (
                 <button
-                  className="btn-secondary"
+                  className="btn-ghost splash-restore"
                   onClick={restoreAutosave}
                   disabled={busy}
                   title={`Autosaved ${new Date(autosave.savedAt).toLocaleString()}`}
                 >
-                  ↺ Restore “{autosave.projectName}”
+                  Restore "{autosave.projectName}"
                 </button>
               )}
-              <button className="btn-primary" onClick={requestNewProject} disabled={busy}>
-                ✦ New Project
-              </button>
-              <button className="btn-secondary" onClick={openProject} disabled={busy}>
-                📂 Open Existing…
-              </button>
-              <button className="btn-ghost" disabled>Templates</button>
             </div>
-            <div className="splash-meta">
-              <span>v0.1.0</span>
-              <span>•</span>
-              <span>Tauri 2.0 · React · wgpu</span>
+            <div className="splash-hero-foot">
+              <button className="splash-settings-link" onClick={openAppSettings} type="button">
+                <IconGear />
+                <span>Settings</span>
+                <span className="splash-settings-meta">{themeMode === "system" ? "System theme" : themeMode === "dark" ? "Dark theme" : "Light theme"} / {exportCodec === "hevc" ? "HEVC" : "H.264"} / {Math.round(exportScale * 100)}%</span>
+              </button>
+              <div className="splash-meta">
+                <span>v0.1.0</span>
+                <span className="splash-meta-dot" aria-hidden="true" />
+                <span>Tauri 2.0 / React / wgpu</span>
+              </div>
             </div>
           </div>
 
@@ -5495,7 +5592,7 @@ function App() {
               <div className="modal new-proj-modal" onClick={e => e.stopPropagation()}>
                 <div className="modal-header">
                   <span>New Project</span>
-                  <button className="modal-close" onClick={() => setShowNewProjectModal(false)}>✕</button>
+                  <button className="modal-close" onClick={() => setShowNewProjectModal(false)} aria-label="Close"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
                 </div>
                 <div className="modal-body">
                   <div className="np-section">
@@ -5606,7 +5703,7 @@ function App() {
       {dragActive && (
         <div className="drop-overlay">
           <div className="drop-hint">
-            <span className="drop-icon">⬇</span>
+            <span className="drop-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 3v12"/><path d="M7 11l5 5 5-5"/><path d="M5 19h14"/></svg></span>
             <strong>Drop to import</strong>
             <span>Video, image or audio</span>
           </div>
@@ -5789,19 +5886,19 @@ function App() {
             title="Minimize"
             aria-label="Minimize window"
             onClick={() => { void getCurrentWindow().minimize().catch(() => {}); }}
-          >—</button>
+          ><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M5 12h14"/></svg></button>
           <button
             className="tb-btn tb-window-btn"
             title="Maximize / Restore"
             aria-label="Maximize or restore window"
             onClick={() => { void getCurrentWindow().toggleMaximize().catch(() => {}); }}
-          >□</button>
+          ><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><rect x="5" y="5" width="14" height="14" rx="1.5"/></svg></button>
           <button
             className="tb-btn tb-window-btn tb-close"
             title="Close window"
             aria-label="Close window"
             onClick={() => { void getCurrentWindow().close().catch(() => {}); }}
-          >✕</button>
+          ><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
         </div>
       </header>
 
@@ -7799,93 +7896,7 @@ function App() {
       </div>
 
       {/* ═══ Project Settings Modal ═══ */}
-      {/* ??? App Settings Modal ??? */}
-      {showAppSettings && (
-        <div className="modal-backdrop" onClick={() => setShowAppSettings(false)}>
-          <div className="modal settings-modal" onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <span>Settings</span>
-              <button className="modal-close" onClick={() => setShowAppSettings(false)}>?</button>
-            </div>
-            <div className="modal-body">
-              <div className="np-section">
-                <label className="np-label">Appearance</label>
-                <div className="settings-choice-row">
-                  {(["dark", "light", "system"] as ThemeMode[]).map(mode => (
-                    <button
-                      key={mode}
-                      type="button"
-                      className={`np-preset-btn ${themeMode === mode ? "active" : ""}`}
-                      onClick={() => chooseTheme(mode)}
-                    >
-                      {mode === "dark" ? "Dark" : mode === "light" ? "Light" : "System"}
-                    </button>
-                  ))}
-                </div>
-                <p className="settings-note">Theme follows your choice now and is saved for next launch.</p>
-              </div>
-
-              <div className="np-section">
-                <label className="np-label">Default Export Settings</label>
-                <div className="np-grid settings-grid">
-                  <div className="np-field">
-                    <label>Quality</label>
-                    <select className="np-select" value={exportQuality} onChange={e => chooseExportQuality(e.target.value as ExportQuality)}>
-                      {(Object.keys(EXPORT_QUALITY) as ExportQuality[]).map(q => (
-                        <option key={q} value={q}>{EXPORT_QUALITY[q].label}</option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="np-field">
-                    <label>Scale</label>
-                    <select className="np-select" value={String(exportScale)} onChange={e => chooseExportScale(Number(e.target.value))}>
-                      <option value="1">100% (full)</option>
-                      <option value="0.75">75%</option>
-                      <option value="0.5">50%</option>
-                      <option value="0.25">25%</option>
-                    </select>
-                  </div>
-                  <div className="np-field">
-                    <label>Codec</label>
-                    <select className="np-select" value={exportCodec} onChange={e => chooseExportCodec(e.target.value as ExportCodec)}>
-                      <option value="h264">H.264</option>
-                      <option value="hevc">HEVC (H.265)</option>
-                    </select>
-                  </div>
-                  <div className="np-field">
-                    <label>Frame rate</label>
-                    <select className="np-select" value={exportFps} onChange={e => chooseExportFps(e.target.value as ExportFpsChoice)}>
-                      <option value="project">Project ({fps} fps)</option>
-                      <option value="24">24 fps</option>
-                      <option value="25">25 fps</option>
-                      <option value="30">30 fps</option>
-                      <option value="50">50 fps</option>
-                      <option value="60">60 fps</option>
-                      <option value="custom">Custom?</option>
-                    </select>
-                  </div>
-                </div>
-                {exportFps === "custom" && (
-                  <div className="np-field">
-                    <label>Custom FPS</label>
-                    <input className="np-input np-duration" type="number" min={EXPORT_MIN_FPS} max={EXPORT_MAX_FPS} value={exportFpsCustom} onChange={e => chooseExportFpsCustom(e.target.value)} placeholder={`e.g. ${fps}`} />
-                  </div>
-                )}
-                <label className="settings-check">
-                  <input type="checkbox" checked={exportAudio} onChange={e => chooseExportAudio(e.target.checked)} />
-                  <span>Include audio by default</span>
-                </label>
-                <p className="settings-note">These defaults are used when you open Export. Bitrate and per-export output path stay per export.</p>
-              </div>
-            </div>
-            <div className="modal-footer settings-footer">
-              <button className="btn-ghost danger" onClick={resetAppSettings}>Reset to defaults</button>
-              <div style={{ flex: 1 }} />
-              <button className="btn-primary" onClick={() => setShowAppSettings(false)}>Done</button>
-            </div>
-          </div>
-        </div>
-      )}
+      {appSettingsModal}
 
       {showProjectSettings && (
         <div className="modal-backdrop" onClick={() => setShowProjectSettings(false)}>
@@ -7901,7 +7912,7 @@ function App() {
           >
             <div className="modal-header">
               <span>Project Settings</span>
-              <button className="modal-close" onClick={() => setShowProjectSettings(false)}>✕</button>
+              <button className="modal-close" onClick={() => setShowProjectSettings(false)} aria-label="Close"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
             </div>
             <div className="modal-body">
               <div className="np-section">
@@ -7990,7 +8001,7 @@ function App() {
           <div className="modal export-modal" onClick={e => e.stopPropagation()}>
             <div className="modal-header">
               <span>{exportAudioOnly ? "Export Audio" : "Export Video"}</span>
-              <button className="modal-close" onClick={() => { if (!exportRunning) setExportOpen(false); }}>×</button>
+              <button className="modal-close" onClick={() => { if (!exportRunning) setExportOpen(false); }} aria-label="Close"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
             </div>
             <div className="modal-body">
               <div className="export-field">
